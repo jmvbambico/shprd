@@ -11,4 +11,9 @@ label: string,
 /**
  * What choosing it means; empty when the dialog gives none.
  */
-description: string, };
+description: string, 
+/**
+ * The preview the dialog shows with this choice, as written; empty when it
+ * has none.
+ */
+preview: string, };

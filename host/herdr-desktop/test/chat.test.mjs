@@ -70,7 +70,7 @@ import {
   when,
 } from "../mods/lib/chat.js";
 import { inputState, ScrollHandle } from "./stub-gpui.js";
-import { forSpace, cards as cardsOf, questionCard } from "../mods/lib/asks.js";
+import { forSpace, cards as cardsOf, dialogAnswers, questionCards } from "../mods/lib/asks.js";
 
 /** A context that answers `cx.sleep`, `cx.notify`, `cx.spawn` and `cx.timer`. */
 function context() {
@@ -687,7 +687,7 @@ test("a read given up on changes nothing if it finishes late (SHPR-80)", async (
 
 // --- optimistic echo (m11-chat-latency) ---
 
-import { echoOf, nameSent, normalize, settleEchoes, withEchoes } from "../mods/lib/chat.js";
+import { echoOf, isAsking, nameSent, normalize, settleEchoes, withEchoes } from "../mods/lib/chat.js";
 
 test("a send shows the turn and empties the composer before the service answers", async () => {
   const { view } = panel([page({ messages: [] })]);
@@ -927,103 +927,198 @@ test("a notice's Dismiss posts need.dismiss, and a Drop asks twice", async () =>
 
 const QUESTION = {
   id: "toolu_host",
-  header: "Host",
-  question: "Can I set this repo's host to herdr-desktop?",
-  options: [
-    { label: "Yes, set it (Recommended)", description: "Set host = herdr-desktop now." },
-    { label: "No", description: "Leave it on auto." },
+  questions: [
+    {
+      header: "Host",
+      question: "Can I set this repo's host to herdr-desktop?",
+      options: [
+        { label: "Yes, set it (Recommended)", description: "Set host = herdr-desktop now.", preview: "" },
+        { label: "No", description: "Leave it on auto.", preview: "" },
+      ],
+      multi_select: false,
+    },
   ],
-  multi_select: false,
-  more: 0,
-  answerable: true,
 };
 
-/** The words and the clickable elements of the card the chat draws for `question`. */
-function drawCard(view, question = view.chat.question) {
-  const card = questionCard(question, view.space);
+/** A dialog of three questions: pick-one, pick-several with a preview, pick-one. */
+const THREE = {
+  id: "toolu_three",
+  questions: [
+    {
+      header: "Host",
+      question: "Which host?",
+      options: [
+        { label: "Fly", description: "edge", preview: "" },
+        { label: "Render", description: "simple", preview: "" },
+      ],
+      multi_select: false,
+    },
+    {
+      header: "Extras",
+      question: "Which extras?",
+      options: [
+        { label: "Logs", description: "tail them", preview: "$ logs --tail\n  ok" },
+        { label: "Metrics", description: "graph them", preview: "" },
+        { label: "Alerts", description: "page me", preview: "" },
+      ],
+      multi_select: true,
+    },
+    {
+      header: "Region",
+      question: "Which region?",
+      options: [
+        { label: "eu", description: "Europe", preview: "" },
+        { label: "us", description: "America", preview: "" },
+      ],
+      multi_select: false,
+    },
+  ],
+};
+
+/** The words and the clickable elements of every card the chat draws for `question`. */
+function drawCards(view, question = view.chat.question) {
+  const cards = questionCards(question, view.space);
+  view.shown = cards;
   record(true);
   try {
-    const tree = view.card(herdr.theme(), { red: "#f00", amber: "#fa0", green: "#0f0" }, card);
-    const nodes = walk(tree);
+    const trees = cards.map((card) => view.card(herdr.theme(), { red: "#f00", amber: "#fa0", green: "#0f0" }, card));
+    const nodes = trees.flatMap((tree) => walk(tree));
     const words = nodes.flatMap((node) => node.kids.filter((kid) => typeof kid === "string"));
-    return { card, words, nodes };
+    return { cards, words, nodes };
   } finally {
     record(false);
   }
 }
 
-/** Presses the button that says `word`, the way a click does. */
-function pressWord({ nodes }, word) {
-  const node = nodes.find((n) => n.click && n.kids.includes(word));
-  assert.ok(node, `a button says ${word}`);
-  return node.click({}, { notify() {}, stop_propagation() {} });
+/** A chat view showing `question`, with its dialog state made as a poll would. */
+function asked(question) {
+  const { view, calls } = panel([page({ question })]);
+  view.chat = fold(empty(), page({ question }));
+  view.syncDialog();
+  const sent = [];
+  view.client.answerQuestion = async (space, id, how) => {
+    sent.push({ space, id, how });
+    return { answered: true };
+  };
+  return { view, calls, sent };
 }
 
-test("a page carries the waiting question, and the next page that has none closes it", () => {
+test("a page carries the waiting dialog, and the next page that has none closes it", () => {
   const held = fold(empty(), page({ question: QUESTION }));
   assert.equal(held.question.id, "toolu_host");
   assert.equal(fold(held, page({ question: null })).question, null);
 });
 
-test("the chat draws the question as a card: header, text, each option with its words, a button each", () => {
-  const { view } = panel([page({ question: QUESTION })]);
-  view.chat = fold(empty(), page({ question: QUESTION }));
-  const drawn = drawCard(view);
-  assert.equal(drawn.card.from, "terminal");
-  assert.deepEqual(drawn.card.buttons.map((b) => b.label), ["Yes, set it (Recommended)", "No"]);
-  assert.equal(drawn.card.freeText, true);
-  for (const word of [
-    "Host",
-    "Can I set this repo's host to herdr-desktop?",
-    "1. Yes, set it (Recommended)",
-    "Set host = herdr-desktop now.",
-    "2. No",
-    "Leave it on auto.",
-  ]) {
+test("a dialog is one card per question: header, text, each option with its words, a press each", () => {
+  const { view } = asked(QUESTION);
+  const drawn = drawCards(view);
+  assert.equal(drawn.cards.length, 1);
+  assert.equal(drawn.cards[0].from, "terminal");
+  assert.equal(drawn.cards[0].lone, true);
+  for (const word of ["Host", "Can I set this repo's host to herdr-desktop?", "Yes, set it (Recommended)", "Set host = herdr-desktop now.", "No", "Leave it on auto."]) {
     assert.ok(drawn.words.includes(word), `the card says ${word}`);
   }
-  assert.equal(forSpace([drawn.card], COORDINATOR).length, 1, "it is the coordinator's chat's card");
-  assert.equal(forSpace([drawn.card], "T1").length, 0, "and no task's");
+  assert.equal(forSpace(drawn.cards, COORDINATOR).length, 1, "it is the coordinator's chat's card");
+  assert.equal(forSpace(drawn.cards, "T1").length, 0, "and no task's");
 });
 
-test("pressing an option answers the dialog with that option and the card closes", async () => {
-  const { view } = panel([page({ question: QUESTION })]);
-  view.chat = fold(empty(), page({ question: QUESTION }));
-  const answers = [];
-  view.client.answerQuestion = async (space, id, how) => {
-    answers.push({ space, id, how });
-    return { answered: true };
-  };
-  await pressWord(drawCard(view), "No");
-  assert.deepEqual(answers, [{ space: COORDINATOR, id: "toolu_host", how: { option: 2, text: null } }]);
-  assert.equal(view.chat.question, null, "the card closes");
-  // The record has not caught up yet: the same question must not bring the card back.
+test("a lone pick-one question answers at once on a press of an option, and its cards close", async () => {
+  const { view, sent } = asked(QUESTION);
+  await view.pick(drawCards(view).cards[0], 2);
+  assert.deepEqual(sent, [{ space: COORDINATOR, id: "toolu_host", how: { answers: [{ options: [2] }] } }]);
+  assert.equal(view.chat.question, null, "the cards close");
+  assert.equal(isAsking(herdr.shared("shprd.chat.asking"), COORDINATOR), false, "and the Needs you mark goes");
+  // The record has not caught up yet: the same question must not bring the cards back.
   await view.refresh();
-  assert.equal(view.chat.question, null, "the record has not caught up, and the same question does not bring the card back");
+  assert.equal(view.chat.question, null);
 });
 
-test("a typed answer goes as words, and a refusal puts the card back with the reason", async () => {
-  const { view } = panel([page({ question: QUESTION })]);
-  view.chat = fold(empty(), page({ question: QUESTION }));
-  const card = questionCard(QUESTION, COORDINATOR);
-  const seen = [];
-  view.client.answerQuestion = async (space, id, how) => {
-    seen.push(how);
+test("a three-question dialog shows all three cards at once, each with its header and options", () => {
+  const { view } = asked(THREE);
+  const drawn = drawCards(view);
+  assert.deepEqual(drawn.cards.map((c) => [c.index, c.total, c.multi, c.last]), [
+    [0, 3, false, false],
+    [1, 3, true, false],
+    [2, 3, false, true],
+  ]);
+  for (const word of ["Which host?", "Which extras?", "Which region?", "Tail them".toLowerCase(), "Europe", "$ logs --tail\n  ok", "Host \u00b7 1 of 3", "Extras \u00b7 2 of 3 \u00b7 pick several"]) {
+    assert.ok(drawn.words.includes(word), `the cards say ${word}`);
+  }
+  assert.ok(drawn.words.includes("\u2610"), "a pick-several option has a checkbox");
+  assert.ok(drawn.words.includes("\u25cb"), "a pick-one option has a radio");
+});
+
+test("the answers are given in any order, sent together once every question has one, in dialog order", async () => {
+  const { view, sent } = asked(THREE);
+  const card = (i) => drawCards(view).cards[i];
+  // Last question first, then the pick-several (two ticks), and Send is not ready yet.
+  view.pick(card(2), 2);
+  view.pick(card(1), 3);
+  view.pick(card(1), 1);
+  await view.sendDialog(card(2));
+  assert.deepEqual(sent, [], "a question is missing, so nothing is sent");
+  assert.match(view.answerRefusal.text, /question 1/);
+  view.pick(card(0), 1);
+  view.pick(card(0), 2);
+  await view.sendDialog(card(2));
+  assert.deepEqual(sent, [
+    { space: COORDINATOR, id: "toolu_three", how: { answers: [{ options: [2] }, { options: [1, 3] }, { options: [2] }] } },
+  ]);
+  assert.equal(view.chat.question, null);
+});
+
+test("a pick-several option is ticked and unticked by pressing it again", () => {
+  const { view } = asked(THREE);
+  const card = drawCards(view).cards[1];
+  view.pick(card, 2);
+  view.pick(card, 2);
+  assert.deepEqual(view.dlg.picks[1], []);
+  view.pick(card, 2);
+  assert.deepEqual(view.dlg.picks[1], [2]);
+});
+
+test("a typed answer goes as words for its question beside the others' choices", async () => {
+  const { view, sent } = asked(THREE);
+  const cards = drawCards(view).cards;
+  view.pick(cards[0], 1);
+  view.dlg.inputs[1].set_value("  only audit logs ");
+  view.pick(cards[2], 1);
+  view.dlg.inputs[2].set_value("ap-south");
+  await view.sendDialog(cards[2]);
+  assert.deepEqual(sent[0].how.answers, [{ options: [1] }, { options: [], text: "only audit logs" }, { options: [], text: "ap-south" }]);
+});
+
+test("dialogAnswers: pressing an option drops its words, words beat a stale pick, both go for pick-several", () => {
+  const cards = questionCards(THREE, COORDINATOR);
+  assert.deepEqual(dialogAnswers(cards, [[1], [2, 1], []], ["", "words", "later"]), {
+    answers: [{ options: [1] }, { options: [1, 2], text: "words" }, { options: [], text: "later" }],
+    missing: [],
+  });
+  assert.deepEqual(dialogAnswers(cards, [[], [], []], ["", "", " "]).missing, [0, 1, 2]);
+});
+
+test("a refusal leaves every card in place with the reason in one line, and nothing is lost", async () => {
+  const { view } = asked(THREE);
+  view.client.answerQuestion = async () => {
     const error = new Error("that question is not waiting any more. Nothing was answered");
     error.name = "ServiceError";
     throw error;
   };
-  await view.respond(card, "  later please ");
-  assert.deepEqual(seen, [{ option: null, text: "later please" }]);
+  const cards = drawCards(view).cards;
+  view.pick(cards[0], 1);
+  view.pick(cards[1], 1);
+  view.dlg.inputs[2].set_value("words");
+  await view.sendDialog(cards[2]);
   assert.equal(view.answerRefusal.text, "that question is not waiting any more. Nothing was answered");
+  assert.equal(view.answerRefusal.card, cards[2].id);
   assert.equal(view.answering, null);
-  assert.equal(view.chat.question.id, "toolu_host", "a refused answer leaves the card");
+  assert.equal(view.chat.question.id, "toolu_three", "a refused answer leaves the cards");
+  assert.deepEqual(view.dlg.picks.slice(0, 2), [[1], [1]], "and what was picked");
+  assert.equal(view.dlg.inputs[2].value(), "words", "and what was typed");
 });
 
 test("a send while a question waits shows no host error, keeps the words, and sends them once it is answered", async () => {
-  const { view, calls } = panel([page({ question: QUESTION })]);
-  view.chat = fold(empty(), page({ question: QUESTION }));
-  view.client.answerQuestion = async () => ({ answered: true });
+  const { view, calls } = asked(QUESTION);
   view.input.set_value("also, check the gate");
   await view.send();
   assert.equal(calls.filter((c) => c.method === "POST").length, 0, "nothing reaches the host");
@@ -1031,10 +1126,21 @@ test("a send while a question waits shows no host error, keeps the words, and se
   assert.doesNotMatch(view.refusal, /herdr-core|terminal\.send|blocked/);
   assert.equal(view.input.value(), "also, check the gate", "the typed text stays");
   // Answered: the held message goes.
-  await view.answerTerminal(questionCard(QUESTION, COORDINATOR), { option: 1 });
+  await view.answerTerminal(questionCards(QUESTION, COORDINATOR)[0], { answers: [{ options: [1] }] });
   const posted = calls.filter((c) => c.method === "POST" && c.path === "/api/chat");
   assert.deepEqual(posted.map((c) => c.body.text), ["also, check the gate"]);
   assert.equal(view.refusal, null);
+});
+
+test("the Needs you mark is on while the cards are shown and goes when the terminal answered them", () => {
+  const { view } = asked(THREE);
+  assert.equal(isAsking(herdr.shared("shprd.chat.asking"), COORDINATOR), true, "cards shown, mark on");
+  // Answered in the terminal meanwhile: the next page has no question.
+  view.chat = fold(view.chat, page({ question: null }));
+  view.syncDialog();
+  assert.equal(isAsking(herdr.shared("shprd.chat.asking"), COORDINATOR), false, "cards gone, mark gone");
+  assert.equal(view.dlg, null);
+  assert.equal(isAsking({ [COORDINATOR]: Date.now() - 60_000 }, COORDINATOR), false, "a flag nobody renewed lapses");
 });
 
 test("a typed question_waiting from the service is the same held send, not the raw error", async () => {
@@ -1073,7 +1179,7 @@ test("the Needs you pill scrolls the chat to the question card and outlines it",
   const { view } = panel([page({ question: QUESTION, messages: msgs })]);
   view.chat = fold(empty(), page({ question: QUESTION, messages: msgs }));
   view.scroll = ScrollHandle.new();
-  const list = [questionCard(QUESTION, COORDINATOR)];
+  const list = questionCards(QUESTION, COORDINATOR);
   const rows = timeline(view.chat, list);
   const cardAt = rows.findIndex((row) => row.kind === "card");
   assert.ok(cardAt > 0, "the card is a row after the messages");
@@ -1089,10 +1195,8 @@ test("the Needs you pill scrolls the chat to the question card and outlines it",
 });
 
 test("a question answered but still pending after the grace is shown disabled, never answered twice", async () => {
-  const { view } = panel([page({ question: QUESTION })]);
-  view.client.answerQuestion = async () => ({ answered: true });
-  view.chat = fold(empty(), page({ question: QUESTION }));
-  await view.answerTerminal(questionCard(QUESTION, COORDINATOR), { option: 1 });
+  const { view } = asked(QUESTION);
+  await view.answerTerminal(questionCards(QUESTION, COORDINATOR)[0], { answers: [{ options: [1] }] });
   assert.equal(view.answered(QUESTION.id), true, "hidden while the record catches up");
   const realNow = Date.now;
   try {
@@ -1101,7 +1205,7 @@ test("a question answered but still pending after the grace is shown disabled, n
     // pressing it again would type its keys blind into whatever shows then.
     assert.equal(view.answered(QUESTION.id), false, "the card is back");
     assert.equal(view.answeredQ, QUESTION.id, "and it knows it was answered");
-    const again = await view.answerTerminal(questionCard(QUESTION, COORDINATOR), { option: 2 });
+    const again = await view.answerTerminal(questionCards(QUESTION, COORDINATOR)[0], { answers: [{ options: [2] }] });
     assert.equal(again, undefined);
     assert.equal(view.answeredQ, QUESTION.id, "a second press is refused");
   } finally {
@@ -1760,7 +1864,7 @@ test("SHP-303: a collapse of an earlier message while following keeps the end in
 
 test("SHP-303: a task opened at its waiting card stays at the card through ticks and new rows; reaching the bottom follows again", () => {
   const { view, spot } = follower();
-  const list = [questionCard(QUESTION, COORDINATOR)];
+  const list = questionCards(QUESTION, COORDINATOR);
   const frameWith = () => {
     const rows = timeline(view.windowOf(view.chat), list);
     view.scroll.revealed = [];

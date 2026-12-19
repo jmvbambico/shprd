@@ -156,6 +156,9 @@ pub struct QuestionOption {
     pub label: String,
     /// What choosing it means; may be empty.
     pub description: String,
+    /// The preview the dialog shows beside it when it is focused (markdown or
+    /// plain text, kept as written); empty when the option has none.
+    pub preview: String,
 }
 
 /// One question of a dialog the agent is waiting on.
@@ -227,6 +230,18 @@ pub fn claude_pending_question(bytes: &[u8]) -> Option<PendingQuestion> {
     pending
 }
 
+/// An option's preview as written (its line breaks and indentation matter), or
+/// empty when it has none.
+fn preview_of(option: &Value) -> String {
+    option
+        .get("preview")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim_matches('\n')
+        .trim_end()
+        .to_owned()
+}
+
 /// One `AskUserQuestion` tool_use block as a pending question.
 fn question_of(block: &Value) -> Option<PendingQuestion> {
     let id = block.get("id")?.as_str()?.to_owned();
@@ -256,6 +271,7 @@ fn question_of(block: &Value) -> Option<PendingQuestion> {
                         .map(|option| QuestionOption {
                             label: text(option, "label"),
                             description: text(option, "description"),
+                            preview: preview_of(option),
                         })
                         .collect()
                 })

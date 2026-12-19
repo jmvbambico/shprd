@@ -251,6 +251,36 @@ impl Fixture {
         }));
     }
 
+    /// The coordinator's agent calls its question tool with three questions: a
+    /// pick-one, a pick-several (with an option preview) and a pick-one.
+    fn ask_three(&self, id: &str) {
+        self.append_line(json!({
+            "type": "assistant",
+            "isSidechain": false,
+            "message": {"role": "assistant", "content": [{
+                "type": "tool_use", "id": id, "name": "AskUserQuestion",
+                "input": {"questions": [
+                    {"header": "Host", "question": "Which host?", "multiSelect": false,
+                     "options": [
+                        {"label": "Fly", "description": "edge"},
+                        {"label": "Render", "description": "simple"},
+                     ]},
+                    {"header": "Extras", "question": "Which extras?", "multiSelect": true,
+                     "options": [
+                        {"label": "Logs", "description": "tail them", "preview": "$ logs --tail\n  ok"},
+                        {"label": "Metrics", "description": "graph them"},
+                        {"label": "Alerts", "description": "page me"},
+                     ]},
+                    {"header": "Region", "question": "Which region?", "multiSelect": false,
+                     "options": [
+                        {"label": "eu", "description": "Europe"},
+                        {"label": "us", "description": "America"},
+                     ]},
+                ]},
+            }]},
+        }));
+    }
+
     /// Appends one message to the coordinator's record, as a CLI would.
     fn append(&self, from_the_person: bool, words: &str) {
         use std::io::Write;
@@ -1373,11 +1403,13 @@ async fn a_waiting_question_is_on_the_page_from_the_first_read_and_goes_when_ans
     let reply = fixture.chat("coordinator", "").await;
     let question = &reply.body["question"];
     assert_eq!(question["id"], "toolu_1");
-    assert_eq!(question["header"], "Host");
-    assert_eq!(question["question"], "Set the host to herdr-desktop?");
-    assert_eq!(question["options"][1]["label"], "No");
-    assert_eq!(question["options"][1]["description"], "leave it");
-    assert_eq!(question["answerable"], true);
+    let first = &question["questions"][0];
+    assert_eq!(first["header"], "Host");
+    assert_eq!(first["question"], "Set the host to herdr-desktop?");
+    assert_eq!(first["options"][1]["label"], "No");
+    assert_eq!(first["options"][1]["description"], "leave it");
+    assert_eq!(first["options"][1]["preview"], "");
+    assert_eq!(first["multi_select"], false);
     fixture.append_line(json!({
         "type": "user", "isSidechain": false,
         "message": {"role": "user", "content": [
@@ -1395,7 +1427,7 @@ async fn answering_a_choice_presses_down_to_its_row_then_enter() {
     let reply = fixture
         .send(answer_call(
             &fixture,
-            json!({"space": "coordinator", "id": "toolu_1", "option": 2}),
+            json!({"space": "coordinator", "id": "toolu_1", "answers": [{"options": [2]}]}),
         ))
         .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
@@ -1422,7 +1454,7 @@ async fn the_first_and_last_options_are_accepted_and_option_zero_is_refused() {
         let reply = fixture
             .send(answer_call(
                 &fixture,
-                json!({"space": "coordinator", "id": "toolu_1", "option": option}),
+                json!({"space": "coordinator", "id": "toolu_1", "answers": [{"options": [option]}]}),
             ))
             .await;
         assert_eq!(
@@ -1435,7 +1467,7 @@ async fn the_first_and_last_options_are_accepted_and_option_zero_is_refused() {
     let zero = fixture
         .send(answer_call(
             &fixture,
-            json!({"space": "coordinator", "id": "toolu_1", "option": 0}),
+            json!({"space": "coordinator", "id": "toolu_1", "answers": [{"options": [0]}]}),
         ))
         .await;
     assert_eq!(zero.status, StatusCode::BAD_REQUEST);
@@ -1462,7 +1494,7 @@ async fn answering_with_words_goes_to_type_something_types_them_and_presses_ente
     let reply = fixture
         .send(answer_call(
             &fixture,
-            json!({"space": "coordinator", "id": "toolu_1", "text": " later,\nplease "}),
+            json!({"space": "coordinator", "id": "toolu_1", "answers": [{"text": " later,\nplease "}]}),
         ))
         .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
@@ -1489,14 +1521,14 @@ async fn an_answer_to_a_question_that_is_not_waiting_presses_nothing() {
     let stale = fixture
         .send(answer_call(
             &fixture,
-            json!({"space": "coordinator", "id": "toolu_0", "option": 1}),
+            json!({"space": "coordinator", "id": "toolu_0", "answers": [{"options": [1]}]}),
         ))
         .await;
     assert_eq!(stale.status, StatusCode::CONFLICT);
     let beyond = fixture
         .send(answer_call(
             &fixture,
-            json!({"space": "coordinator", "id": "toolu_1", "option": 3}),
+            json!({"space": "coordinator", "id": "toolu_1", "answers": [{"options": [3]}]}),
         ))
         .await;
     assert_eq!(beyond.status, StatusCode::BAD_REQUEST);
@@ -1504,7 +1536,7 @@ async fn an_answer_to_a_question_that_is_not_waiting_presses_nothing() {
         .send(
             Call::post(
                 "/api/chat/answer",
-                json!({"space": "coordinator", "id": "toolu_1", "option": 1}),
+                json!({"space": "coordinator", "id": "toolu_1", "answers": [{"options": [1]}]}),
             )
             .with_token(&fixture.token),
         )
@@ -1539,4 +1571,149 @@ async fn a_send_while_a_question_waits_is_a_typed_question_waiting_and_types_not
         reply.body
     );
     assert!(fixture.recorder.lines().is_empty());
+}
+
+#[tokio::test]
+async fn a_three_question_dialog_is_one_page_field_with_every_card() {
+    let fixture = Fixture::new("claude");
+    fixture.write_session(fixture.repo.path(), "s1.jsonl", &[(true, "go")]);
+    fixture.ask_three("toolu_3");
+    let reply = fixture.chat("coordinator", "").await;
+    let dialog = &reply.body["question"];
+    assert_eq!(dialog["id"], "toolu_3");
+    let cards = dialog["questions"].as_array().unwrap();
+    assert_eq!(cards.len(), 3);
+    assert_eq!(cards[1]["header"], "Extras");
+    assert_eq!(cards[1]["multi_select"], true);
+    assert_eq!(cards[1]["options"][0]["preview"], "$ logs --tail\n  ok");
+    assert_eq!(cards[2]["options"][1]["label"], "us");
+}
+
+/// Three questions, a pick-several in the middle, a typed answer to the last:
+/// the keys are pressed in dialog order, each tab left with its own key, and
+/// the Submit tab takes the Enter.
+#[tokio::test]
+async fn a_three_question_dialog_is_answered_in_order_with_ticks_words_and_a_submit() {
+    let fixture = Fixture::new("claude");
+    fixture.write_session(fixture.repo.path(), "s1.jsonl", &[(true, "go")]);
+    fixture.ask_three("toolu_3");
+    let reply = fixture
+        .send(answer_call(
+            &fixture,
+            json!({"space": "coordinator", "id": "toolu_3", "answers": [
+                {"options": [2]},
+                {"options": [3, 1]},
+                {"text": "ap-south"},
+            ]}),
+        ))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    use AnswerStep::Key;
+    assert_eq!(
+        *fixture.recorder.answers.lock().unwrap(),
+        [(
+            None,
+            vec![
+                // Q1: Render.
+                Key(TermKey::Down),
+                Key(TermKey::Enter),
+                // Q2: Logs (row 0) and Alerts (row 2), then on to the next tab.
+                Key(TermKey::Space),
+                Key(TermKey::Down),
+                Key(TermKey::Down),
+                Key(TermKey::Space),
+                Key(TermKey::Right),
+                // Q3: words, on the row after the two options.
+                Key(TermKey::Down),
+                Key(TermKey::Down),
+                AnswerStep::Text("ap-south".to_string()),
+                Key(TermKey::Enter),
+                // Submit.
+                Key(TermKey::Enter),
+            ]
+        )]
+    );
+}
+
+#[tokio::test]
+async fn a_dialog_answer_must_cover_every_question_and_take_one_choice_for_a_pick_one() {
+    let fixture = Fixture::new("claude");
+    fixture.write_session(fixture.repo.path(), "s1.jsonl", &[(true, "go")]);
+    fixture.ask_three("toolu_3");
+    for answers in [
+        json!([{"options": [1]}, {"options": [1]}]),
+        json!([{"options": [1, 2]}, {"options": [1]}, {"options": [1]}]),
+        json!([{"options": [1]}, {}, {"options": [1]}]),
+        json!([{"options": [1], "text": "both"}, {"options": [1]}, {"options": [1]}]),
+    ] {
+        let reply = fixture
+            .send(answer_call(
+                &fixture,
+                json!({"space": "coordinator", "id": "toolu_3", "answers": answers}),
+            ))
+            .await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    }
+    assert!(fixture.recorder.answers.lock().unwrap().is_empty());
+}
+
+/// The person answers in the terminal while the chat still shows the cards: the
+/// record says so, the chat's answer is refused, and no key is pressed.
+#[tokio::test]
+async fn a_dialog_answered_in_the_terminal_meanwhile_presses_nothing_and_its_cards_go() {
+    let fixture = Fixture::new("claude");
+    fixture.write_session(fixture.repo.path(), "s1.jsonl", &[(true, "go")]);
+    fixture.ask_three("toolu_3");
+    assert!(!fixture.chat("coordinator", "").await.body["question"].is_null());
+    fixture.append_line(json!({
+        "type": "user", "isSidechain": false,
+        "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_3", "content": "answered"}
+        ]},
+    }));
+    let late = fixture
+        .send(answer_call(
+            &fixture,
+            json!({"space": "coordinator", "id": "toolu_3", "answers": [
+                {"options": [1]}, {"options": [1]}, {"options": [1]},
+            ]}),
+        ))
+        .await;
+    assert_eq!(late.status, StatusCode::CONFLICT, "{}", late.body);
+    assert!(fixture.recorder.answers.lock().unwrap().is_empty());
+    assert!(fixture.chat("coordinator", "").await.body["question"].is_null());
+}
+
+/// A lone pick-several question is a dialog with a Submit tab too.
+#[tokio::test]
+async fn a_lone_pick_several_question_ticks_rows_then_moves_on_and_submits() {
+    let fixture = Fixture::new("claude");
+    fixture.write_session(fixture.repo.path(), "s1.jsonl", &[(true, "go")]);
+    fixture.append_line(json!({
+        "type": "assistant", "isSidechain": false,
+        "message": {"role": "assistant", "content": [{
+            "type": "tool_use", "id": "toolu_m", "name": "AskUserQuestion",
+            "input": {"questions": [{"header": "Extras", "question": "Which?", "multiSelect": true,
+                "options": [{"label": "A", "description": ""}, {"label": "B", "description": ""}]}]},
+        }]},
+    }));
+    let reply = fixture
+        .send(answer_call(
+            &fixture,
+            json!({"space": "coordinator", "id": "toolu_m", "answers": [{"options": [2]}]}),
+        ))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(
+        *fixture.recorder.answers.lock().unwrap(),
+        [(
+            None,
+            vec![
+                AnswerStep::Key(TermKey::Down),
+                AnswerStep::Key(TermKey::Space),
+                AnswerStep::Key(TermKey::Right),
+                AnswerStep::Key(TermKey::Enter),
+            ]
+        )]
+    );
 }

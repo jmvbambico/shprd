@@ -1333,6 +1333,36 @@ fn claude_names_the_question_its_terminal_is_waiting_on() {
     assert_eq!(question.options[1].description, "Leave it on auto.");
 }
 
+/// A dialog of several questions keeps all of them, in order, with each option's
+/// preview as written and a pick-several flag.
+#[test]
+fn claude_keeps_every_question_of_a_dialog_with_its_previews() {
+    let line = serde_json::json!({
+        "type": "assistant",
+        "message": {"role": "assistant", "content": [{
+            "type": "tool_use", "id": "toolu_many", "name": "AskUserQuestion",
+            "input": {"questions": [
+                {"header": "A", "question": "First?", "multiSelect": false,
+                 "options": [{"label": "x", "description": "d"}]},
+                {"header": "B", "question": "Second?", "multiSelect": true,
+                 "options": [
+                    {"label": "y", "description": "", "preview": "line 1\n  line 2\n"},
+                    {"label": "z", "description": ""},
+                 ]},
+                {"header": "C", "question": "Third?", "multiSelect": false,
+                 "options": [{"label": "w", "description": ""}]},
+            ]},
+        }]},
+    });
+    let ask = shprd_agents::transcript::claude_pending_question(line.to_string().as_bytes())
+        .expect("a question waits");
+    let headers: Vec<&str> = ask.questions.iter().map(|q| q.header.as_str()).collect();
+    assert_eq!(headers, ["A", "B", "C"]);
+    assert!(ask.questions[1].multi_select);
+    assert_eq!(ask.questions[1].options[0].preview, "line 1\n  line 2");
+    assert_eq!(ask.questions[1].options[1].preview, "");
+}
+
 /// Once the answer is recorded (or the agent went on) nothing waits.
 #[test]
 fn claude_has_no_question_once_it_is_answered() {

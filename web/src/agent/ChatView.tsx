@@ -9,7 +9,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 
 import { ApiError, type ApiClient } from "../api/client";
-import type { ChatMessageDto } from "../gen";
+import type { ChatAnswerItemDto, ChatMessageDto } from "../gen";
 import {
   COORDINATOR,
   WORDS,
@@ -38,6 +38,7 @@ import { AskCard } from "../tasks/AskCard";
 import type { Card } from "../tasks/asks";
 import { onCopyClick, renderMarkdown } from "./markdown";
 import { InlinePassword } from "../screens/InlinePassword";
+import { QuestionCards } from "./QuestionCards";
 import { useChat } from "./useChat";
 
 /** How long "Sent" stands before a question the record still shows waiting gets its buttons back (the window's grace). */
@@ -74,7 +75,7 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
   const [answered, setAnswered] = useState<string | null>(null);
   const [answerFailure, setAnswerFailure] = useState<string | null>(null);
   // A dialog answer the service refused for a stale password: held, asked inline, sent once after the login.
-  const [heldAnswer, setHeldAnswer] = useState<{ id: string; option: number } | null>(null);
+  const [heldAnswer, setHeldAnswer] = useState<{ id: string; answers: ChatAnswerItemDto[] } | null>(null);
   // The message the next send replies to, shown as a strip above the composer.
   const [quote, setQuote] = useState<Quote | null>(null);
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
@@ -92,7 +93,7 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
     [],
   );
 
-  async function answer(id: string, option: number) {
+  async function answer(id: string, answers: ChatAnswerItemDto[]) {
     setAnswerFailure(null);
     setAnswered(id);
     if (graceTimer.current !== null) {
@@ -100,7 +101,7 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
     }
     setHeldAnswer(null);
     try {
-      await client.answerChat({ space, id, option }, { inlineReauth: true });
+      await client.answerChat({ space, id, answers }, { inlineReauth: true });
       retry();
       // The keys are pressed blind: a question the record still shows after the grace was not taken.
       graceTimer.current = setTimeout(() => {
@@ -109,7 +110,7 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
     } catch (failure) {
       setAnswered(null);
       if (failure instanceof ApiError && failure.code === "reauth") {
-        setHeldAnswer({ id, option });
+        setHeldAnswer({ id, answers });
         return;
       }
       setAnswerFailure(failure instanceof Error ? failure.message : "The answer did not go through.");
@@ -419,42 +420,13 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
       </div>
 
       {chat.question !== null ? (
-        <div className="chat-said" role="status" data-kind="note" data-testid="chat-question">
-          <strong>The agent is waiting on a question in its terminal: </strong>
-          {chat.question.header !== "" ? `${chat.question.header} — ` : ""}
-          {chat.question.question}
-          {chat.question.answerable ? null : (
-            <span className="dim">
-              {chat.question.options.length > 0
-                ? ` (${chat.question.options.map((option) => option.label).join(" / ")})`
-                : ""}
-            </span>
-          )}
-          {chat.question.answerable ? (
-            <span className="chat-question-options">
-              {answered === chat.question.id ? (
-                <span className="dim"> Sent, waiting for the agent.</span>
-              ) : (
-                chat.question.options.map((option, index) => (
-                  <button
-                    key={option.label}
-                    type="button"
-                    className="plain-button"
-                    title={option.description}
-                    onClick={() => void answer(chat.question!.id, index + 1)}
-                  >
-                    {option.label}
-                  </button>
-                ))
-              )}
-            </span>
-          ) : null}
-          {answerFailure !== null ? (
-            <span className="chat-said" role="alert" data-kind="problem">
-              {answerFailure}
-            </span>
-          ) : null}
-        </div>
+        <QuestionCards
+          key={chat.question.id}
+          dialog={chat.question}
+          sent={answered === chat.question.id}
+          failure={answerFailure}
+          onSend={(answers) => void answer(chat.question!.id, answers)}
+        />
       ) : null}
 
       {said !== null ? (
@@ -474,7 +446,7 @@ export function ChatView({ client, space, cards = [], onAnswered, coordinatorNam
           onAccepted={() => {
             const held = heldAnswer;
             setHeldAnswer(null);
-            void answer(held.id, held.option);
+            void answer(held.id, held.answers);
           }}
           onCancel={() => setHeldAnswer(null)}
         />

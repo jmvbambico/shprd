@@ -53,10 +53,12 @@ import {
   foldUndo,
 } from "./lib/settings.js";
 import { answeredAsks, errorLine, noticeLine, overlay, read as readOps } from "./lib/optimistic.js";
-import { answerBody, cards as cardsOf, footer, forSpace, questionCard } from "./lib/asks.js";
+import { answerBody, cards as cardsOf, dialogAnswers, footer, forSpace, questionCards } from "./lib/asks.js";
 import {
+  ASKING_KEY,
   COORDINATOR,
   SEND_REFUSED,
+  withAsking,
   TERMINAL_KEY,
   taskTerminal,
   sendWords,
@@ -245,6 +247,8 @@ export default class Chat extends View {
     this.typing = null;
     this.answering = null;
     this.answerRefusal = null;
+    /** The dialog's answers so far: `{ id, picks: [[n…]…], inputs: [InputState…] }`, made when its cards first show. */
+    this.dlg = null;
     /** The terminal question just answered (its id), so its card does not come back before the record catches up. */
     this.answeredQ = null;
     /** When it was answered: the keys are pressed blind, so a question the record still shows pending after `ANSWER_GRACE_MS` was not taken, and its card returns. */
@@ -618,6 +622,7 @@ export default class Chat extends View {
       // A slow read keeps the client; a restarted service is noticed by `attach` (D2).
       onReadError(this, err);
     }
+    this.syncDialog();
     cx.notify();
   }
 
@@ -648,6 +653,7 @@ export default class Chat extends View {
     this.chat = fold(this.chat, named, keep !== null && Date.now() < keep.until ? keep.text : null);
     // The question just answered is over, even while the record has not said so yet.
     if (this.chat.question && this.answered(this.chat.question.id)) this.chat = { ...this.chat, question: null };
+    this.syncDialog();
     this.syncHandles();
     if (keep !== null && (this.chat.session !== was || Date.now() >= keep.until)) this.keep = null;
     // A turn the transcript now holds is no longer an echo; a restart of the agent
@@ -1433,9 +1439,8 @@ export default class Chat extends View {
    * in the terminal meanwhile, the host could not press) puts the card back with
    * the reason under it.
    */
-  async answerTerminal(card, { option = null, text = null }, button = null) {
+  async answerTerminal(card, { answers = [] }, button = null) {
     if (this.answering !== null) return;
-    if (option === null && String(text ?? "").trim() === "") return;
     // A question already answered is answered once: the keys go to the terminal
     // blindly, and a second press lands on whatever it shows by then (D12).
     if (card.question && this.answeredQ === card.question) return;
@@ -1447,24 +1452,88 @@ export default class Chat extends View {
       this.cx.notify();
       return;
     }
-    const said = option === null ? String(text).trim() : (button?.label ?? String(option));
-    this.mark(card, button ?? { busy: "Answering\u2026", chose: said }, "busy");
+    const last = (this.shown ?? []).filter((entry) => entry.from === "terminal" && entry.question === card.question).pop() ?? card;
+    const said = answers.length === 1 ? (answers[0].text ?? (button?.label ?? String(answers[0].options?.[0] ?? ""))) : `${answers.length} answers`;
+    this.mark(last, button ?? { busy: "Answering\u2026", chose: said }, "busy");
     try {
-      await this.client.answerQuestion(this.space ?? COORDINATOR, card.question, { option, text: option === null ? String(text).trim() : null });
+      await this.client.answerQuestion(this.space ?? COORDINATOR, card.question, { answers });
       this.answeredQ = card.question;
       this.answeredAt = Date.now();
       this.typing = null;
       this.draft?.set_value?.("");
       this.answering = null;
-      this.mark(card, button ?? { chose: said }, "chose", { sticky: true });
-      // The card closes now; the record catches up on the next read.
+      this.held().delete(last.id);
+      // The cards close now; the record catches up on the next read.
       this.chat = { ...this.chat, question: null };
+      this.syncDialog();
       this.cx.notify();
       await this.refresh();
       this.releaseHeld(this.slot);
     } catch (err) {
-      this.restore(card, reason(err));
+      // The cards stay, with the reason in one line under the last.
+      this.restore(last, reason(err));
     }
+  }
+
+  /**
+   * Keeps the dialog's answers and the shared *asking* flag in step with the
+   * question the chat holds: a dialog's boxes are made once, when its cards
+   * first show, and the pane's *Needs you* mark is on only while they are.
+   */
+  syncDialog() {
+    const dialog = this.chat?.question ?? null;
+    const shown = dialog !== null && !this.answered(dialog.id);
+    if (shown && this.dlg?.id !== dialog.id) {
+      this.dlg = {
+        id: dialog.id,
+        picks: dialog.questions.map(() => []),
+        inputs: dialog.questions.map(() => InputState.new({ placeholder: "Or type your own answer", value: "" })),
+      };
+    } else if (!shown) {
+      this.dlg = null;
+    }
+    const space = this.space ?? COORDINATOR;
+    const flags = shared(ASKING_KEY) ?? {};
+    const next = withAsking(flags, space, shown);
+    // Written only when it moves, or when the beat is due, so a quiet chat stays quiet.
+    if (shown !== Boolean(flags[space]) || (shown && Date.now() - (flags[space] ?? 0) > 5000)) setShared(ASKING_KEY, next);
+  }
+
+  /** One option pressed: a pick-one card holds it (and drops its words), a pick-several card ticks or unticks it. */
+  pick(card, option) {
+    if (!this.dlg || this.dlg.id !== card.question || this.answering !== null) return;
+    this.answerRefusal = null;
+    const held = this.dlg.picks[card.index] ?? [];
+    if (card.multi) {
+      this.dlg.picks[card.index] = held.includes(option) ? held.filter((n) => n !== option) : [...held, option];
+    } else {
+      this.dlg.picks[card.index] = [option];
+      this.dlg.inputs[card.index]?.set_value?.("");
+      // A dialog of one pick-one question is answered by the press itself.
+      if (card.lone) {
+        this.sendDialog(card);
+        return;
+      }
+    }
+    this.cx.notify();
+  }
+
+  /** The dialog's answers as they stand: `answers` for the service and the `missing` questions. */
+  dialogState(card) {
+    const cards = (this.shown ?? []).filter((entry) => entry.from === "terminal" && entry.question === card.question);
+    const texts = (this.dlg?.inputs ?? []).map((input) => input?.value?.() ?? "");
+    return { cards, ...dialogAnswers(cards, this.dlg?.picks ?? [], texts) };
+  }
+
+  /** Sends every question's answer together, once each has one. */
+  async sendDialog(card) {
+    const { answers, missing } = this.dialogState(card);
+    if (missing.length > 0) {
+      this.answerRefusal = { card: card.id, text: `Answer ${missing.map((i) => `question ${i + 1}`).join(", ")} first, then send.` };
+      this.cx.notify();
+      return;
+    }
+    await this.answerTerminal(card, { answers });
   }
 
   /**
@@ -1545,7 +1614,11 @@ export default class Chat extends View {
 
   /** Sends the words typed on a card: the answer of an ask, or a reply to the agent of a notice. */
   async respond(card, text) {
-    if (card.from === "terminal") return this.answerTerminal(card, { text });
+    if (card.from === "terminal") {
+      this.dlg?.inputs?.[card.index]?.set_value?.(String(text));
+      if (card.multi) this.dlg.picks[card.index] = [];
+      return this.sendDialog(card);
+    }
     if ((card.asks ?? []).length > 0 || card.ask) return this.answer(card, text);
     const body = outgoing(card.task || COORDINATOR, text);
     if (!body || this.answering !== null) return;
@@ -1601,10 +1674,10 @@ export default class Chat extends View {
     const open = this.asks ? { ...this.asks, asks: (this.asks.asks ?? []).filter((ask) => !gone.has(`${ask.task}/${ask.id}`)) } : this.asks;
     // The question the agent's terminal waits on is a card of this chat, at the
     // bottom; the one just answered stays away until the record says it is over.
-    const asked = this.chat?.question && !this.answered(this.chat.question.id) ? questionCard(this.chat.question, this.space ?? COORDINATOR) : null;
-    const live = [...cardsOf(board, open), ...(asked ? [asked] : [])];
+    const asked = this.chat?.question && !this.answered(this.chat.question.id) ? questionCards(this.chat.question, this.space ?? COORDINATOR) : [];
+    const live = [...cardsOf(board, open), ...asked];
     // A card the person just answered stays, saying what they chose, until the service stops listing it.
-    const every = this.held().size === 0 ? live : [...cardsOf(board, this.asks), ...(asked ? [asked] : [])].filter((card) => this.held().has(card.id) || live.some((have) => have.id === card.id));
+    const every = this.held().size === 0 ? live : [...cardsOf(board, this.asks), ...asked].filter((card) => this.held().has(card.id) || live.some((have) => have.id === card.id));
     for (const id of [...this.held().keys()]) if (!every.some((card) => card.id === id)) this.held().delete(id);
     const list = this.space === null ? [] : forSpace(every, this.space);
     this.shown = list;
@@ -1694,7 +1767,7 @@ export default class Chat extends View {
     const card = (this.shown ?? []).find((c) => c.from === "terminal");
     if (!card) return;
     if (words !== null) this.respond(card, words);
-    else if (card.buttons[n - 1]) this.choose(card, card.buttons[n - 1]);
+    else if (card.options[n - 1]) this.pick(card, n);
   }
 
   /**
@@ -2296,24 +2369,16 @@ export default class Chat extends View {
           .border_1()
           .border_color(refused ? colors.red : lit ? t.foreground : card_.notice ? t.border : tone_)
           .bg(lit ? t.selected ?? t.raised : t.raised)
-          .child(div().text_size(TEXT.id).font_medium().text_color(tone_).child(card_.title))
+          .child(
+            div()
+              .text_size(TEXT.id)
+              .font_medium()
+              .text_color(tone_)
+              .child(card_.from === "terminal" && card_.total > 1 ? `${card_.title} \u00b7 ${card_.index + 1} of ${card_.total}${card_.multi ? " \u00b7 pick several" : ""}` : card_.from === "terminal" && card_.multi ? `${card_.title} \u00b7 pick several` : card_.title),
+          )
           .child(div().text_size(TEXT.body).text_color(t.foreground).child(card_.text))
           .when(sent, (el) => el.child(div().text_size(TEXT.label).text_color(t.dim).child(ANSWER_WAITING)))
-          .when(!sent && card_.from === "terminal" && pressed === null && (card_.options ?? []).length > 0, (el) =>
-            el.child(
-              v_flex()
-                .gap(3)
-                .children(
-                  card_.options.map((option) =>
-                    v_flex()
-                      .child(div().text_size(TEXT.body).font_medium().text_color(t.foreground).child(`${option.answer}. ${option.label}`))
-                      .when(option.description !== "", (inner) =>
-                        inner.child(div().pl(14).text_size(TEXT.label).text_color(t.muted).child(option.description)),
-                      ),
-                  ),
-                ),
-            ),
-          )
+          .when(!sent && card_.from === "terminal" && !(card_.last && pressed !== null), (el) => el.child(this.dialogBody(t, colors, card_, busy)))
           .when(card_.verb !== null, (el) =>
             el.child(
               div()
@@ -2369,6 +2434,73 @@ export default class Chat extends View {
           ),
       ),
     );
+  }
+
+  /**
+   * The body of one question card of a dialog: its options (a checkbox each when
+   * the question takes several, a radio when one), each with what it means and
+   * its preview, the box for the person's own words, and, on the last card, the
+   * row that sends every answer together.
+   */
+  dialogBody(t, colors, card_, busy) {
+    const picks = this.dlg?.id === card_.question ? (this.dlg.picks[card_.index] ?? []) : [];
+    const input = this.dlg?.id === card_.question ? this.dlg.inputs[card_.index] : null;
+    const state = card_.last ? this.dialogState(card_) : null;
+    const total = state?.cards.length ?? 0;
+    const done = total - (state?.missing.length ?? 0);
+    return v_flex()
+      .gap(6)
+      .child(
+        v_flex()
+          .gap(4)
+          .children(
+            (card_.options ?? []).map((option) => {
+              const on = picks.includes(option.answer);
+              const glyph = card_.multi ? (on ? "\u2611" : "\u2610") : on ? "\u25cf" : "\u25cb";
+              return v_flex()
+                .id(`chat-pick-${card_.id}-${option.answer}`)
+                .gap(2)
+                .px(6)
+                .py(4)
+                .rounded(RADIUS.control)
+                .border_1()
+                .border_color(on ? t.accent : t.border)
+                .when(!busy, (el) => el.cursor_pointer().hover((style) => style.bg(t.hover)).on_click(clickPress(() => this.pick(card_, option.answer))))
+                .child(
+                  h_flex()
+                    .gap(6)
+                    .items_start()
+                    .child(div().flex_none().text_size(TEXT.body).text_color(on ? t.accent : t.muted).child(glyph))
+                    .child(div().text_size(TEXT.body).font_medium().text_color(t.foreground).child(option.label)),
+                )
+                .when(option.description !== "", (inner) => inner.child(div().pl(20).text_size(TEXT.label).text_color(t.muted).child(option.description)))
+                .when(option.preview !== "", (inner) =>
+                  inner.child(
+                    div().pl(20).child(
+                      div()
+                        .p(6)
+                        .rounded(RADIUS.control)
+                        .bg(t.background)
+                        .font_family("JetBrains Mono")
+                        .text_size(TEXT.label)
+                        .text_color(t.foreground)
+                        .child(option.preview),
+                    ),
+                  ),
+                );
+            }),
+          ),
+      )
+      .when(input !== null, (el) => el.child(div().w_full().child(Input.new(input))))
+      .when(card_.last, (el) =>
+        el.child(
+          h_flex()
+            .gap(8)
+            .items_center()
+            .child(this.button(t, total > 1 ? `Send answers (${done} of ${total})` : "Send answer", () => this.sendDialog(card_), busy || done < total))
+            .when(done < total, (row) => row.child(div().text_size(TEXT.label).text_color(t.dim).child("Answer every question to send."))),
+        ),
+      );
   }
 
   /** The words a card takes: a button that opens the box, then the box with Send and Cancel. */

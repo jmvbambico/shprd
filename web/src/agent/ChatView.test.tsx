@@ -2,7 +2,7 @@
 
 // @vitest-environment jsdom
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { json, refusal, scripted, type Answer } from "../settings/testkit";
@@ -36,56 +36,106 @@ function chatPage(over: Record<string, unknown> = {}) {
 }
 
 describe("ChatView: the terminal's question", () => {
+  const option = (label: string, extra: Record<string, string> = {}) => ({ label, description: "", preview: "", ...extra });
   const question = {
     id: "q1",
-    header: "Pick",
-    question: "Which one?",
-    options: [
-      { label: "First", description: "" },
-      { label: "Second", description: "" },
-    ],
-    multi_select: false,
-    more: 0,
-    answerable: true,
+    questions: [{ header: "Pick", question: "Which one?", options: [option("First"), option("Second")], multi_select: false }],
   };
+  const three = {
+    id: "q3",
+    questions: [
+      { header: "Host", question: "Which host?", options: [option("Fly", { description: "edge" }), option("Render")], multi_select: false },
+      {
+        header: "Extras",
+        question: "Which extras?",
+        options: [option("Logs", { preview: "$ logs --tail" }), option("Metrics"), option("Alerts")],
+        multi_select: true,
+      },
+      { header: "Region", question: "Which region?", options: [option("eu"), option("us")], multi_select: false },
+    ],
+  };
+  const answerReply = json(200, { space: "coordinator", answered: true });
 
-  it("draws the buttons again when the record still shows the question after the grace (a3 minor)", async () => {
-    const { api, calls } = scripted({
-      "GET /api/chat": () => json(200, chatPage({ question })),
+  it("draws every question of a dialog as a card with its options, descriptions and previews", async () => {
+    const { api } = scripted({
+      "GET /api/chat": json(200, chatPage({ question: three })),
       "GET /api/changes": QUIET,
-      "POST /api/chat/answer": () => json(200, { space: "coordinator", answered: true }),
     });
     render(<ChatView client={api} space="coordinator" />);
-    const second = await screen.findByRole("button", { name: "Second" }, { timeout: 10_000 });
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const armed = vi.spyOn(globalThis, "setTimeout");
-    // The answer's reply lands over real macrotasks: wait for the exact state change, the grace timer armed.
-    const graceArmed = async (times: number) => {
-      for (let i = 0; i < 5000 && armed.mock.calls.filter((c) => c[1] === ANSWER_GRACE_MS).length < times; i++) {
-        await new Promise<void>((resolve) => realTimeout(resolve, 0));
-        await act(async () => {
-          await vi.advanceTimersByTimeAsync(0);
-        });
-      }
-      expect(armed.mock.calls.filter((c) => c[1] === ANSWER_GRACE_MS).length).toBe(times);
-    };
-    try {
-      fireEvent.click(second);
-      await graceArmed(1);
-      expect(screen.getByText(/Sent, waiting for the agent/)).toBeTruthy();
-      expect(screen.queryByRole("button", { name: "Second" })).toBeNull();
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(ANSWER_GRACE_MS + 10);
-      });
-      expect(screen.getByRole("button", { name: "Second" })).toBeTruthy();
-      expect(screen.queryByText(/Sent, waiting for the agent/)).toBeNull();
-      fireEvent.click(screen.getByRole("button", { name: "First" }));
-      await graceArmed(2);
-      expect(calls.filter((c) => c.method === "POST" && c.url.startsWith("/api/chat/answer")).length).toBe(2);
-    } finally {
-      armed.mockRestore();
-      vi.useRealTimers();
-    }
+    await screen.findByText("Which host?");
+    expect(screen.getByText("Which extras?")).toBeTruthy();
+    expect(screen.getByText("Which region?")).toBeTruthy();
+    expect(within(screen.getByTestId("chat-question")).getAllByRole("region").length).toBe(3);
+    expect(screen.getByText("edge")).toBeTruthy();
+    expect(screen.getByText("$ logs --tail")).toBeTruthy();
+    expect(screen.getAllByRole("checkbox").length).toBe(3);
+    expect(screen.getAllByRole("radio").length).toBe(4);
+    expect(screen.getAllByPlaceholderText("Or type your own answer").length).toBe(3);
+    expect(screen.getByTestId("chat-question").textContent).not.toMatch(/in the terminal/);
+  });
+
+  it("sends the answers of a three-question dialog together, given in any order, with ticks and words", async () => {
+    const { api, calls } = scripted({
+      "GET /api/chat": json(200, chatPage({ question: three })),
+      "GET /api/changes": QUIET,
+      "POST /api/chat/answer": answerReply,
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    await screen.findByText("Which host?");
+    const send = () => screen.getByRole("button", { name: /Send answers/ });
+    // The last question first, then the ticks, then the first.
+    fireEvent.change(screen.getByLabelText("Your own answer to question 3"), { target: { value: "ap-south" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: /Alerts/ }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /Logs/ }));
+    fireEvent.click(send());
+    expect(screen.getByText(/Answer question 1 first/)).toBeTruthy();
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+    fireEvent.click(screen.getByRole("radio", { name: /Render/ }));
+    expect(send().textContent).toContain("3 of 3");
+    fireEvent.click(send());
+    await screen.findByText(/Sent, waiting for the agent/);
+    expect(calls.find((c) => c.method === "POST")?.body).toEqual({
+      space: "coordinator",
+      id: "q3",
+      answers: [{ options: [2] }, { options: [1, 3] }, { options: [], text: "ap-south" }],
+    });
+  });
+
+  it("answers a lone pick-one question with the press of an option", async () => {
+    const { api, calls } = scripted({
+      "GET /api/chat": json(200, chatPage({ question })),
+      "GET /api/changes": QUIET,
+      "POST /api/chat/answer": answerReply,
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    fireEvent.click(await screen.findByRole("radio", { name: /Second/ }));
+    await screen.findByText(/Sent, waiting for the agent/);
+    expect(calls.find((c) => c.method === "POST")?.body).toEqual({ space: "coordinator", id: "q1", answers: [{ options: [2] }] });
+  });
+
+  it("counts options from 1: the first sends 1", async () => {
+    const { api, calls } = scripted({
+      "GET /api/chat": json(200, chatPage({ question })),
+      "GET /api/changes": QUIET,
+      "POST /api/chat/answer": answerReply,
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    fireEvent.click(await screen.findByRole("radio", { name: /First/ }));
+    await screen.findByText(/Sent, waiting for the agent/);
+    expect(calls.find((c) => c.method === "POST")?.body).toEqual({ space: "coordinator", id: "q1", answers: [{ options: [1] }] });
+  });
+
+  it("takes a typed answer to a lone question", async () => {
+    const { api, calls } = scripted({
+      "GET /api/chat": json(200, chatPage({ question })),
+      "GET /api/changes": QUIET,
+      "POST /api/chat/answer": answerReply,
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    fireEvent.change(await screen.findByLabelText("Your own answer"), { target: { value: " third one " } });
+    fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+    await screen.findByText(/Sent, waiting for the agent/);
+    expect(calls.find((c) => c.method === "POST")?.body).toEqual({ space: "coordinator", id: "q1", answers: [{ options: [], text: "third one" }] });
   });
 
   it("holds a dialog answer refused for a stale password and sends it once after the login (MS5)", async () => {
@@ -100,7 +150,7 @@ describe("ChatView: the terminal's question", () => {
     const fullPage = vi.fn();
     api.onReauth(fullPage);
     render(<ChatView client={api} space="coordinator" />);
-    fireEvent.click(await screen.findByRole("button", { name: "Second" }));
+    fireEvent.click(await screen.findByRole("radio", { name: /Second/ }));
     const field = await screen.findByLabelText("Your password");
     expect(fullPage).not.toHaveBeenCalled();
     fireEvent.change(field, { target: { value: "pw" } });
@@ -108,55 +158,56 @@ describe("ChatView: the terminal's question", () => {
     await screen.findByText(/Sent, waiting for the agent/);
     const posts = calls.filter((c) => c.method === "POST" && c.url === "/api/chat/answer");
     expect(posts.length).toBe(2);
-    expect(posts[1]?.body).toEqual({ space: "coordinator", id: "q1", option: 2 });
+    expect(posts[1]?.body).toEqual({ space: "coordinator", id: "q1", answers: [{ options: [2] }] });
   });
 
-  it("answers with the option pressed, through the service, and says it was sent (D50)", async () => {
-    const { api, calls } = scripted({
-      "GET /api/chat": json(200, chatPage({ question })),
-      "GET /api/changes": QUIET,
-      "POST /api/chat/answer": json(200, { space: "coordinator", answered: true }),
-    });
-    render(<ChatView client={api} space="coordinator" />);
-    fireEvent.click(await screen.findByRole("button", { name: "Second" }));
-    await screen.findByText(/Sent, waiting for the agent/);
-    expect(calls.find((c) => c.method === "POST")?.body).toEqual({ space: "coordinator", id: "q1", option: 2 });
-  });
-
-  it("counts options from 1: the first button sends 1 and the last sends the option count (SHP-177)", async () => {
-    const { api, calls } = scripted({
-      "GET /api/chat": json(200, chatPage({ question })),
-      "GET /api/changes": QUIET,
-      "POST /api/chat/answer": json(200, { space: "coordinator", answered: true }),
-    });
-    render(<ChatView client={api} space="coordinator" />);
-    fireEvent.click(await screen.findByRole("button", { name: "First" }));
-    await screen.findByText(/Sent, waiting for the agent/);
-    expect(calls.find((c) => c.method === "POST")?.body).toEqual({ space: "coordinator", id: "q1", option: 1 });
-  });
-
-  it("draws no buttons for a multi-select question: the service marks it not answerable, so the terminal is where it is answered", async () => {
-    const { api, calls } = scripted({
-      "GET /api/chat": json(200, chatPage({ question: { ...question, multi_select: true, answerable: false } })),
-      "GET /api/changes": QUIET,
-    });
-    render(<ChatView client={api} space="coordinator" />);
-    await screen.findByTestId("chat-question");
-    expect(screen.queryByRole("button", { name: "First" })).toBeNull();
-    expect(screen.getByTestId("chat-question").textContent).toContain("First / Second");
-    expect(calls.some((c) => c.method === "POST")).toBe(false);
-  });
-
-  it("puts the buttons back and says why when the answer did not go through", async () => {
+  it("keeps every card and what was picked, with one line saying why, when the answer did not go through", async () => {
     const { api } = scripted({
-      "GET /api/chat": json(200, chatPage({ question })),
+      "GET /api/chat": json(200, chatPage({ question: three })),
       "GET /api/changes": QUIET,
       "POST /api/chat/answer": refusal(409, "conflict", "the question has moved on"),
     });
     render(<ChatView client={api} space="coordinator" />);
-    fireEvent.click(await screen.findByRole("button", { name: "First" }));
+    await screen.findByText("Which host?");
+    fireEvent.click(screen.getByRole("radio", { name: /Fly/ }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /Metrics/ }));
+    fireEvent.click(screen.getByRole("radio", { name: /us/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Send answers/ }));
     await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("the question has moved on"));
-    expect(screen.getByRole("button", { name: "First" })).toBeDefined();
+    expect(within(screen.getByTestId("chat-question")).getAllByRole("region").length).toBe(3);
+    expect((screen.getByRole("radio", { name: /Fly/ }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole("checkbox", { name: /Metrics/ }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole("button", { name: /Send answers/ }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("draws the cards again when the record still shows the dialog after the grace", async () => {
+    const { api } = scripted({
+      "GET /api/chat": () => json(200, chatPage({ question })),
+      "GET /api/changes": QUIET,
+      "POST /api/chat/answer": answerReply,
+    });
+    render(<ChatView client={api} space="coordinator" />);
+    const second = await screen.findByRole("radio", { name: /Second/ }, { timeout: 10_000 });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const armed = vi.spyOn(globalThis, "setTimeout");
+    try {
+      fireEvent.click(second);
+      for (let i = 0; i < 5000 && armed.mock.calls.filter((c) => c[1] === ANSWER_GRACE_MS).length < 1; i++) {
+        await new Promise<void>((resolve) => realTimeout(resolve, 0));
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        });
+      }
+      expect(screen.getByText(/Sent, waiting for the agent/)).toBeTruthy();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ANSWER_GRACE_MS + 10);
+      });
+      expect(screen.queryByText(/Sent, waiting for the agent/)).toBeNull();
+      expect((screen.getByRole("radio", { name: /Second/ }) as HTMLInputElement).disabled).toBe(false);
+    } finally {
+      armed.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });
 

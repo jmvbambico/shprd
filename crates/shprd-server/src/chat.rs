@@ -35,8 +35,9 @@ use shprd_core::state::{RunState, Task};
 use crate::api::AppState;
 use crate::attachments;
 use crate::dto::{
-    ChatAnswerDto, ChatAnswerReply, ChatDto, ChatMessageDto, ChatOptionDto, ChatQuestionDto,
-    ChatSendDto, ChatSendReply, ChatStopDto, ChatStopReply, ChatToolDto,
+    ChatAnswerDto, ChatAnswerItemDto, ChatAnswerReply, ChatDto, ChatMessageDto, ChatOptionDto,
+    ChatQuestionDto, ChatQuestionItemDto, ChatSendDto, ChatSendReply, ChatStopDto, ChatStopReply,
+    ChatToolDto,
 };
 use crate::error::ApiReject;
 use crate::ledger;
@@ -363,29 +364,33 @@ pub(crate) fn page(
     Ok(answer)
 }
 
-/// The card a pending question is, as a client draws it: the dialog's first
-/// question with its choices.
+/// The cards a pending dialog is, as a client draws them: every question with
+/// its choices and their previews.
 fn question_dto(pending: &PendingQuestion) -> ChatQuestionDto {
-    let first = &pending.questions[0];
     ChatQuestionDto {
         id: pending.id.clone(),
-        header: first.header.clone(),
-        question: first.question.clone(),
-        options: first
-            .options
+        questions: pending
+            .questions
             .iter()
-            .map(|option| ChatOptionDto {
-                label: option.label.clone(),
-                description: option.description.clone(),
+            .map(|question| ChatQuestionItemDto {
+                header: question.header.clone(),
+                question: question.question.clone(),
+                options: question
+                    .options
+                    .iter()
+                    .map(|option| ChatOptionDto {
+                        label: option.label.clone(),
+                        description: option.description.clone(),
+                        preview: option.preview.clone(),
+                    })
+                    .collect(),
+                multi_select: question.multi_select,
             })
             .collect(),
-        multi_select: first.multi_select,
-        more: (pending.questions.len() - 1) as u32,
-        answerable: pending.questions.len() == 1 && !first.multi_select,
     }
 }
 
-/// The keys that answer a one-question, one-choice dialog, the same a person
+/// The keys that answer one single-question, pick-one dialog, the same a person
 /// presses: Down to the row, Enter. `choice` is 0-based; the row after the last
 /// option is "Type something", an inline text row: once the cursor is on it the
 /// answer is typed straight in and Enter sends. A leading Enter there would
@@ -396,11 +401,112 @@ pub fn answer_steps(choice: usize, text: Option<&str>) -> Vec<AnswerStep> {
         .map(|_| AnswerStep::Key(TermKey::Down))
         .collect();
     if let Some(text) = text {
-        let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        steps.push(AnswerStep::Text(one_line));
+        steps.push(AnswerStep::Text(one_line(text)));
     }
     steps.push(AnswerStep::Key(TermKey::Enter));
     steps
+}
+
+/// Words as one line: a dialog's text row takes no line break.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The keys that answer a whole dialog, question after question, as a person
+/// presses them.
+///
+/// A dialog of one pick-one question is [`answer_steps`]. Any other dialog is a
+/// row of tabs, one per question, then a *Submit* tab:
+///
+/// - pick-one: Down to the row, Enter, which takes the answer and moves to the
+///   next tab;
+/// - pick-several: Down to each picked row (in order) and Space to tick it, then
+///   Right to move to the next tab;
+/// - a typed answer: Down past the last option to the "Type something" row, the
+///   words, then Enter (pick-one) or Right (pick-several);
+/// - the *Submit* tab: Enter.
+///
+/// Every question needs an answer, a pick-one question takes one choice or
+/// words (not both), and a choice must be one the question lists; otherwise the
+/// reason comes back and nothing is pressed.
+pub fn answer_plan(
+    dialog: &ChatQuestionDto,
+    answers: &[ChatAnswerItemDto],
+) -> Result<Vec<AnswerStep>, String> {
+    if answers.len() != dialog.questions.len() {
+        return Err(format!(
+            "the dialog has {} questions and the answer has {}: every question needs an answer",
+            dialog.questions.len(),
+            answers.len()
+        ));
+    }
+    let lone = dialog.questions.len() == 1 && !dialog.questions[0].multi_select;
+    let mut steps = Vec::new();
+    for (at, (question, answer)) in dialog.questions.iter().zip(answers).enumerate() {
+        let name = if question.header.is_empty() {
+            format!("question {}", at + 1)
+        } else {
+            format!("question {} ({})", at + 1, question.header)
+        };
+        let text = answer
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        let mut picked: Vec<usize> = Vec::new();
+        for option in &answer.options {
+            let index = (*option as usize)
+                .checked_sub(1)
+                .filter(|index| *index < question.options.len())
+                .ok_or_else(|| {
+                    format!(
+                        "{name} has {} choices: `options` count from 1",
+                        question.options.len()
+                    )
+                })?;
+            if !picked.contains(&index) {
+                picked.push(index);
+            }
+        }
+        picked.sort_unstable();
+        if picked.is_empty() && text.is_none() {
+            return Err(format!("{name} needs a choice or some words"));
+        }
+        if !question.multi_select {
+            if picked.len() > 1 {
+                return Err(format!("{name} takes one choice"));
+            }
+            if !picked.is_empty() && text.is_some() {
+                return Err(format!("{name} takes a choice or words, not both"));
+            }
+        }
+        if lone {
+            return Ok(match (picked.first(), text) {
+                (Some(index), _) => answer_steps(*index, None),
+                (None, text) => answer_steps(question.options.len(), text),
+            });
+        }
+        if question.multi_select {
+            let mut row = 0;
+            for index in picked {
+                steps.extend((row..index).map(|_| AnswerStep::Key(TermKey::Down)));
+                steps.push(AnswerStep::Key(TermKey::Space));
+                row = index;
+            }
+            if let Some(text) = text {
+                steps.extend((row..question.options.len()).map(|_| AnswerStep::Key(TermKey::Down)));
+                steps.push(AnswerStep::Text(one_line(text)));
+            }
+            steps.push(AnswerStep::Key(TermKey::Right));
+        } else if let Some(index) = picked.first() {
+            steps.extend(answer_steps(*index, None));
+        } else {
+            steps.extend(answer_steps(question.options.len(), text));
+        }
+    }
+    // The Submit tab takes the whole dialog.
+    steps.push(AnswerStep::Key(TermKey::Enter));
+    Ok(steps)
 }
 
 /// The question `space`'s terminal waits on, read from its agent's record.
@@ -620,12 +726,13 @@ impl BackgroundSend {
 /// `POST /api/chat/answer`: answer the question a space's terminal waits on,
 /// pressing the keys a person would.
 ///
-/// `option` counts from 1 (the first choice is 1); the web app sends the
-/// pressed button's position plus one. 0 and anything past the last is refused.
+/// Each question's `options` count from 1 (the first choice is 1); 0 and
+/// anything past the last is refused, and so is a dialog with a question left
+/// unanswered.
 pub(crate) fn answer(state: &AppState, body: &[u8]) -> Result<ChatAnswerReply, ApiReject> {
     let request: ChatAnswerDto = serde_json::from_slice(body).map_err(|err| {
         ApiReject::bad_request(format!(
-            "the body is not an answer: {err}; send {{\"space\": \"coordinator\", \"id\": \"…\", \"option\": 1}} or \"text\""
+            "the body is not an answer: {err}; send {{\"space\": \"coordinator\", \"id\": \"…\", \"answers\": [{{\"options\": [1]}}]}}"
         ))
     })?;
     let space = Space::parse(Some(&request.space));
@@ -639,31 +746,7 @@ pub(crate) fn answer(state: &AppState, body: &[u8]) -> Result<ChatAnswerReply, A
         ));
     };
     let dto = question_dto(&waiting);
-    if !dto.answerable {
-        return Err(ApiReject::refused(
-            "this dialog has several questions or several choices: answer it in the terminal",
-        ));
-    }
-    let steps = match (request.option, request.text.as_deref().map(str::trim)) {
-        (Some(option), _) => {
-            let at = (option as usize)
-                .checked_sub(1)
-                .filter(|at| *at < dto.options.len());
-            let Some(at) = at else {
-                return Err(ApiReject::bad_request(format!(
-                    "the question has {} choices: `option` counts from 1",
-                    dto.options.len()
-                )));
-            };
-            answer_steps(at, None)
-        }
-        (None, Some(text)) if !text.is_empty() => answer_steps(dto.options.len(), Some(text)),
-        _ => {
-            return Err(ApiReject::bad_request(
-                "an answer needs a choice (`option`) or some words (`text`)",
-            ));
-        }
-    };
+    let steps = answer_plan(&dto, &request.answers).map_err(ApiReject::bad_request)?;
     writer
         .answer(space.target(), &steps)
         .map_err(|reason| ApiReject::refused(format!("{reason}. Nothing was answered")))?;

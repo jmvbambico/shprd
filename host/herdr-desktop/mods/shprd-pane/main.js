@@ -32,7 +32,7 @@ import { h_flex } from "gpui-base";
 import { exec, hc, home, openOverlay, panes, props, run, shared, spaces, terminals, theme } from "herdr";
 
 import { everyVisible } from "./lib/visible.js";
-import { CHAT_MOD, PARK_LABEL, TERMINAL_KEY, agentLabel, chatLabel, endAgent, paneChat } from "./lib/chat.js";
+import { ASKING_KEY, CHAT_MOD, PARK_LABEL, TERMINAL_KEY, agentLabel, chatLabel, endAgent, isAsking, paneChat } from "./lib/chat.js";
 import { gitBranch } from "./lib/client.js";
 import { fitHeader } from "./lib/panehead.js";
 import { menuHeight, MENU, paneMenu } from "./lib/menu.js";
@@ -63,9 +63,18 @@ export default class Pane extends View {
   init(_props, cx) {
     this.cx = cx;
     this.terminalSeen = shared(TERMINAL_KEY)?.at ?? null;
+    /** The asking flags last drawn, so the mark follows the cards without waiting on another event. */
+    this.askingSeen = "";
     // The chat asks for its agent's terminal (`shprd.pane.terminal`, from its "Show
     // terminal" button); a header has no command of its own to be called, so it looks.
-    everyVisible(cx, 500, (own) => this.takeTerminalRequest(own));
+    everyVisible(cx, 500, (own) => {
+      this.takeTerminalRequest(own);
+      const flags = String(isAsking(shared(ASKING_KEY), this.askSpace ?? "coordinator"));
+      if (flags !== this.askingSeen) {
+        this.askingSeen = flags;
+        own?.notify?.();
+      }
+    });
     // The branch follows a checkout: HEAD is read again every 1.5 s, and the
     // header redraws only when it changed.
     everyVisible(cx, 1500, (own) => this.readBranch(own));
@@ -262,7 +271,12 @@ export default class Pane extends View {
     }
     const branchName = this.branchFolder === folderPath && this.gitBranchName ? this.gitBranchName : pane?.branch || self?.branch || "";
     this.usedBranch = branchName;
-    const stateWord = status === "working" ? "Working…" : status === "blocked" ? "Needs you" : "";
+    // The Needs you mark is the question cards' mark: it shows exactly while the
+    // chat shows a dialog's cards, and goes with them, answered in the chat or in
+    // the terminal (the chat writes `shprd.chat.asking` while they are up).
+    this.askSpace = view.space ?? "coordinator";
+    const waiting = isAsking(shared(ASKING_KEY), this.askSpace);
+    const stateWord = waiting ? "Needs you" : status === "working" ? "Working…" : "";
     const fit = fitHeader({
       width: this.width ?? Infinity,
       name: String(name),
@@ -303,7 +317,7 @@ export default class Pane extends View {
       .child(div().flex_1())
       // The state in words, at the right with the controls: "Working…" and its
       // spinner, "Needs you" as a pill, nothing at rest.
-      .when(status === "working", (el) =>
+      .when(status === "working" && !waiting, (el) =>
         el.child(
           h_flex()
             .flex_none()
@@ -313,7 +327,7 @@ export default class Pane extends View {
             .when(!compact, (inner) => inner.child(div().whitespace_nowrap().child("Working…"))),
         ),
       )
-      .when(status === "blocked", (el) =>
+      .when(waiting, (el) =>
         el.child(
           div()
             .id(`pane-needs-${id}`)

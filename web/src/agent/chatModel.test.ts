@@ -125,7 +125,7 @@ describe("SHP-114 chat rows", () => {
   });
 
   it("keeps the question the agent's terminal waits on", () => {
-    const question = { id: "q", header: "Pick", question: "Which?", options: [], multi_select: false, more: 0, answerable: false };
+    const question = { id: "q", questions: [{ header: "Pick", question: "Which?", options: [], multi_select: false }] };
     expect(fold(null, page({ question })).question).toEqual(question);
   });
 });

@@ -18,7 +18,9 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
-use shprd_api::dto::{AnswerAsk, AskDto, ChatAnswerDto, ChatDto, ChatMessageDto, ChatQuestionDto};
+use shprd_api::dto::{
+    AnswerAsk, AskDto, ChatAnswerDto, ChatAnswerItemDto, ChatDto, ChatMessageDto, ChatQuestionDto,
+};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::client::Client;
@@ -370,23 +372,46 @@ impl ChatState {
             return Err("say what to answer after the !".to_owned());
         }
         let number = arg.parse::<usize>().ok();
-        if let Some(question) = &self.question {
-            if !question.answerable {
-                return Err("this question is answered in the terminal".to_owned());
+        if let Some(dialog) = &self.question {
+            // One part per question, split at `;`: choices by number (`1,3` for a
+            // pick-several question), anything else as the typed answer.
+            let parts: Vec<&str> = arg.split(';').map(str::trim).collect();
+            if parts.len() != dialog.questions.len() {
+                return Err(format!(
+                    "this dialog has {} questions: answer each, split by ; (like !1; 2,3; words)",
+                    dialog.questions.len()
+                ));
             }
-            let mut answer = ChatAnswerDto {
+            let answers = parts
+                .iter()
+                .zip(&dialog.questions)
+                .map(|(part, question)| {
+                    let picks: Option<Vec<u32>> = part
+                        .split(',')
+                        .map(|n| {
+                            n.trim()
+                                .parse::<u32>()
+                                .ok()
+                                .filter(|n| (1..=question.options.len() as u32).contains(n))
+                        })
+                        .collect();
+                    match picks {
+                        Some(options) if !part.is_empty() => ChatAnswerItemDto {
+                            options,
+                            text: None,
+                        },
+                        _ => ChatAnswerItemDto {
+                            options: Vec::new(),
+                            text: Some((*part).to_owned()),
+                        },
+                    }
+                })
+                .collect();
+            return Ok(Command::Answer(ChatAnswerDto {
                 space: self.space.clone(),
-                id: question.id.clone(),
-                option: None,
-                text: None,
-            };
-            match number {
-                Some(n) if (1..=question.options.len()).contains(&n) => {
-                    answer.option = u32::try_from(n).ok();
-                }
-                _ => answer.text = Some(arg.to_owned()),
-            }
-            return Ok(Command::Answer(answer));
+                id: dialog.id.clone(),
+                answers,
+            }));
         }
         let asks = self.asks(view);
         let bound = match &self.bang_ask {
@@ -573,34 +598,46 @@ impl ChatState {
         let mut out = Vec::new();
         let warn = Style::default().fg(Color::LightRed);
         let dim = Style::default().fg(Color::DarkGray);
-        if let Some(q) = &self.question {
-            let title = if q.header.is_empty() {
-                "question".to_owned()
-            } else {
-                format!("question · {}", q.header)
-            };
-            out.push(Line::from(Span::styled(title, warn)));
-            for text in wrap(&q.question, width) {
-                out.push(Line::from(text));
-            }
-            for (at, option) in q.options.iter().enumerate() {
-                let tail = if option.description.is_empty() {
-                    String::new()
+        if let Some(dialog) = &self.question {
+            for (index, q) in dialog.questions.iter().enumerate() {
+                let mut title = if q.header.is_empty() {
+                    "question".to_owned()
                 } else {
-                    format!(" — {}", option.description)
+                    format!("question · {}", q.header)
                 };
-                out.push(Line::from(format!(
-                    "  {}. {}{}",
-                    at + 1,
-                    option.label,
-                    tail
-                )));
+                if dialog.questions.len() > 1 {
+                    title = format!("{title} ({} of {})", index + 1, dialog.questions.len());
+                }
+                if q.multi_select {
+                    title.push_str(" · pick several");
+                }
+                out.push(Line::from(Span::styled(title, warn)));
+                for text in wrap(&q.question, width) {
+                    out.push(Line::from(text));
+                }
+                for (at, option) in q.options.iter().enumerate() {
+                    let tail = if option.description.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {}", option.description)
+                    };
+                    out.push(Line::from(format!(
+                        "  {}. {}{}",
+                        at + 1,
+                        option.label,
+                        tail
+                    )));
+                    for text in option.preview.lines() {
+                        out.push(Line::from(Span::styled(format!("       {text}"), dim)));
+                    }
+                }
             }
             out.push(Line::from(Span::styled(
-                if q.answerable {
-                    "answer with !<number> or !<words>".to_owned()
+                if dialog.questions.len() > 1 {
+                    "answer with !<choice>; <choice>; … (1,3 picks several; words type your own)"
+                        .to_owned()
                 } else {
-                    "answer this one in the terminal".to_owned()
+                    "answer with !<number> or !<words>".to_owned()
                 },
                 dim,
             )));
@@ -844,7 +881,7 @@ mod tests {
     use super::*;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use shprd_api::dto::{AskKindDto, ChatOptionDto, ChatToolDto};
+    use shprd_api::dto::{AskKindDto, ChatOptionDto, ChatQuestionItemDto, ChatToolDto};
 
     fn msg(role: &str, text: &str) -> ChatMessageDto {
         ChatMessageDto {
@@ -874,21 +911,23 @@ mod tests {
     fn question() -> ChatQuestionDto {
         ChatQuestionDto {
             id: "q1".to_owned(),
-            header: "Scope".to_owned(),
-            question: "Which crate should I touch?".to_owned(),
-            options: vec![
-                ChatOptionDto {
-                    label: "shprd-tui".to_owned(),
-                    description: "the terminal client".to_owned(),
-                },
-                ChatOptionDto {
-                    label: "shprd-server".to_owned(),
-                    description: String::new(),
-                },
-            ],
-            multi_select: false,
-            more: 0,
-            answerable: true,
+            questions: vec![ChatQuestionItemDto {
+                header: "Scope".to_owned(),
+                question: "Which crate should I touch?".to_owned(),
+                options: vec![
+                    ChatOptionDto {
+                        label: "shprd-tui".to_owned(),
+                        description: "the terminal client".to_owned(),
+                        preview: String::new(),
+                    },
+                    ChatOptionDto {
+                        label: "shprd-server".to_owned(),
+                        description: String::new(),
+                        preview: String::new(),
+                    },
+                ],
+                multi_select: false,
+            }],
         }
     }
 
@@ -1089,23 +1128,35 @@ mod tests {
         let Ok(Command::Answer(by_number)) = state.command_for(&view, "!2") else {
             panic!("a choice");
         };
-        assert_eq!((by_number.option, by_number.text), (Some(2), None));
+        assert_eq!(
+            by_number.answers,
+            vec![ChatAnswerItemDto {
+                options: vec![2],
+                text: None
+            }]
+        );
         assert_eq!(by_number.id, "q1");
         let Ok(Command::Answer(by_words)) = state.command_for(&view, "!the tui") else {
             panic!("words");
         };
-        assert_eq!(by_words.text.as_deref(), Some("the tui"));
+        assert_eq!(by_words.answers[0].text.as_deref(), Some("the tui"));
         let Ok(Command::Answer(out_of_range)) = state.command_for(&view, "!7") else {
             panic!("words");
         };
-        assert_eq!(out_of_range.text.as_deref(), Some("7"));
-        state.question.as_mut().unwrap().answerable = false;
+        assert_eq!(out_of_range.answers[0].text.as_deref(), Some("7"));
+        let mut several = question();
+        several.questions.push(several.questions[0].clone());
+        state.question = Some(several);
         assert!(
             state
                 .command_for(&view, "!1")
                 .unwrap_err()
-                .contains("terminal")
+                .contains("2 questions")
         );
+        let Ok(Command::Answer(both)) = state.command_for(&view, "!1; 1,2") else {
+            panic!("two answers");
+        };
+        assert_eq!(both.answers[1].options, vec![1, 2]);
         state.question = None;
         state.switch("T1");
         view.asks.push(ask());
