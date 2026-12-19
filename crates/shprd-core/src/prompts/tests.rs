@@ -710,7 +710,7 @@ fn an_untouched_pre_shpr83_assistant_is_upgraded() {
 const PINNED: [(&str, &str); 4] = [
     (
         "assistant",
-        "356d993ded2a66a584d74fe1663d832966cb44d25814143fd0ebdd31dcd4c887",
+        "e4fd27e82e42bffde601cde430a3b6d81fcffe876078c41f7da7d88bb5d50eec",
     ),
     (
         "worker",
@@ -1316,6 +1316,33 @@ fn the_pre_auto_sync_coordinator_words_are_retired_and_upgrade() {
     std::fs::write(
         temp.path().join("assistant.md"),
         ASSISTANT_M14_PRE_AUTO_SYNC,
+    )
+    .expect("an old install");
+    let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+}
+
+/// SHP-50: a task whose rounds are spent has Accept anyway on its row; the
+/// coordinator raises no override proposal for it.
+#[test]
+fn the_pre_accept_anyway_coordinator_words_are_retired_and_upgrade() {
+    let shipped = shipped_prompt("assistant").expect("shipped");
+    assert_eq!(
+        digest(ASSISTANT_M14_PRE_ACCEPT_ANYWAY.as_bytes()),
+        ASSISTANT_M14_PRE_ACCEPT_ANYWAY_DIGEST
+    );
+    assert!(
+        shipped
+            .old
+            .contains(&ASSISTANT_M14_PRE_ACCEPT_ANYWAY_DIGEST)
+    );
+    assert!(shipped.text.contains("Accept anyway"));
+    assert!(shipped.text.contains("Never raise an override proposal"));
+    let temp = dir();
+    std::fs::create_dir_all(temp.path()).expect("dir");
+    std::fs::write(
+        temp.path().join("assistant.md"),
+        ASSISTANT_M14_PRE_ACCEPT_ANYWAY,
     )
     .expect("an old install");
     let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");

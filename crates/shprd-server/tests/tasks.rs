@@ -2276,3 +2276,156 @@ async fn the_user_key_lands_a_task_and_without_it_the_token_never_does() {
     let none = fixture.act_with(accept, &[("x-shprd-user-key", key)]).await;
     assert_eq!(none.status, StatusCode::UNAUTHORIZED);
 }
+
+/// Fails task `T1`'s review at its branch's tip with a round left for nobody:
+/// the spent-rounds card (`review-out-1`) is open, as the engine raises it.
+fn review_spent(fixture: Fixture) -> Fixture {
+    use shprd_core::event::{Finding, ReviewSource, Severity};
+    git(fixture.repo.path(), &["checkout", "-q", "shprd/r1/T1"]);
+    let head = git_out(fixture.repo.path(), &["rev-parse", "shprd/r1/T1"]);
+    let path = fixture.repo.path().join(".shprd").join("events.jsonl");
+    let mut log = EventLog::open(&path).expect("the log opens");
+    let request = log
+        .append(
+            Actor::Engine,
+            EventKind::ReviewRequested {
+                task: "T1".to_string(),
+                attempt: 1,
+                reviewer: "codex".to_string(),
+                degraded: false,
+                note: None,
+                head: Some(head),
+            },
+            &SystemClock,
+        )
+        .expect("the request appends");
+    log.append(
+        Actor::Engine,
+        EventKind::GateFailed {
+            task: "T1".to_string(),
+            attempt: 1,
+            gate: shprd_core::gate::REVIEW_GATE.to_string(),
+            findings: vec![Finding {
+                severity: Severity::Major,
+                title: "shprd test finding".to_string(),
+                location: Some("kept.txt:2".to_string()),
+                detail: String::new(),
+            }],
+            source: Some(ReviewSource {
+                reviewer: "codex".to_string(),
+                findings_sha256: "0".repeat(64),
+                request_seq: request.seq,
+            }),
+        },
+        &SystemClock,
+    )
+    .expect("the verdict appends");
+    let ask = shprd_core::gate::rounds_spent_ask(1);
+    let body = "T1: its review of attempt 1 failed 1 time(s) and no round is left".to_string();
+    let options: Vec<String> = shprd_core::gate::ROUNDS_SPENT_OPTIONS
+        .iter()
+        .map(|choice| (*choice).to_string())
+        .collect();
+    log.append(
+        Actor::Engine,
+        EventKind::AskRaised {
+            task: "T1".to_string(),
+            ask: ask.clone(),
+            ask_kind: shprd_core::ask::AskKind::Question,
+            text: body.clone(),
+            options: options.clone(),
+            created_at_ms: 1,
+            expires_at_ms: None,
+        },
+        &SystemClock,
+    )
+    .expect("the card is raised");
+    shprd_core::ask::AskQueue::for_repo(fixture.repo.path())
+        .raise(
+            &shprd_core::ask::Ask::new(ask, "T1", shprd_core::ask::AskKind::Question, body, 1)
+                .with_options(options),
+        )
+        .expect("the ask file");
+    fixture
+}
+
+/// SHP-50: a task that spent its review rounds offers Accept anyway on its row,
+/// listing what is left; one press records the override and the approval.
+#[tokio::test]
+async fn accept_anyway_lands_a_task_whose_review_rounds_are_spent_in_one_step() {
+    let fixture = review_spent(with_a_task_branch());
+    let state = fixture.send(Method::GET, "/api/state", None).await;
+    let task = task_in(&state, "T1");
+    assert_eq!(task["accept_anyway"], json!(true), "{task}");
+    assert_eq!(
+        task["spent_findings"],
+        json!(["major: shprd test finding (kept.txt:2)"]),
+        "{task}"
+    );
+    let reply = fixture
+        .act(json!({"kind": "task.accept", "task": "T1"}))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let events = fixture.events();
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::Override { task, rule, .. }
+                if task == "T1" && rule == shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE
+        )),
+        "the override is recorded"
+    );
+    let tip = git_out(fixture.repo.path(), &["rev-parse", "shprd/r1/T1"]);
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::TaskApproved { task, head_sha, .. } if task == "T1" && *head_sha == tip
+        )),
+        "the approval names the reviewed tip"
+    );
+    // Nothing is left to press: the card is answered and the row offers no more.
+    let after = task_in(&fixture.send(Method::GET, "/api/state", None).await, "T1");
+    assert_eq!(after["accept_anyway"], json!(false), "{after}");
+}
+
+/// SHP-50: Accept on a passed task is one press; it records an approval and no override.
+#[tokio::test]
+async fn accept_on_a_passed_task_is_one_press_with_no_override() {
+    let fixture = passed(with_a_task_branch());
+    let state = fixture.send(Method::GET, "/api/state", None).await;
+    let task = task_in(&state, "T1");
+    assert_eq!(task["accept_anyway"], json!(false), "{task}");
+    let reply = fixture
+        .act(json!({"kind": "task.accept", "task": "T1"}))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let events = fixture.events();
+    assert!(
+        events.iter().any(
+            |event| matches!(&event.kind, EventKind::TaskApproved { task, .. } if task == "T1")
+        )
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::Override { .. })),
+        "a passed task needs no override"
+    );
+}
+
+/// SHP-50: where the engine lands by itself (`checks`), Accept anyway still
+/// records the override in the one press, and the engine lands the task.
+#[tokio::test]
+async fn accept_anyway_under_checks_records_the_override_and_leaves_the_landing_to_the_engine() {
+    let fixture = review_spent(with_a_task_branch()).settings("[tasks]\nmerge = \"checks\"\n");
+    let reply = fixture
+        .act(json!({"kind": "task.accept", "task": "T1"}))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let events = fixture.events();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::Override { task, .. } if task == "T1"))
+    );
+}

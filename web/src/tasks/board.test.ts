@@ -256,6 +256,17 @@ describe("SHP-105: verbs follow the derived word", () => {
   });
 });
 
+describe("SHP-50: Accept anyway on a spent-rounds row", () => {
+  it("offers Accept anyway, Reopen and Drop, and the Accept anyway press is the accept verb", () => {
+    const spent = { id: "T1", status: "failed", accept_anyway: true, derived: { status: "needs_you", for_you: false } } as never;
+    expect(rowActions(spent)).toEqual([
+      { id: "accept_anyway", label: "Accept anyway", action: "task.accept" },
+      { id: "reopen", label: "Reopen", action: "task.retry" },
+      { id: "drop", label: "Drop", action: null },
+    ]);
+  });
+});
+
 describe("SHP-113: the service's row_action decides the verb", () => {
   it("reads row_action when sent and derives it only for an older service", () => {
     const row = (row_action: unknown) =>

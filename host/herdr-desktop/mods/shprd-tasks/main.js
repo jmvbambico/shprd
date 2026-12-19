@@ -1309,11 +1309,20 @@ export default class Tasks extends View {
           .text_color(t.muted)
           .child(div().font_family("JetBrains Mono").text_color(t.dim).child(ref(task.id)))
           .child(div().min_w(0).truncate().child(secondLine(task))),
+      )
+      // A review that spent its rounds lists the findings still standing (SHP-50).
+      .children(
+        task.accept_anyway === true
+          ? (task.spent_findings ?? []).map((line) =>
+              div().text_size(TEXT.label).text_color(t.muted).truncate().child(line),
+            )
+          : [],
       );
     // Shepherdr's row: the glyph at the left in a fixed box, then the two lines,
     // then the one act at the end (M7b §2.3).
     return h_flex()
-      .h(SPACE.rowTwo)
+      .min_h(SPACE.rowTwo)
+      .py(task.accept_anyway === true ? 6 : 0)
       .flex_none()
       .px(12)
       .gap(8)
@@ -1352,8 +1361,8 @@ export default class Tasks extends View {
           ? task.question.options.slice(0, 3).map((option) => this.choice(t, task, option))
           : [],
       )
-      // A second act (Drop beside Retry) is a pill of its own.
-      .when(acts.length > 1, (el) => el.child(this.act(t, task, acts[1])))
+      // The other acts (Drop beside Retry; Reopen and Drop beside Accept anyway) are pills of their own.
+      .children(acts.slice(1).map((act) => this.act(t, task, act)))
       // Reopen, Override and Sync ride in the free slot where they apply.
       .children(more(task, this.state).filter((extra) => !acts.some((a) => a.id === extra.id)).map((extra) => this.act(t, task, extra)))
       // The full thread (Review head, Terminal, PR, Artifacts) stays one click away.
