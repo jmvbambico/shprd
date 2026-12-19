@@ -776,6 +776,34 @@ pub fn findings_schema() -> Value {
     shprd_core::review::report_schema()
 }
 
+/// The head the attempt before a clash had passing review on, when the newest
+/// attempt is a redo made only because that attempt clashed at landing.
+fn reviewed_head_before_clash(task: &shprd_core::state::Task) -> Option<String> {
+    let [.., prev, current] = task.attempts.as_slice() else {
+        return None;
+    };
+    if current.n <= prev.n {
+        return None;
+    }
+    let last_failed = prev.gates.iter().rfind(|gate| !gate.passed)?;
+    if last_failed.gate != shprd_core::rules::LANDING_CONFLICT_GATE {
+        return None;
+    }
+    let reviewed = prev
+        .gates
+        .iter()
+        .any(|gate| gate.gate == "review" && gate.passed);
+    if !reviewed {
+        return None;
+    }
+    let request = prev.reviews.last()?;
+    request.head.clone().or_else(|| {
+        prev.report
+            .as_ref()
+            .and_then(|report| report.commit.clone())
+    })
+}
+
 /// The diff between `branch` and its merge base with `base`, run in `repo`.
 ///
 /// The merge base is what makes the packet the task's own change: diffing
@@ -864,18 +892,22 @@ fn write_packet(
     // A redo of an attempt a person decided on, made only because it clashed,
     // is judged on what it changed beyond resolving the clash: the person's
     // decision stands for the rest. A delta git cannot compute is a full review.
-    let decided = shprd_core::rules::carried_decision(task);
+    // A clash redo of an attempt whose review passed is judged the same way:
+    // the reviewed head stands, only the resolution is under review.
+    let decided_head = shprd_core::rules::carried_decision(task)
+        .map(|decision| decision.head)
+        .or_else(|| reviewed_head_before_clash(task));
     let mut delta_since = None;
-    if let Some(decision) = &decided
+    if let Some(accepted) = &decided_head
         && let Ok(Some(delta)) = shprd_git::changed::beyond_conflict_resolution(
             &env.spawn.ctx.root,
             &review_base,
-            &decision.head,
+            accepted,
             &head,
         )
     {
         diff = delta;
-        delta_since = Some(decision.head.clone());
+        delta_since = Some(accepted.clone());
     }
     std::fs::create_dir_all(&dir).map_err(|err| {
         CliError::other(anyhow!(err).context(format!("creating {}", dir.display())))
@@ -3922,8 +3954,9 @@ project_dirs = []
 
     /// The packet's delta for a clash redo reads the run's integration branch,
     /// the base the service judged it on, not the run's base branch.
-    #[test]
-    fn a_clash_redo_packet_holds_the_delta_against_the_integration_branch() {
+    /// A clash redo's packet; `passed` is a review that passed before the clash,
+    /// else a failed one a person took as it is.
+    fn clash_redo_packet(passed: bool) {
         let scratch = Scratch::new();
         let root = scratch.root();
         // Work lands on the integration branch that clashes with the task.
@@ -3995,37 +4028,56 @@ project_dirs = []
                 head: Some(accepted.clone()),
             },
         );
-        commit(
-            &engine,
-            EventKind::GateFailed {
-                task: "T1".to_string(),
-                attempt: 1,
-                gate: "review".to_string(),
-                findings: vec![shprd_core::event::Finding {
-                    severity: shprd_core::event::Severity::Major,
-                    title: "a finding".to_string(),
-                    location: None,
-                    detail: String::new(),
-                }],
-                source: Some(shprd_core::event::ReviewSource {
-                    reviewer: "codex".to_string(),
-                    findings_sha256:
-                        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-                            .to_string(),
-                    request_seq: 5,
-                }),
-            },
-        );
-        commit(
-            &human,
-            EventKind::Override {
-                task: "T1".to_string(),
-                rule: shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
-                reason: "take it as it is".to_string(),
-                attempt: None,
-                gate: None,
-            },
-        );
+        let source = Some(shprd_core::event::ReviewSource {
+            reviewer: "codex".to_string(),
+            findings_sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                .to_string(),
+            request_seq: 5,
+        });
+        if passed {
+            commit(
+                &engine,
+                EventKind::GatePassed {
+                    task: "T1".to_string(),
+                    attempt: 1,
+                    gate: "review".to_string(),
+                    findings: Vec::new(),
+                    source,
+                },
+            );
+        } else {
+            commit(
+                &engine,
+                EventKind::GateFailed {
+                    task: "T1".to_string(),
+                    attempt: 1,
+                    gate: "review".to_string(),
+                    findings: vec![shprd_core::event::Finding {
+                        severity: shprd_core::event::Severity::Major,
+                        title: "a finding".to_string(),
+                        location: None,
+                        detail: String::new(),
+                    }],
+                    source: Some(shprd_core::event::ReviewSource {
+                        reviewer: "codex".to_string(),
+                        findings_sha256:
+                            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                                .to_string(),
+                        request_seq: 5,
+                    }),
+                },
+            );
+            commit(
+                &human,
+                EventKind::Override {
+                    task: "T1".to_string(),
+                    rule: shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
+                    reason: "take it as it is".to_string(),
+                    attempt: None,
+                    gate: None,
+                },
+            );
+        }
         commit(
             &engine,
             EventKind::GateFailed {
@@ -4055,6 +4107,16 @@ project_dirs = []
         let contract = std::fs::read_to_string(report.dir.join("contract.md"))
             .unwrap_or_else(|err| panic!("{err}"));
         assert!(contract.contains("Only the change since"), "{contract}");
+    }
+
+    #[test]
+    fn a_clash_redo_packet_holds_the_delta_against_the_integration_branch() {
+        clash_redo_packet(false);
+    }
+
+    #[test]
+    fn a_clash_redo_of_a_reviewed_attempt_packet_holds_only_the_resolution() {
+        clash_redo_packet(true);
     }
 
     #[test]

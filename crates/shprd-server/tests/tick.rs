@@ -6065,6 +6065,52 @@ fn a_clash_sent_back_is_resolved_by_a_worker_and_only_the_resolution_is_reviewed
             .any(|event| matches!(event.kind, EventKind::ReviewCarriedOver { .. })),
         "the resolution is reviewed, not carried over"
     );
+    // The review command (its own tests cover the packet: only the resolution
+    // delta) records the request on the resolved head of attempt 2.
+    let resolved = git_in(&tree, &["rev-parse", "HEAD"]);
+    append(
+        &fixture,
+        Actor::Engine,
+        EventKind::ReviewRequested {
+            task: String::from("A"),
+            attempt: 2,
+            reviewer: String::from("codex"),
+            degraded: false,
+            note: None,
+            head: Some(resolved.trim().to_string()),
+        },
+    );
+    let state = fixture.state();
+    let attempt = state.tasks["A"].latest_attempt().expect("attempt");
+    assert_eq!(attempt.n, 2);
+    let request = attempt.reviews.last().cloned().expect("the request");
+    // The reviewer passes the resolution; the task then lands on main.
+    append(
+        &fixture,
+        Actor::Engine,
+        EventKind::GatePassed {
+            task: String::from("A"),
+            attempt: 2,
+            gate: String::from("review"),
+            findings: Vec::new(),
+            source: Some(ReviewSource {
+                reviewer: request.reviewer.clone(),
+                findings_sha256: shprd_core::hash::sha256_hex(b"[]"),
+                request_seq: request.seq,
+            }),
+        },
+    );
+    tick_until_landed(&fixture, &worker, &["A"], 8);
+    assert_eq!(
+        fixture.state().tasks["A"].status,
+        shprd_core::state::TaskStatus::Integrated,
+        "{:?}",
+        fixture.events().iter().map(|e| &e.kind).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.repo.join("shared.txt")).expect("landed"),
+        "mine and theirs\n"
+    );
 }
 
 #[test]
