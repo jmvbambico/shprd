@@ -2851,6 +2851,22 @@ fn restart_failed(
     }
 }
 
+/// The step for a review whose reviewer hit a spent account or limit: the
+/// same reviewer once (one attempt, no wait), then the next program, with the
+/// spent program among those skipped.
+fn quota_recovery(
+    reviews: &[shprd_core::state::ReviewRequest],
+    program: &str,
+) -> shprd_core::review::Recovery {
+    let mut step = shprd_core::review::next_recovery(reviews);
+    if let shprd_core::review::Recovery::Failover { tried } = &mut step
+        && !tried.iter().any(|name| name == program)
+    {
+        tried.push(program.to_owned());
+    }
+    step
+}
+
 /// The body of [`switch_exhausted`] over an already built environment and the
 /// reviews it found waiting.
 fn switch_exhausted_in(
@@ -3001,27 +3017,25 @@ fn switch_exhausted_in(
             }
             continue;
         };
-        // A spent account or limit fails over at once: asking the same
-        // reviewer again would only wait on the same limit.
+        // A spent account or limit is a failed run like any other: the same
+        // reviewer once more, then the next program. Only the failover marks
+        // the account dry, so the retry reaches the same reviewer.
         let program_name = reviewer.split('/').next().unwrap_or(&reviewer).to_owned();
-        let mut tried = match state
-            .tasks
-            .get(&task)
-            .and_then(|found| found.latest_attempt())
-            .map(|found| shprd_core::review::next_recovery(&found.reviews))
-        {
-            Some(shprd_core::review::Recovery::Failover { tried }) => tried,
-            _ => Vec::new(),
-        };
-        if !tried.contains(&program_name) {
-            tried.push(program_name);
-        }
-        let step = shprd_core::review::Recovery::Failover { tried };
+        let step = quota_recovery(
+            state
+                .tasks
+                .get(&task)
+                .and_then(|found| found.latest_attempt())
+                .map_or(&[][..], |found| found.reviews.as_slice()),
+            &program_name,
+        );
+        let failing_over = matches!(step, shprd_core::review::Recovery::Failover { .. });
         let already = state
             .agents
             .get(&reviewer)
             .is_some_and(|info| info.dry && info.dry_until_ms.is_none_or(|until| until > now_ms));
-        if !already
+        if failing_over
+            && !already
             && let Err(err) = ctx.commit(EventKind::Dry {
                 agent: reviewer.clone(),
                 reason: spent.reason.clone(),
@@ -3032,7 +3046,7 @@ fn switch_exhausted_in(
             continue;
         }
         let reason = format!("{reviewer} is {}", spent.reason);
-        match start_review_as(ctx, home, &task, true, Some((step, reason))) {
+        match restart_failed(ctx, home, &task, &reviewer, step, &reason) {
             Ok(_) => {
                 let line = ctx
                     .state()
@@ -5787,6 +5801,31 @@ project_dirs = []
         // No fallback: the refusal is the main reviewer's own.
         role.fallbacks.clear();
         assert!(choose_reviewer(&role, "claude", None, &programs, false).is_err());
+    }
+
+    /// A spent account or limit retries the same reviewer once, then fails over.
+    #[test]
+    fn a_spent_reviewer_is_retried_once_before_it_fails_over() {
+        use shprd_core::review::Recovery;
+        let request = |note: Option<&str>| shprd_core::state::ReviewRequest {
+            reviewer: "codex".to_owned(),
+            degraded: false,
+            note: note.map(str::to_owned),
+            head: None,
+            seq: 1,
+            at_ms: 0,
+        };
+        let mut reviews = vec![request(None)];
+        assert_eq!(quota_recovery(&reviews, "codex"), Recovery::Retry);
+        reviews.push(request(Some(
+            "review retried on codex because codex is out of quota",
+        )));
+        assert_eq!(
+            quota_recovery(&reviews, "codex"),
+            Recovery::Failover {
+                tried: vec!["codex".to_owned()]
+            }
+        );
     }
 
     /// A review that failed to run is retried on the same reviewer once, then
