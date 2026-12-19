@@ -14,4 +14,5 @@ pub mod janitor;
 pub mod land;
 pub mod sweep;
 pub mod sync;
+pub mod update;
 pub mod worktree;

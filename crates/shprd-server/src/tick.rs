@@ -658,6 +658,17 @@ impl StepReport {
     }
 }
 
+/// One task's update onto its base: what [`Worker::update_one`] reads.
+struct Update<'a> {
+    config: &'a Config,
+    state: &'a RunState,
+    task: &'a Task,
+    worktree: &'a Path,
+    branch: &'a str,
+    base_name: &'a str,
+    base_ref: &'a str,
+}
+
 /// A landing that failed: the line a person reads, and the real cause.
 struct LandFail {
     /// The plain line, when the failure is one a person is already told in full
@@ -954,6 +965,13 @@ impl Worker {
         // A passed task whose branch only merged the integration branch since its
         // review has the same change as the one reviewed: its reviewed commit is
         // moved to the head, on the log, so it is not held as moved.
+        // A passed task whose base moved is first brought onto it, by the
+        // engine, with no card: the merge may then be re-pinned just below.
+        if self.update_ready_tasks(&state)
+            && let Ok((fresh, _)) = ledger::load(&self.repo)
+        {
+            state = fresh;
+        }
         if self.repin_unchanged(&state)
             && let Ok((fresh, _)) = ledger::load(&self.repo)
         {
@@ -2193,6 +2211,220 @@ impl Worker {
             .collect()
     }
 
+    /// Brings each passed task whose base moved onto the current base, by itself.
+    ///
+    /// The Sync a person used to confirm: other tasks landed since this one
+    /// was reviewed, so its branch is behind. In the task's own worktree the
+    /// base is merged into the branch. A clean merge then has the repository's
+    /// checks run on the result: green, and the review is re-pinned to it when
+    /// only the base came in (the pass's next step); red, and the task is sent
+    /// back as a failed `ci` gate carrying the failing command's output. A merge
+    /// that clashes, or that changed the task's own lines, is undone and recorded
+    /// as a landing clash with the files and the commits that landed in between,
+    /// so the planner sends it to a worker for just that. Nobody is asked.
+    /// Returns whether anything was recorded.
+    fn update_ready_tasks(&self, state: &RunState) -> bool {
+        let Some(run) = state.run.as_ref() else {
+            return false;
+        };
+        let Some(repo_name) = self
+            .repo
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            return false;
+        };
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let target = self.update_target(run);
+        let mut any = false;
+        for task in state.tasks.values() {
+            // Not while a landing of this very task holds it.
+            let Ok(Some(_land)) = integrate::try_lock_land_in(&layout, &repo_name, &task.id) else {
+                continue;
+            };
+            any |= self.update_if_behind(state, task, &target);
+        }
+        any
+    }
+
+    /// The branch a task lands onto: the base on a forge; locally the branch
+    /// the person's own checkout is on, else the run's integration branch.
+    fn update_target(&self, run: &shprd_core::state::RunInfo) -> String {
+        if self.local {
+            land::checkout_target(&self.repo, &run.integration_branch)
+                .unwrap_or_else(|| run.integration_branch.clone())
+        } else {
+            run.base_branch.clone()
+        }
+    }
+
+    /// Brings one passed task onto `base_name` when its branch is behind it.
+    /// The caller holds the task's land lock. Returns whether the branch or the
+    /// log changed, so a landing this pass waits for the next one (which
+    /// re-pins the review to the merged head and lands it).
+    fn update_if_behind(&self, state: &RunState, task: &Task, base_name: &str) -> bool {
+        if task.status != TaskStatus::Passed
+            || task.pr.as_ref().is_some_and(|pr| pr.merged)
+            || shprd_core::rules::ready_to_land(task).is_err()
+        {
+            return false;
+        }
+        let (Some(attempt), Some(reviewed)) = (
+            task.latest_attempt(),
+            shprd_core::rules::reviewed_head(task),
+        ) else {
+            return false;
+        };
+        let worktree = PathBuf::from(&attempt.worktree);
+        let Ok(tip) = land::task_tip(&self.repo, &worktree, &attempt.branch) else {
+            return false;
+        };
+        // A branch that moved after its review is the re-pin's to settle (or a
+        // person's), never this step's.
+        if !shprd_core::tick::same_commit(reviewed, &tip) || !worktree.is_dir() {
+            return false;
+        }
+        let (config, _) = self.pass_config();
+        let base_ref = shprd_git::sync::freshest_base(&Git::new(&self.repo), base_name);
+        let one = Update {
+            config: &config,
+            state,
+            task,
+            worktree: &worktree,
+            branch: &attempt.branch,
+            base_name,
+            base_ref: &base_ref,
+        };
+        match self.update_one(&one) {
+            Ok(changed) => changed,
+            Err(err) => {
+                tracing::warn!(task = %task.id, %err, "could not bring the task onto the base");
+                false
+            }
+        }
+    }
+
+    /// One task's update: merge, judge, record. See [`Self::update_ready_tasks`].
+    fn update_one(&self, one: &Update<'_>) -> Result<bool, String> {
+        use shprd_git::update::{TaskUpdate, update_task_branch};
+        let (task, worktree, base_name, base_ref) =
+            (one.task, one.worktree, one.base_name, one.base_ref);
+        let outcome =
+            update_task_branch(worktree, one.branch, base_ref).map_err(|err| err.to_string())?;
+        match outcome {
+            TaskUpdate::UpToDate => Ok(false),
+            TaskUpdate::Conflict { files, landed } => self.record_update_clash(
+                one,
+                &files,
+                &landed,
+                "The base moved and now clashes with this task.",
+            ),
+            TaskUpdate::Merged { from, head, .. } => {
+                // The task's own lines changing under a clean merge is a change
+                // nobody reviewed: undo it and send the task back for just that.
+                let own_changed =
+                    shprd_git::update::own_lines_changed(worktree, base_ref, &from, &head)
+                        .unwrap_or(true);
+                if own_changed {
+                    Git::new(worktree)
+                        .run(&["reset", "--hard", &from])
+                        .map_err(|err| err.to_string())?;
+                    let files = shprd_git::update::overlapping_files(worktree, &from, base_ref);
+                    let landed = shprd_git::update::landed_since(worktree, &from, base_ref);
+                    return self.record_update_clash(
+                        one,
+                        &files,
+                        &landed,
+                        "Bringing the base in changed this task's own lines.",
+                    );
+                }
+                let run = shprd_git::gate::run_gate(
+                    worktree,
+                    &one.config.gates.worker,
+                    Duration::from_secs(600),
+                    &[],
+                );
+                if run.passed {
+                    return Ok(true);
+                }
+                let Some(failed) = run.steps.iter().rfind(|step| step.exit_code != Some(0)) else {
+                    return Ok(true);
+                };
+                let attempt = task.attempts.last().map(|attempt| attempt.n).unwrap_or(1);
+                let mut events = vec![EventKind::GateFailed {
+                    task: task.id.clone(),
+                    attempt,
+                    gate: shprd_core::rules::CI_FAILED_GATE.to_string(),
+                    findings: vec![shprd_core::event::Finding {
+                        severity: shprd_core::event::Severity::Major,
+                        title: format!(
+                            "checks failed after bringing it up to date with {base_name}"
+                        ),
+                        location: None,
+                        detail: format!(
+                            "`{}` failed on the task merged with the latest {base_name}:\n{}",
+                            failed.command, failed.output_tail
+                        ),
+                    }],
+                    source: None,
+                }];
+                if self.redo_follows(one.state, task) {
+                    events.push(EventKind::Escalated {
+                        task: Some(task.id.clone()),
+                        body: format!(
+                            "{}: its checks failed once brought up to date; it is being redone",
+                            task.id
+                        ),
+                        default_action: String::from("redo the task on top of the latest"),
+                    });
+                }
+                let seqs = self.commit_all(events)?;
+                self.notify(seqs.last().copied());
+                Ok(true)
+            }
+        }
+    }
+
+    /// Records an update that clashed as the landing-clash gate the planner
+    /// sends back on, naming the files and the commits that landed in between.
+    fn record_update_clash(
+        &self,
+        one: &Update<'_>,
+        files: &[String],
+        landed: &[String],
+        why: &str,
+    ) -> Result<bool, String> {
+        let task = one.task;
+        let attempt = task.attempts.last().map(|attempt| attempt.n).unwrap_or(1);
+        let mut finding = land::conflict_finding(one.base_name, files);
+        if !landed.is_empty() {
+            finding.detail = format!(
+                "{why} Resolve only what clashes, keeping both sides' work. Landed on {} in \
+                 between:\n{}\n\n{}",
+                one.base_name,
+                landed.join("\n"),
+                finding.detail
+            );
+        }
+        let mut events = vec![EventKind::GateFailed {
+            task: task.id.clone(),
+            attempt,
+            gate: shprd_core::rules::LANDING_CONFLICT_GATE.to_string(),
+            findings: vec![finding],
+            source: None,
+        }];
+        if self.redo_follows(one.state, task) {
+            events.push(EventKind::Escalated {
+                task: Some(task.id.clone()),
+                body: land::conflict_words(&task.id),
+                default_action: String::from("redo the task on top of the latest"),
+            });
+        }
+        let seqs = self.commit_all(events)?;
+        self.notify(seqs.last().copied());
+        Ok(true)
+    }
+
     /// Moves the reviewed commit of each passed task whose branch only merged
     /// the integration branch since its review, and records that it did.
     ///
@@ -2202,9 +2434,12 @@ impl Worker {
     /// read that fails, leaves the task held for a new review. Returns whether
     /// anything was recorded.
     fn repin_unchanged(&self, state: &RunState) -> bool {
-        let Some(base) = state.run.as_ref().map(|run| run.integration_branch.clone()) else {
+        let Some(run) = state.run.as_ref() else {
             return false;
         };
+        // The branch tasks land onto, as fresh as it is known: the merge the
+        // engine made brought in exactly this.
+        let base = shprd_git::sync::freshest_base(&Git::new(&self.repo), &self.update_target(run));
         let mut any = false;
         for task in state
             .tasks
@@ -3824,6 +4059,16 @@ impl Worker {
             .run
             .as_ref()
             .ok_or_else(|| String::from("the run has not started"))?;
+        // Whatever landed before this task is brought in first, so it lands on
+        // the current base with its checks rerun on the result. A merge or a
+        // send-back ends this pass's step; the next pass lands the result.
+        if self.update_if_behind(state, found, &self.update_target(run)) {
+            return Ok(StepReport::done(
+                &step,
+                format!("{task}: brought up to date with what landed before it"),
+                None,
+            ));
+        }
         let worktree = PathBuf::from(&attempt.worktree);
         let git = Git::new(&worktree);
         // The branch's tip, not the worktree's `HEAD` (see `land::tip_of_branch`).

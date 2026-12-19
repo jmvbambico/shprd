@@ -1112,9 +1112,26 @@ impl RunState {
             EventKind::ReviewRepinned {
                 task,
                 attempt,
+                from,
                 head,
-                ..
             } => {
+                // A person's Accept named the commit the review saw; the engine
+                // moving that commit along keeps the Accept standing for it.
+                if let Some(entry) = self.task_mut(task) {
+                    let moves = |approved: &Option<String>| {
+                        approved
+                            .as_deref()
+                            .is_some_and(|approved| crate::tick::same_commit(approved, from))
+                    };
+                    if moves(&entry.approved_head) {
+                        entry.approved_head = Some(head.clone());
+                    }
+                    if let Some(pr) = entry.pr.as_mut()
+                        && moves(&pr.approved_head)
+                    {
+                        pr.approved_head = Some(head.clone());
+                    }
+                }
                 // The review stands for the new head: the newest request now
                 // says it, so what may land is judged at that commit.
                 if let Some(entry) = self.task_mut(task)
