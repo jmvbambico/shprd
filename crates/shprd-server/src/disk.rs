@@ -77,6 +77,40 @@ pub fn is_card(body: &str) -> bool {
     body.starts_with("Only ") && body.contains(" is free on the disk holding ")
 }
 
+/// Whether a command's output says the disk was full: such a failure is the
+/// machine's, not the code's, and is retried once space is back.
+pub fn is_no_space(output: &str) -> bool {
+    let lower = output.to_lowercase();
+    lower.contains("no space left on device") || lower.contains("os error 28")
+}
+
+/// Waits until `read` reports at least `floor_gb` free under `root`, polling
+/// every `every`, for at most `patience`; `sleep` is the wait (a test's is
+/// instant). A disk that cannot be read, or a floor of zero, counts as free.
+/// Returns whether space is there.
+pub fn wait_for_space(
+    read: &FreeSpace,
+    root: &Path,
+    floor_gb: u32,
+    patience: std::time::Duration,
+    every: std::time::Duration,
+    sleep: &dyn Fn(std::time::Duration),
+) -> bool {
+    let floor = u64::from(floor_gb) * GIB;
+    let mut waited = std::time::Duration::ZERO;
+    loop {
+        match read(root) {
+            Some(free) if free < floor => {}
+            _ => return true,
+        }
+        if waited >= patience {
+            return false;
+        }
+        sleep(every);
+        waited += every;
+    }
+}
+
 /// The card's words: how much is free, the floor, and what the root holds.
 pub fn card_body(free: u64, floor_gb: u32, root: &Path, holds: &str) -> String {
     format!(
