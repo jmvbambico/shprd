@@ -484,7 +484,9 @@ export function tokenNames(client, version, get = shared) {
     return false;
   }
   const key = client?.folder ? normalizeFolder(client.folder) : "";
-  return Boolean(feed && feed.sid === client.id() && feed.boards?.[key]?.v === version);
+  // Only the shown space's entry is live: the reader follows that space's change file alone,
+  // so another key keeps the version from its last shown visit and may be stale.
+  return Boolean(feed && feed.sid === client.id() && feed.shown === key && feed.boards?.[key]?.v === version);
 }
 
 /**

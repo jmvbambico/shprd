@@ -290,3 +290,23 @@ test("SHP-48: the beat after a switch repoints a pane whose held board is curren
   assert.equal(feedBeat(owner, null, { now: 2_000 }), "read");
   assert.deepEqual(reads, [true], "the look is flagged a switch, so it reads from the token");
 });
+
+test("SHP-48: a token entry for a space the reader is not showing is not trusted at a switch", async () => {
+  herdr.setSpaces([{ id: "s1", active: true, folder: "/work/pad" }]);
+  const calls = [];
+  const client = { id: () => "id-one", folder: "/work/pad", state: async (since) => (calls.push(since), UNCHANGED) };
+  const owner = { client, cache: new RepoCache(), failure: null, holding: null };
+  owner.cache.set("/work/pad", { version: "w1" });
+  // The reader shows another space: its entry for /work/pad is from an old visit.
+  herdr.setShared(FEED, { sid: "id-one", shown: "/work/shop", boards: { "/work/pad": { v: "w1", c: null }, "/work/shop": { v: "s1", c: null } } });
+  markSwitched(owner);
+  await readBoard(owner, client);
+  assert.deepEqual(calls, ["w1"], "the service is asked (a 304 when unchanged)");
+  // The beat does not skip either.
+  const reads = [];
+  const cache = new RepoCache();
+  cache.set("/work/pad", { version: "w1" });
+  const o2 = { client: { id: () => "id-one", folder: "/work/shop" }, cache, failure: null, holding: null, readAt: 1_000, refresh: () => reads.push(o2.__switched) };
+  feedBeat(o2, null, { now: 2_000 });
+  assert.notDeepEqual(reads, [true]);
+});

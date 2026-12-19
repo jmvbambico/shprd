@@ -228,7 +228,7 @@ export function feedBeat(owner, cx, options = {}) {
     // client still names the space just left until its next look.
     const held = owner.cache ? heldFor(owner, key) : heldVersion(owner);
     const pointed = owner.client && owner.cache ? keyOf(owner.client.folder) : key;
-    if (pointed !== key && feed.sid === mine && entry.v === held) {
+    if (pointed !== key && feed.sid === mine && feed.shown === key && entry.v === held) {
       // A switch to a space whose board is held and current: the client is pointed at it,
       // and the read that does it asks the service nothing (`readBoard`).
       owner.feedTried = now;

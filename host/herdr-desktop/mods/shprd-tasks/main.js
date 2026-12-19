@@ -304,7 +304,7 @@ export default class Tasks extends View {
 
   /**
    * Reads how many tasks each served repository holds, one light call, and
-   * repaints. Asked at start, on a switch and every [`COUNTS_MS`]; a failure leaves
+   * repaints. Asked at start and every [`COUNTS_MS`]; a failure leaves
    * the counts as they were (the pane is then neutral, not wrong).
    */
   async readCounts(cx = this.cx) {
