@@ -769,6 +769,25 @@ export function messageKey(message) {
 }
 
 /**
+ * The messages in the order they happened: each timestamped message sits by its time, so a message the
+ * person sent while the agent was mid-turn (Claude Code records it after the reply it interrupted, stamped
+ * with the send time) shows between the steps written before and after it. A message with no time stays right
+ * after the message before it; equal times keep the record's order, so the order is stable as a turn streams in. Nothing
+ * is added or dropped.
+ */
+export function inTimeOrder(messages) {
+  const list = messages ?? [];
+  let last = -Infinity;
+  return list
+    .map((message, at) => {
+      if (typeof message?.at_ms === "number") last = message.at_ms;
+      return { message, at, time: last };
+    })
+    .sort((a, b) => a.time - b.time || a.at - b.at)
+    .map((entry) => entry.message);
+}
+
+/**
  * The timeline: the conversation's messages with the cards that are waiting for
  * an answer among them, every row a direct child of the scroll area.
  *
@@ -781,7 +800,7 @@ export function messageKey(message) {
  */
 export function timeline(chat, cards = []) {
   const rows = [];
-  const messages = chat?.messages ?? [];
+  const messages = inTimeOrder(chat?.messages);
   const waiting = cards.slice().sort((a, b) => (a.at ?? Infinity) - (b.at ?? Infinity));
   let next = 0;
   if (chat?.older) rows.push({ kind: "older", key: "older" });
