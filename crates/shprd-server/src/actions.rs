@@ -521,7 +521,7 @@ fn accept(ctx: &Context<'_>, task: &str) -> Result<ActionReply, ApiReject> {
     // the tip first, so bringing a task up to date never blocks an Accept.
     let repinned;
     let found = if shprd_core::rules::moved_after_review(found, &head)
-        && repin_clean_merges(ctx, found, &head)
+        && repin_clean_merges(ctx, found, &head)?
     {
         repinned = ledger::load(ctx.repo).map_err(read_error)?.0;
         repinned
@@ -550,21 +550,21 @@ fn accept(ctx: &Context<'_>, task: &str) -> Result<ActionReply, ApiReject> {
 
 /// Moves `task`'s reviewed commit to `head` when the commits after the review
 /// are only merges that brought in nothing of the task's own, and records it.
-/// Returns whether it did.
-fn repin_clean_merges(ctx: &Context<'_>, task: &Task, head: &str) -> bool {
+/// Returns whether it did; a failed ledger write is refused with its own reason.
+fn repin_clean_merges(ctx: &Context<'_>, task: &Task, head: &str) -> Result<bool, ApiReject> {
     let (Some(attempt), Some(reviewed)) = (
         task.latest_attempt(),
         shprd_core::rules::reviewed_head(task),
     ) else {
-        return false;
+        return Ok(false);
     };
     if !matches!(
         shprd_git::changed::only_merges_since(ctx.repo, reviewed, head),
         Ok(true)
     ) {
-        return false;
+        return Ok(false);
     }
-    ledger::commit(
+    match ledger::commit(
         ctx.repo,
         ctx.actor,
         EventKind::ReviewRepinned {
@@ -573,8 +573,10 @@ fn repin_clean_merges(ctx: &Context<'_>, task: &Task, head: &str) -> bool {
             from: reviewed.to_string(),
             head: head.to_string(),
         },
-    )
-    .is_ok()
+    ) {
+        Ok(_) => Ok(true),
+        Err(e) => Err(commit_error(e)),
+    }
 }
 
 /// The commit a task's branch is at, which is what an acceptance names.

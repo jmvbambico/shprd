@@ -201,17 +201,21 @@ pub fn beyond_conflict_resolution(
     Ok(Some(patch))
 }
 
-/// A patch with its blob ids and hunk line numbers removed, so two patches of
-/// the same change at different places compare equal.
+/// The changed lines of a patch, comparable across merges of the base.
+///
+/// Blob ids, hunk headers and context lines are dropped: a merge of the base
+/// shifts line numbers and can change the unchanged lines around a hunk (a base
+/// edit within a few lines of the task's), but never the task's own added and
+/// removed lines.
 fn normalize_patch(diff: &str) -> String {
     diff.lines()
-        .filter(|line| !line.starts_with("index "))
-        .map(|line| match line.strip_prefix("@@") {
-            Some(rest) => match rest.split_once("@@") {
-                Some((_, tail)) => format!("@@{tail}"),
-                None => line.to_string(),
-            },
-            None => line.to_string(),
+        .filter(|line| {
+            line.starts_with("diff --git")
+                || ((line.starts_with('+') || line.starts_with('-'))
+                    && !line.starts_with("+++ ")
+                    && !line.starts_with("--- "))
+                || line.starts_with("+++ b/")
+                || line.starts_with("--- a/")
         })
         .collect::<Vec<_>>()
         .join("\n")

@@ -300,6 +300,23 @@ fn a_merge_of_the_base_that_adds_nothing_of_the_tasks_own_is_not_a_change() {
 }
 
 #[test]
+fn a_clean_merge_of_a_base_edit_next_to_the_tasks_own_lines_is_not_a_change() {
+    let repo = Repo::new();
+    repo.commit("shared.txt", "a\nb\nc\nd\ne\n", "shared");
+    repo.git(&["checkout", "-b", "t1", "main"]);
+    repo.commit("shared.txt", "a\nb\nc\nd\ne\nmine\n", "t1 own");
+    let reviewed = repo.head_sha();
+    repo.git(&["checkout", "main"]);
+    repo.commit("shared.txt", "a\nb\nc\nd2\ne\n", "main edits nearby");
+    repo.git(&["checkout", "t1"]);
+    repo.git(&["merge", "--no-edit", "main"]);
+    let head = repo.head_sha();
+    let only = only_base_merged_since(&repo.path, "main", &reviewed, &head)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert!(only, "the base edit sits in the task's diff context only");
+}
+
+#[test]
 fn a_commit_of_the_tasks_own_after_the_review_is_a_change() {
     let repo = Repo::new();
     repo.git(&["checkout", "-b", "t1", "main"]);
