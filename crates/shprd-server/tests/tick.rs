@@ -4094,6 +4094,11 @@ fn a_clash_found_while_landing_sends_the_task_back_and_never_blocks_the_next_tas
     // very same pass: one task's failed landing never starves another's.
     let fixture = Fixture::plain(vec![started()]);
     let [(tree_a, head_a), (tree_b, head_b)] = clashing_and_clean(&fixture);
+    // A forge landing is a repository with a remote: the fixture has `origin`.
+    assert!(
+        git_in(&fixture.repo, &["remote", "get-url", "origin"]).ends_with("origin.git"),
+        "the fixture repository has a remote"
+    );
     // The integration branch the protected-path check diffs against.
     git_in(&fixture.repo, &["branch", "integration/m8", "main"]);
     let mut log = Vec::new();
