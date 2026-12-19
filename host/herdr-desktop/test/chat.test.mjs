@@ -2268,6 +2268,14 @@ test("SHP-20: the coordinator's chat switches to its terminal whatever the tab i
   assert.equal(t.taskTab, true);
 });
 
+test("plain text keeps snake_case, file names and globs, and drops real emphasis", async () => {
+  const { plainText } = await import("../mods/lib/chat.js");
+  assert.equal(plainText("edit my_file_name.rs and snake_case_word"), "edit my_file_name.rs and snake_case_word");
+  assert.equal(plainText("match *.rs and *.ts files"), "match *.rs and *.ts files");
+  assert.equal(plainText("a *bold* and _it_ and **strong** and __also__ word"), "a bold and it and strong and also word");
+  assert.equal(plainText("`my_file.rs` is *new*"), "my_file.rs is new");
+});
+
 test("a quote is plain text, clipped to two whole lines ending in an ellipsis", async () => {
   const { plainText, excerptOf, clipLines, splitQuote } = await import("../mods/lib/chat.js");
   assert.equal(plainText("**Changed now:**\n- **Review rounds**"), "Changed now: Review rounds");

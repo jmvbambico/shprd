@@ -4,7 +4,7 @@ import type { ChatDto } from "../gen";
 import { ask, snapshot } from "../tasks/fixtures";
 import { cards } from "../tasks/asks";
 import { scrollDown } from "./chatModel";
-import { COORDINATOR, FOLD, KEEP, attachmentName, empty, fold, folding, normalize, outgoing, timeline, toolLine, when } from "./chatModel";
+import { COORDINATOR, FOLD, plainText, KEEP, attachmentName, empty, fold, folding, normalize, outgoing, timeline, toolLine, when } from "./chatModel";
 
 function page(over: Partial<ChatDto> = {}): ChatDto {
   return {
@@ -256,5 +256,16 @@ describe("a message sent mid-turn", () => {
     expect(order()).toEqual(["step", "also this", "later reply", "news"]);
     chat = fold(chat, page({ messages: [at("newest", 400)], cursor: "c3" }));
     expect(order()).toEqual(["step", "also this", "later reply", "news", "newest"]);
+  });
+});
+
+describe("plainText", () => {
+  it("keeps snake_case, file names and globs", () => {
+    expect(plainText("edit my_file_name.rs and snake_case_word")).toBe("edit my_file_name.rs and snake_case_word");
+    expect(plainText("match *.rs and *.ts files")).toBe("match *.rs and *.ts files");
+  });
+  it("still drops real emphasis", () => {
+    expect(plainText("a *bold* and _it_ and **strong** and __also__ word")).toBe("a bold and it and strong and also word");
+    expect(plainText("`my_file.rs` is *new*")).toBe("my_file.rs is new");
   });
 });
