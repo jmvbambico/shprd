@@ -378,6 +378,63 @@ pub fn open_no_checks_card<'a>(state: &'a RunState, task: &str) -> Option<&'a st
         .map(|ask| ask.id.as_str())
 }
 
+/// The id of the open card of a review whose rounds are spent, when `task`
+/// waits on it: the card of its newest attempt, still unanswered.
+///
+/// This is what makes a row offer "Accept anyway": one press answers this
+/// card with `take it as it is` (the override) and then accepts. A landing's
+/// spent card and a clash are not it, because a clash cannot be taken as it is.
+pub fn spent_review_card(state: &RunState, task: &Task, now_ms: u64) -> Option<String> {
+    if task.status != TaskStatus::Failed || newest_failure_is_clash(task) {
+        return None;
+    }
+    let newest = task.latest_attempt()?.n;
+    state
+        .asks
+        .values()
+        .filter(|ask| ask.task == task.id && ask.is_open_at(now_ms))
+        .filter(|ask| !ask.is_retired_by_newer_attempt(task))
+        .filter(|ask| !ask.id.contains("-landing-"))
+        .find(|ask| {
+            ask.id
+                .strip_prefix(ROUNDS_SPENT_ASK_PREFIX)
+                .and_then(|rest| rest.split('-').next())
+                .and_then(|n| n.parse::<u32>().ok())
+                == Some(newest)
+        })
+        .map(|ask| ask.id.clone())
+}
+
+/// The findings of `task`'s newest failed review, one line each, for a row that
+/// lists what is left: the title, with its severity and where it is.
+pub fn spent_findings(task: &Task) -> Vec<String> {
+    latest_failed_review(task)
+        .map(|gate| {
+            gate.findings
+                .iter()
+                .filter(|finding| !finding.title.trim().is_empty())
+                .map(|finding| {
+                    let word = match finding.severity {
+                        Severity::Critical => "critical",
+                        Severity::Major => "major",
+                        Severity::Minor => "minor",
+                        Severity::Trivial => "trivial",
+                    };
+                    match &finding.location {
+                        Some(at) if !at.trim().is_empty() => {
+                            format!("{word}: {} ({})", finding.title.trim(), at.trim())
+                        }
+                        _ => format!("{word}: {}", finding.title.trim()),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The choice that takes a failed review as it is: the override.
+pub const TAKE_IT_CHOICE: &str = ROUNDS_SPENT_OPTIONS[1];
+
 /// The choice that spends one more review round.
 pub const RETRY_CHOICE: &str = ROUNDS_SPENT_OPTIONS[0];
 

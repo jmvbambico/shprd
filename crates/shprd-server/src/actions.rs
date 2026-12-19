@@ -480,7 +480,18 @@ fn start_reopened(ctx: &Context<'_>, task: &str) {
 /// instead. Where the land step asks the person (`tasks.merge = ask`, a
 /// protected branch, or a protected path), the Accept is taken.
 fn accept(ctx: &Context<'_>, task: &str) -> Result<ActionReply, ApiReject> {
-    let (folded, _) = ledger::load(ctx.repo).map_err(read_error)?;
+    let (mut folded, _) = ledger::load(ctx.repo).map_err(read_error)?;
+    // A task whose review rounds are spent shows `Accept anyway` on its row: the
+    // press is the person's answer `take it as it is` to the open card (the
+    // override, recorded as theirs) and the Accept itself, in one step.
+    let spent = folded.tasks.get(task).and_then(|found| {
+        shprd_core::gate::spent_review_card(&folded, found, SystemClock.now_ms())
+    });
+    let overrode = spent.is_some();
+    if let Some(card) = spent {
+        answer_ask(ctx, task, &card, shprd_core::gate::TAKE_IT_CHOICE)?;
+        folded = ledger::load(ctx.repo).map_err(read_error)?.0;
+    }
     let found = folded
         .tasks
         .get(task)
@@ -495,6 +506,10 @@ fn accept(ctx: &Context<'_>, task: &str) -> Result<ActionReply, ApiReject> {
             .contains(task)
     {
         let word = shprd_core::settings::merge_name(policy);
+        if overrode {
+            // The override is recorded; the engine lands the task itself.
+            return folded_task(ctx.repo, task, folded.last_seq);
+        }
         return Err(ApiReject::refused(format!(
             "nothing waits for an acceptance: tasks.merge is {word:?}, so {task} lands on its own"
         )));

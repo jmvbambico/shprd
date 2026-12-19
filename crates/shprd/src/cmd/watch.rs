@@ -1130,8 +1130,9 @@ fn action_line(
              retry the review or take it as it is (the tick has not requested one){asked}"
         )),
         EventKind::GateFailed { .. } => Some(format!(
-            "[{task}] review failed and its review rounds are spent: ask the human whether \
-             to retry with another round, take it as it is, or drop it{asked}"
+            "[{task}] review failed and its review rounds are spent: tell the person in one \
+             line what the last finding is and what you recommend, and point at Accept anyway \
+             or Reopen on the task's row. Do not raise an override proposal for it{asked}"
         )),
         EventKind::Escalated {
             body,
