@@ -76,11 +76,70 @@ pub enum ReviewSwitch {
     },
 }
 
+/// What every note of a review the engine retried begins with.
+pub const RETRY_NOTE: &str = "review retried on ";
+
+/// What every note of a review the engine moved to another reviewer after a
+/// failed run begins with.
+pub const FAILOVER_NOTE: &str = "review moved to ";
+
+/// True for the note of a review the engine started again by itself.
+pub fn is_recovery_note(note: &str) -> bool {
+    note.starts_with(RETRY_NOTE) || note.starts_with(FAILOVER_NOTE)
+}
+
+/// What the engine does about a review that failed to run (it did not start,
+/// its verdict was cut off or unreadable, or its provider erred).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Recovery {
+    /// Start the same reviewer once more.
+    Retry,
+    /// Start the next reviewer in the settings list, skipping these programs.
+    Failover {
+        /// The programs already tried on this attempt's failed run.
+        tried: Vec<String>,
+    },
+}
+
+/// The next step for a review that failed to run, from the requests the
+/// attempt holds: the same reviewer once, then each next program in turn.
+///
+/// Only the trailing run of requests the engine itself made counts, plus the
+/// request that began it: a person's `review again` starts the count over.
+pub fn next_recovery(reviews: &[crate::state::ReviewRequest]) -> Recovery {
+    let run = reviews
+        .iter()
+        .rev()
+        .take_while(|request| request.note.as_deref().is_some_and(is_recovery_note))
+        .count();
+    if run == 0 {
+        return Recovery::Retry;
+    }
+    let from = reviews.len().saturating_sub(run + 1);
+    let mut tried: Vec<String> = Vec::new();
+    for request in &reviews[from..] {
+        let program = request
+            .reviewer
+            .split('/')
+            .next()
+            .unwrap_or(&request.reviewer)
+            .to_owned();
+        if !tried.contains(&program) {
+            tried.push(program);
+        }
+    }
+    Recovery::Failover { tried }
+}
+
 /// A review note as a card's one short line: the dates and the "instead" go,
-/// `codex is out of quota; GLM (pi) reviews`.
+/// `codex is out of quota; GLM (pi) reviews`; a retry or failover keeps only
+/// what it did (`review retried on pi`), its ` because …` reason is the log's.
 pub fn short_note(note: &str) -> String {
     note.split("; ")
         .map(|part| {
+            if is_recovery_note(part) {
+                return part.split(" because ").next().unwrap_or(part);
+            }
             let part = part.strip_suffix(" instead").unwrap_or(part);
             match part.find(" until ") {
                 Some(at) => &part[..at],
@@ -850,6 +909,18 @@ pub enum FindingsError {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    #[test]
+    fn a_retry_or_failover_card_line_keeps_only_what_the_engine_did() {
+        assert_eq!(
+            super::short_note("review retried on GLM (pi) because pi finished without a verdict"),
+            "review retried on GLM (pi)"
+        );
+        assert_eq!(
+            super::short_note("review moved to codex because x"),
+            "review moved to codex"
+        );
+    }
 
     #[test]
     fn the_stuck_threshold_grows_with_the_diff_and_is_capped() {

@@ -102,6 +102,7 @@ fn brief_for(program: &str) -> String {
         role: None,
         warnings: &[],
         program_line: None,
+        reviewer_prompt: None,
     })
 }
 
@@ -202,6 +203,7 @@ fn brief_in_mode(mode: shprd_core::event::TaskMode) -> String {
         role: None,
         warnings: &[],
         program_line: None,
+        reviewer_prompt: None,
     })
 }
 

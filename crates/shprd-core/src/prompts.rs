@@ -207,6 +207,16 @@ const WORKER_M14_PRE_ENGINE_CHECKS: &str =
 const WORKER_M14_PRE_ENGINE_CHECKS_DIGEST: &str =
     "bb70521ee6bbe3264a6419fae6330a8a72013ba57de619062de7a7caf372e24e";
 
+/// The worker wording before it told the worker to review its own diff with the
+/// reviewer's instructions before handing in.
+#[cfg(test)]
+const WORKER_M14_PRE_SELF_REVIEW: &str =
+    include_str!("../../../data/templates/history/worker-m14-pre-self-review.md");
+
+/// The SHA-256 of [`WORKER_M14_PRE_SELF_REVIEW`].
+const WORKER_M14_PRE_SELF_REVIEW_DIGEST: &str =
+    "ba17c97fee7331be4c1b3789bda5fa52aec5f19352fb78808ef6baeafcf560e4";
+
 /// The worker's retired defaults.
 #[cfg(test)]
 const WORKER_OLD: &[&str] = &[
@@ -223,6 +233,7 @@ const WORKER_OLD: &[&str] = &[
     WORKER_M13_PRE_PRIVATE_EXEC_DIGEST,
     WORKER_M14_PRE_NEUTRAL_DIGEST,
     WORKER_M14_PRE_ENGINE_CHECKS_DIGEST,
+    WORKER_M14_PRE_SELF_REVIEW_DIGEST,
 ];
 
 /// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
@@ -231,6 +242,7 @@ const WORKER_OLD: &[&str] = &[
 const WORKER_OLD: &[&str] = &[
     WORKER_M14_PRE_NEUTRAL_DIGEST,
     WORKER_M14_PRE_ENGINE_CHECKS_DIGEST,
+    WORKER_M14_PRE_SELF_REVIEW_DIGEST,
 ];
 
 /// The backup wording M9.5 shipped, retired for the same reason as the worker's:
