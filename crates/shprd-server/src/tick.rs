@@ -2422,6 +2422,17 @@ impl Worker {
         }
         let seqs = self.commit_all(events)?;
         self.notify(seqs.last().copied());
+        // A pull request opened for the old head can never merge: closed, as a
+        // landing that finds the clash does; the new attempt opens its own.
+        if let Some(pr) = task.pr.as_ref().filter(|pr| !pr.merged)
+            && !self.local
+            && self
+                .forge()
+                .close(pr.number, &stale_pr_comment(&task.id))
+                .is_ok()
+        {
+            self.record_pr_closed(&task.id, pr.number);
+        }
         Ok(true)
     }
 
@@ -2439,7 +2450,10 @@ impl Worker {
         };
         // The branch tasks land onto, as fresh as it is known: the merge the
         // engine made brought in exactly this.
-        let base = shprd_git::sync::freshest_base(&Git::new(&self.repo), &self.update_target(run));
+        let bases = [
+            shprd_git::sync::freshest_base(&Git::new(&self.repo), &self.update_target(run)),
+            run.integration_branch.clone(),
+        ];
         let mut any = false;
         for task in state
             .tasks
@@ -2459,13 +2473,20 @@ impl Worker {
             if !shprd_core::rules::moved_after_review(task, &tip) {
                 continue;
             }
-            let unchanged = shprd_git::changed::only_base_merged_since(
-                Path::new(&attempt.worktree),
-                &base,
-                reviewed,
-                &tip,
-            );
-            if !matches!(unchanged, Ok(true)) {
+            // Merging either branch (the one tasks land onto, or the run's
+            // integration branch) that brought in nothing of the task's own.
+            let unchanged = bases.iter().any(|base| {
+                matches!(
+                    shprd_git::changed::only_base_merged_since(
+                        Path::new(&attempt.worktree),
+                        base,
+                        reviewed,
+                        &tip,
+                    ),
+                    Ok(true)
+                )
+            });
+            if !unchanged {
                 continue;
             }
             let recorded = self.commit(EventKind::ReviewRepinned {
@@ -4060,14 +4081,26 @@ impl Worker {
             .as_ref()
             .ok_or_else(|| String::from("the run has not started"))?;
         // Whatever landed before this task is brought in first, so it lands on
-        // the current base with its checks rerun on the result. A merge or a
-        // send-back ends this pass's step; the next pass lands the result.
+        // the current base with its checks rerun on the result. A clean merge
+        // whose own lines are unchanged keeps its review (re-pinned here) and
+        // lands in this same step; a send-back ends the step.
         if self.update_if_behind(state, found, &self.update_target(run)) {
-            return Ok(StepReport::done(
-                &step,
-                format!("{task}: brought up to date with what landed before it"),
-                None,
-            ));
+            self.repin_unchanged(state);
+            let again = ledger::load(&self.repo).ok().and_then(|(fresh, _)| {
+                let ready = fresh
+                    .tasks
+                    .get(task)
+                    .is_some_and(|task| shprd_core::rules::ready_to_land(task).is_ok());
+                ready.then_some(fresh)
+            });
+            return match again {
+                Some(fresh) => self.land_task_locked(&fresh, task, policy),
+                None => Ok(StepReport::done(
+                    &step,
+                    format!("{task}: sent back: it did not hold up on what landed before it"),
+                    None,
+                )),
+            };
         }
         let worktree = PathBuf::from(&attempt.worktree);
         let git = Git::new(&worktree);
