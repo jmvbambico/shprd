@@ -563,6 +563,7 @@ pub fn handoff(
         role: context.role.as_ref(),
         warnings: &[],
         program_line: None,
+        reviewer_prompt: context.reviewer_prompt.as_deref(),
     };
     // A worker continuing an attempt reads the brief it was launched with; a
     // different role reads its own words, because that brief was written for
