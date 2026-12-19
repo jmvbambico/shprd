@@ -40,7 +40,7 @@ export const PANE_FLOOR_MS = 30_000;
 /** How soon a pane with no service, or whose last read failed, looks again, ms. */
 export const RETRY_MS = 4000;
 /** How often a pane looks at the token and at which space is shown, ms. */
-export const BEAT_MS = 300;
+export const BEAT_MS = 100;
 /** How many repositories the token remembers, newest last. */
 const KEYS_KEPT = 16;
 

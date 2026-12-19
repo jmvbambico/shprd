@@ -393,7 +393,7 @@ export class RepoCache {
  * - [`syncRepo`] at the top of `render`: after a switch, `state` is the shown
  *   repository's last board (or null while it was never read: the panel says
  *   "Loading…", never an empty state), once per switch;
- * - [`watchSwitch`] in `init`: a switch is noticed within 300 ms and read at once,
+ * - [`watchSwitch`] in `init`: a switch is noticed within 100 ms and read at once,
  *   not at the next floor tick;
  * - [`forgetAll`] when no service answers: an old board is not painted for it.
  */
@@ -505,9 +505,12 @@ export function forgetAll(owner) {
   owner.state = null;
 }
 
-/** Notices a switch of space on a 300 ms beat: draws the cached board and reads at once. */
+/** How often a pane looks at which space is shown, ms: a switch is drawn within this (SHP-48). */
+export const SWITCH_BEAT_MS = 100;
+
+/** Notices a switch of space on a [`SWITCH_BEAT_MS`] beat: draws the cached board and reads at once. */
 export function watchSwitch(owner, cx) {
-  everyVisible(cx, 300, (cx) => {
+  everyVisible(cx, SWITCH_BEAT_MS, (cx) => {
     if (!owner.cache || owner.cache.key() === owner.shownKey) return;
     syncRepo(owner);
     markSwitched(owner);
