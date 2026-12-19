@@ -2787,7 +2787,7 @@ fn recover_ended(
         "it finished without a verdict"
     };
     let reason = format!("{reviewer} {reason}");
-    match start_review_as(ctx, home, task, true, Some((step, reason))) {
+    match restart_failed(ctx, home, task, reviewer, step, &reason) {
         Ok(_) => {
             let line = ctx
                 .state()
@@ -2814,6 +2814,40 @@ fn recover_ended(
             }
             Some(ended)
         }
+    }
+}
+
+/// Starts the review again for `step`. A retry that cannot start (the tab or
+/// the packet failed) counts as the one retry spent and goes straight to the
+/// next program, so a start failure never waits on a card.
+fn restart_failed(
+    ctx: &Ctx,
+    home: &Path,
+    task: &str,
+    reviewer: &str,
+    step: shprd_core::review::Recovery,
+    reason: &str,
+) -> Result<String, String> {
+    use shprd_core::review::Recovery;
+    let retried = matches!(step, Recovery::Retry);
+    match start_review_as(ctx, home, task, true, Some((step, reason.to_owned()))) {
+        Err(message) if retried && !message.contains(NO_REVIEWER_LEFT) => {
+            let program = reviewer.split('/').next().unwrap_or(reviewer).to_owned();
+            eprintln!("note: {task}: could not start {reviewer} again ({message}); failing over");
+            start_review_as(
+                ctx,
+                home,
+                task,
+                true,
+                Some((
+                    Recovery::Failover {
+                        tried: vec![program],
+                    },
+                    format!("{reason} and it could not start again"),
+                )),
+            )
+        }
+        other => other,
     }
 }
 
@@ -2944,12 +2978,45 @@ fn switch_exhausted_in(
             if matches!(
                 agent_state,
                 shprd_mux::AgentState::Idle | shprd_mux::AgentState::Done
-            ) && let Some(ended) = reviewer_ended(env, &task, attempt, &reviewer, false)
-            {
-                out.extend(recover_ended(ctx, home, ended));
+            ) {
+                // A provider that erred (5xx, overloaded, network) is a failed
+                // run: the one retry, then the next program.
+                let provider_error = cut
+                    .as_ref()
+                    .is_some_and(|cut| cut.kind == shprd_watch::records::ErrorKind::Overloaded);
+                if provider_error && !findings.exists() {
+                    out.extend(recover_ended(
+                        ctx,
+                        home,
+                        shprd_core::review::ReviewSwitch::Ended {
+                            task: task.clone(),
+                            attempt,
+                            reviewer: reviewer.clone(),
+                            cut_off: false,
+                        },
+                    ));
+                } else if let Some(ended) = reviewer_ended(env, &task, attempt, &reviewer, false) {
+                    out.extend(recover_ended(ctx, home, ended));
+                }
             }
             continue;
         };
+        // A spent account or limit fails over at once: asking the same
+        // reviewer again would only wait on the same limit.
+        let program_name = reviewer.split('/').next().unwrap_or(&reviewer).to_owned();
+        let mut tried = match state
+            .tasks
+            .get(&task)
+            .and_then(|found| found.latest_attempt())
+            .map(|found| shprd_core::review::next_recovery(&found.reviews))
+        {
+            Some(shprd_core::review::Recovery::Failover { tried }) => tried,
+            _ => Vec::new(),
+        };
+        if !tried.contains(&program_name) {
+            tried.push(program_name);
+        }
+        let step = shprd_core::review::Recovery::Failover { tried };
         let already = state
             .agents
             .get(&reviewer)
@@ -2964,7 +3031,8 @@ fn switch_exhausted_in(
             eprintln!("warning: could not record that {reviewer} is dry: {err}");
             continue;
         }
-        match start_review(ctx, home, &task, true) {
+        let reason = format!("{reviewer} is {}", spent.reason);
+        match start_review_as(ctx, home, &task, true, Some((step, reason))) {
             Ok(_) => {
                 let line = ctx
                     .state()
