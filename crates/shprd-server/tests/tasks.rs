@@ -1606,11 +1606,14 @@ async fn after_a_restart_accept_refuses_a_tip_past_its_review_and_writes_nothing
 async fn accept_takes_a_tip_that_is_only_shprds_own_merge_of_the_base() {
     let fixture = passed(with_a_task_branch()).settings("[tasks]\nmerge = \"ask\"\n");
     let root = fixture.repo.path().to_path_buf();
-    git(&root, &["merge", "-q", "--no-ff", "--no-edit", "integration/m10"]);
+    git(
+        &root,
+        &["merge", "-q", "--no-ff", "--no-edit", "integration/m10"],
+    );
     // The base moves again after the merge: its name no longer says what was merged.
     git(&root, &["checkout", "-q", "integration/m10"]);
     fs::write(root.join("later.txt"), "later\n").expect("a later base change");
-    git(&root, &["add", "."]);
+    git(&root, &["add", "later.txt"]);
     git(&root, &["commit", "-q", "-m", "base moves on"]);
     git(&root, &["checkout", "-q", "shprd/r1/T1"]);
     let reply = fixture
@@ -1631,7 +1634,10 @@ async fn accept_takes_a_tip_that_is_only_shprds_own_merge_of_the_base() {
 async fn accept_still_refuses_a_workers_commit_after_the_base_merge() {
     let fixture = passed(with_a_task_branch()).settings("[tasks]\nmerge = \"ask\"\n");
     let root = fixture.repo.path().to_path_buf();
-    git(&root, &["merge", "-q", "--no-ff", "--no-edit", "integration/m10"]);
+    git(
+        &root,
+        &["merge", "-q", "--no-ff", "--no-edit", "integration/m10"],
+    );
     fs::write(root.join("new.txt"), "hello, unreviewed\n").expect("a later change");
     git(&root, &["commit", "-q", "-am", "after the review"]);
     let reply = fixture

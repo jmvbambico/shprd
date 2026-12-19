@@ -77,7 +77,13 @@ fn only_merges_of(
     // The base as it is now, then each commit the merges brought in: a base
     // that moved again since the merge (or a name that no longer points where
     // it did) must not make a clean merge look like a change.
-    let merges = git.run(&["rev-list", "--first-parent", "--merges", "--parents", &range])?;
+    let merges = git.run(&[
+        "rev-list",
+        "--first-parent",
+        "--merges",
+        "--parents",
+        &range,
+    ])?;
     let merged: Vec<String> = merges
         .lines()
         .flat_map(|line| line.split_whitespace().skip(2).map(str::to_string))
