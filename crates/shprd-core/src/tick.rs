@@ -824,7 +824,11 @@ fn after_failed_review(
             Next::SendBack
         }
     } else {
-        gate::after_failure(task, allowed)
+        match gate::after_failure(task, allowed, input.config.review.must_fix) {
+            // A stall the coordinator answered with another round goes back.
+            Next::Escalate if gate::retry_granted_for(state, task, attempt) => Next::SendBack,
+            next => next,
+        }
     };
     match next {
         // A send-back is a spawn, so it takes a slot. An agent still listed as
@@ -1478,6 +1482,23 @@ mod tests {
     }
 
     fn review_failed(seq: u64, id: &str, attempt: u32, request_seq: u64) -> Event {
+        review_failed_with(
+            seq,
+            id,
+            attempt,
+            request_seq,
+            &format!("the {id} retry loses work"),
+        )
+    }
+
+    /// A failed review whose one major finding is titled `title`.
+    fn review_failed_with(
+        seq: u64,
+        id: &str,
+        attempt: u32,
+        request_seq: u64,
+        title: &str,
+    ) -> Event {
         ev(
             seq,
             EventKind::GateFailed {
@@ -1486,7 +1507,7 @@ mod tests {
                 gate: "review".to_string(),
                 findings: vec![crate::event::Finding {
                     severity: crate::event::Severity::Major,
-                    title: format!("the {id} retry loses work"),
+                    title: title.to_string(),
                     location: None,
                     detail: String::from("the batch is dropped on a retry"),
                 }],
@@ -1570,6 +1591,10 @@ mod tests {
             tick: Tick {
                 max_running,
                 ..Tick::default()
+            },
+            review: crate::config::Review {
+                rounds: 2,
+                ..Config::default().review
             },
             ..Config::default()
         }
@@ -3371,6 +3396,101 @@ mod tests {
         assert!(
             !steps.is_empty(),
             "the failed review is acted on: {steps:?}"
+        );
+    }
+
+    /// `A` with `rounds` failed reviews, each with a finding of its own.
+    fn distinct_failed_rounds_log(rounds: u32) -> Vec<Event> {
+        let mut log = vec![started(1), added(2, "A", &[])];
+        let mut seq = 3;
+        for attempt in 1..=rounds {
+            log.push(spawned(seq, "A", attempt));
+            log.push(reported(seq + 1, "A", attempt));
+            log.push(review_requested(seq + 2, "A", attempt));
+            log.push(review_failed_with(
+                seq + 3,
+                "A",
+                attempt,
+                seq + 2,
+                &format!("finding number {attempt}"),
+            ));
+            seq += 4;
+        }
+        log
+    }
+
+    #[test]
+    fn four_failed_rounds_with_new_findings_send_back_and_raise_no_card() {
+        let state = folded(&distinct_failed_rounds_log(4));
+        assert_eq!(crate::gate::failed_review_rounds(&state.tasks["A"]), 4);
+        let mut cfg = config(MergePolicy::Auto, 4);
+        cfg.review.rounds = 6;
+        let steps = plan_for(&state, &Facts::default(), &cfg);
+        assert_eq!(
+            steps,
+            vec![Step::SendBack {
+                task: String::from("A"),
+                attempt: 4,
+            }],
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn reaching_the_round_count_stalls_the_task_for_the_coordinator() {
+        let state = folded(&distinct_failed_rounds_log(6));
+        let mut cfg = config(MergePolicy::Auto, 4);
+        cfg.review.rounds = 6;
+        let steps = plan_for(&state, &Facts::default(), &cfg);
+        assert!(
+            matches!(steps.as_slice(), [Step::Escalate { task, .. }] if task == "A"),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn a_finding_that_comes_back_stalls_before_the_round_count() {
+        // Two rounds, same finding, six allowed: the coordinator is told.
+        let state = folded(&two_failed_rounds_log("A"));
+        let mut cfg = config(MergePolicy::Auto, 4);
+        cfg.review.rounds = 6;
+        let steps = plan_for(&state, &Facts::default(), &cfg);
+        assert!(
+            matches!(steps.as_slice(), [Step::Escalate { task, .. }] if task == "A"),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn a_stall_answered_with_another_round_goes_back() {
+        let mut log = two_failed_rounds_log("A");
+        log.push(ev(
+            11,
+            EventKind::AskRaised {
+                task: String::from("A"),
+                ask: gate::rounds_spent_ask(2),
+                ask_kind: crate::ask::AskKind::Question,
+                text: String::from("stalled"),
+                options: Vec::new(),
+                created_at_ms: 11_000,
+                expires_at_ms: None,
+            },
+        ));
+        log.push(ev(
+            12,
+            EventKind::AskAnswered {
+                task: String::from("A"),
+                ask: gate::rounds_spent_ask(2),
+                answer: String::from("retry with another round"),
+            },
+        ));
+        let state = folded(&log);
+        let mut cfg = config(MergePolicy::Auto, 4);
+        cfg.review.rounds = 6;
+        let steps = plan_for(&state, &Facts::default(), &cfg);
+        assert!(
+            matches!(steps.as_slice(), [Step::SendBack { attempt: 2, .. }]),
+            "{steps:?}"
         );
     }
 

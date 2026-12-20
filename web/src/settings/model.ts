@@ -521,8 +521,8 @@ export const WORKFLOW: WorkflowSpec[] = [
   },
   {
     key: "tasks.review_rounds",
-    title: "Review rounds",
-    about: "How many times a task may go back to its worker before it needs you.",
+    title: "Rounds before the coordinator looks",
+    about: "How many failed reviews a task may have before the coordinator looks at it; the coordinator decides what happens next.",
     kind: "number",
   },
   {

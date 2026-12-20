@@ -353,7 +353,7 @@ describe("SettingsDialog: Tasks", () => {
     await waitFor(() => expect(calls.filter((c) => c.method === "PUT")).toHaveLength(1));
     fireEvent.click(screen.getByRole("switch", { name: "Ask for proof" }));
     await waitFor(() => expect(calls.filter((c) => c.method === "PUT")).toHaveLength(2));
-    fireEvent.click(screen.getByRole("button", { name: "More: Review rounds" }));
+    fireEvent.click(screen.getByRole("button", { name: "More: Rounds before the coordinator looks" }));
     await waitFor(() => expect(calls.filter((c) => c.method === "PUT")).toHaveLength(3));
     expect(calls.filter((c) => c.method === "PUT").map((c) => c.body)).toEqual([
       { key: "tasks.merge", value: "auto" },

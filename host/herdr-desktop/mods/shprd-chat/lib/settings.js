@@ -1083,8 +1083,8 @@ export const WORKFLOW = [
   },
   {
     key: "tasks.review_rounds",
-    title: "Review rounds",
-    about: "How many times a task may go back to its worker before it needs you; Off skips the review.",
+    title: "Rounds before the coordinator looks",
+    about: "How many failed reviews a task may have before the coordinator looks at it; Off skips the review.",
     kind: "number",
     zero: "Off",
   },

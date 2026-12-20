@@ -244,7 +244,7 @@ impl Default for Config {
             gates: Gates::default(),
             review: Review {
                 must_fix: Severity::Major,
-                rounds: 2,
+                rounds: 6,
             },
             land: Land::default(),
             tick: Tick::default(),
@@ -959,7 +959,7 @@ mod tests {
             config.review,
             Review {
                 must_fix: Severity::Major,
-                rounds: 2,
+                rounds: 6,
             }
         );
         assert_eq!(config.land, Land::default());

@@ -13,8 +13,8 @@ use std::time::{Duration, SystemTime};
 use shprd_agents::spec::TranscriptFormat;
 use shprd_agents::transcript::cwd_slug;
 use shprd_core::config::MergePolicy;
-use shprd_core::event::{Actor, Event, EventKind, ReportStatus};
-use shprd_core::gate::REVIEW_GATE;
+use shprd_core::event::{Actor, Event, EventKind, Finding, ReportStatus, Severity};
+use shprd_core::gate::{REVIEW_GATE, findings_repeat};
 use shprd_core::log::{Clock, SystemClock};
 use shprd_core::state::{RunState, Task, TaskStatus};
 use shprd_mux::{AgentState, Host, MuxError, PaneId};
@@ -868,6 +868,7 @@ impl Watcher {
         let run = Run {
             merge: tasks.merge,
             review_rounds: tasks.review_rounds,
+            must_fix: tasks.must_fix,
             now_ms,
         };
         let wanted = notices(&events, state.notified_up_to_seq, run);
@@ -1034,28 +1035,75 @@ struct Run {
     merge: MergePolicy,
     /// The review rounds a task may spend (`tasks.review_rounds`); 0 is review off.
     review_rounds: u32,
+    /// The least severe finding a review must fix (`tasks.must_fix`): only such
+    /// findings count when the same one comes back.
+    must_fix: Severity,
     /// The wall clock, for how long a hand-in has waited on its review.
     now_ms: u64,
 }
 
-/// How many attempts of `task` failed the review gate in `events`.
-fn failed_review_attempts(events: &[Event], task: &str) -> u32 {
-    let mut attempts: Vec<u32> = Vec::new();
+/// Why `task`'s review has stalled, when the failure the log ends on is one the
+/// coordinator has to look at: the same blocking finding came back in two
+/// rounds in a row, or the failed rounds reached `tasks.review_rounds`. The
+/// planner decides the same way (`shprd_core::gate::after_failure`).
+fn review_stall(events: &[Event], task: &str, run: Run) -> Option<String> {
+    // The newest failed review of each attempt, in attempt order.
+    let mut rounds: Vec<(u32, &[Finding])> = Vec::new();
     for event in events {
         if let EventKind::GateFailed {
             task: of,
             attempt,
             gate,
+            findings,
             ..
         } = &event.kind
             && of == task
             && gate == REVIEW_GATE
-            && !attempts.contains(attempt)
         {
-            attempts.push(*attempt);
+            rounds.retain(|(n, _)| n != attempt);
+            rounds.push((*attempt, findings));
         }
     }
-    u32::try_from(attempts.len()).unwrap_or(u32::MAX)
+    rounds.sort_by_key(|(n, _)| *n);
+    if let [.., (before_n, before), (newest_n, newest)] = rounds.as_slice()
+        && *newest_n == before_n.saturating_add(1)
+        && findings_repeat(before, newest, run.must_fix)
+    {
+        return Some(String::from(
+            "the same finding came back in two rounds in a row",
+        ));
+    }
+    let failed = u32::try_from(rounds.len()).unwrap_or(u32::MAX);
+    (failed >= run.review_rounds).then(|| format!("it has failed {failed} review rounds"))
+}
+
+/// The newest failed review's blocking findings of `task`, one phrase.
+fn last_findings(events: &[Event], task: &str) -> String {
+    let titles: Vec<String> = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::GateFailed {
+                task: of,
+                gate,
+                findings,
+                ..
+            } if of == task && gate == REVIEW_GATE => Some(
+                findings
+                    .iter()
+                    .take(4)
+                    .map(|finding| finding.title.trim().to_string())
+                    .filter(|title| !title.is_empty())
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default();
+    if titles.is_empty() {
+        String::from("the reviewer wrote no finding")
+    } else {
+        titles.join("; ")
+    }
 }
 
 /// Whether a review was requested for this exact attempt of `task`: a request
@@ -1108,7 +1156,7 @@ fn action_line(
             ..
         } => NewsEvent::HandedIn,
         EventKind::GateFailed { gate, .. } if gate == REVIEW_GATE => {
-            if failed_review_attempts(events, task) >= run.review_rounds {
+            if review_stall(events, task, run).is_some() {
                 NewsEvent::NeedsYou
             } else {
                 NewsEvent::ReviewFailed
@@ -1129,11 +1177,19 @@ fn action_line(
             "[{task}] handed in, but its review has not started: ask the human whether to \
              retry the review or take it as it is (the tick has not requested one){asked}"
         )),
-        EventKind::GateFailed { .. } => Some(format!(
-            "[{task}] review failed and its review rounds are spent: tell the person in one \
-             line what the last finding is and what you recommend, and point at Accept anyway \
-             or Reopen on the task's row. Do not raise an override proposal for it{asked}"
-        )),
+        EventKind::GateFailed { .. } => {
+            let why = review_stall(events, task, run).unwrap_or_default();
+            let found = last_findings(events, task);
+            Some(format!(
+                "[{task}] review stalled ({why}); findings: {found}. This is yours, not the \
+             person's: answer it yourself. Choices: send it back with guidance (answer its \
+             `review-out-<n>` card with `retry with another round` and `shprd agent prompt` \
+             the worker what to do differently), hand it to another program with `shprd agent \
+             handoff --task {task} --reason \"<why>\"`, Accept anyway (answer the card with \
+             `take it as it is`), or drop it with `shprd agent propose drop {task}`. Then tell \
+             the person in one line only what you chose{asked}"
+            ))
+        }
         EventKind::Escalated {
             body,
             default_action,
@@ -4638,67 +4694,114 @@ project_dirs = []
         );
     }
 
-    /// A review failing with a round left is the tick's to send back; failing on
-    /// the last round is told to the coordinator.
+    /// Hands in `attempt` of T1 and fails its review with one finding titled
+    /// `title`, then runs one watcher tick and returns the prompts it sent.
+    fn fail_review_and_tick(
+        watcher: &mut Watcher,
+        mux: &FakeMux,
+        env: &SpawnEnv<'_>,
+        ctx: &Ctx,
+        attempt: u32,
+        title: &str,
+    ) -> Vec<String> {
+        hand_in(ctx, attempt);
+        let request = ctx
+            .as_actor(Actor::Engine)
+            .commit(EventKind::ReviewRequested {
+                task: "T1".to_string(),
+                attempt,
+                reviewer: "claude".to_string(),
+                degraded: false,
+                note: None,
+                head: None,
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+        ctx.as_actor(Actor::Engine)
+            .commit(EventKind::GateFailed {
+                task: "T1".to_string(),
+                attempt,
+                gate: REVIEW_GATE.to_string(),
+                findings: vec![shprd_core::event::Finding {
+                    severity: shprd_core::event::Severity::Major,
+                    title: title.to_string(),
+                    location: None,
+                    detail: "fix it".to_string(),
+                }],
+                source: Some(shprd_core::event::ReviewSource {
+                    reviewer: "claude".to_string(),
+                    findings_sha256: shprd_core::hash::sha256_hex(b"[]"),
+                    request_seq: request.seq,
+                }),
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+        let before = prompts(mux).len();
+        watcher
+            .tick(mux, env, 1_700_000_000_000 + u64::from(attempt))
+            .unwrap_or_else(|err| panic!("{err}"));
+        prompts(mux)
+            .into_iter()
+            .skip(before)
+            .map(|(_, text)| text)
+            .collect()
+    }
+
+    /// A review failing with a new finding each round is the tick's to send
+    /// back, round after round; the coordinator is told only once the round
+    /// count is reached.
     #[test]
-    fn a_review_failing_on_its_last_round_wakes_the_orchestrator() {
+    fn a_review_reaching_the_round_count_wakes_the_orchestrator() {
         let scratch = Scratch::new();
         let ctx = scratch.ctx();
         let env = scratch.env(&ctx, &["sh"]);
         let mux = mux_with_workspace(&scratch);
         record_orchestrator(&mux, &ctx, &scratch);
         let rounds = env.settings.resolve(None).tasks().review_rounds;
-        assert!(rounds >= 1);
+        assert!(rounds >= 4, "the default allows at least 4 rounds");
         let mut watcher = Watcher::new(Policy::default());
         for attempt in 1..=rounds {
-            hand_in(&ctx, attempt);
-            let request = ctx
-                .as_actor(Actor::Engine)
-                .commit(EventKind::ReviewRequested {
-                    task: "T1".to_string(),
-                    attempt,
-                    reviewer: "claude".to_string(),
-                    degraded: false,
-                    note: None,
-                    head: None,
-                })
-                .unwrap_or_else(|err| panic!("{err}"));
-            ctx.as_actor(Actor::Engine)
-                .commit(EventKind::GateFailed {
-                    task: "T1".to_string(),
-                    attempt,
-                    gate: REVIEW_GATE.to_string(),
-                    findings: vec![shprd_core::event::Finding {
-                        severity: shprd_core::event::Severity::Major,
-                        title: "wrong".to_string(),
-                        location: None,
-                        detail: "fix it".to_string(),
-                    }],
-                    source: Some(shprd_core::event::ReviewSource {
-                        reviewer: "claude".to_string(),
-                        findings_sha256: shprd_core::hash::sha256_hex(b"[]"),
-                        request_seq: request.seq,
-                    }),
-                })
-                .unwrap_or_else(|err| panic!("{err}"));
-            let sent_before = prompts(&mux).len();
-            watcher
-                .tick(&mux, &env, 1_700_000_000_000 + u64::from(attempt))
-                .unwrap_or_else(|err| panic!("{err}"));
-            let sent = prompts(&mux);
+            let sent = fail_review_and_tick(
+                &mut watcher,
+                &mux,
+                &env,
+                &ctx,
+                attempt,
+                &format!("wrong {attempt}"),
+            );
             if attempt < rounds {
-                assert_eq!(sent.len(), sent_before, "a round is left: {sent:?}");
+                assert!(sent.is_empty(), "round {attempt} is the tick's: {sent:?}");
             } else {
-                assert_eq!(sent.len(), sent_before + 1, "{sent:?}");
+                assert_eq!(sent.len(), 1, "{sent:?}");
+                assert!(sent[0].contains("[T1] review stalled"), "{}", sent[0]);
+                assert!(sent[0].contains("wrong "), "findings ride along");
+                assert!(sent[0].contains("Accept anyway"), "choices ride along");
                 assert!(
-                    sent[sent_before]
-                        .1
-                        .contains("[T1] review failed and its review rounds are spent"),
+                    sent[0].contains("hand it to another program"),
                     "{}",
-                    sent[sent_before].1
+                    sent[0]
                 );
             }
         }
+    }
+
+    /// The same finding in two rounds in a row tells the coordinator at once.
+    #[test]
+    fn a_finding_that_comes_back_wakes_the_orchestrator() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh"]);
+        let mux = mux_with_workspace(&scratch);
+        record_orchestrator(&mux, &ctx, &scratch);
+        let mut watcher = Watcher::new(Policy::default());
+        let first = fail_review_and_tick(&mut watcher, &mux, &env, &ctx, 1, "Missing test");
+        assert!(first.is_empty(), "{first:?}");
+        let second = fail_review_and_tick(&mut watcher, &mux, &env, &ctx, 2, "missing test");
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert!(second[0].contains("[T1] review stalled"), "{}", second[0]);
+        assert!(
+            second[0].contains("same finding came back"),
+            "{}",
+            second[0]
+        );
     }
 
     /// Two things to act on in one tick are one prompt, not two.
@@ -5181,6 +5284,7 @@ project_dirs = []
         Run {
             merge,
             review_rounds: 2,
+            must_fix: Severity::Major,
             now_ms: u64::MAX / 2,
         }
     }
