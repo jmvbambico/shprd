@@ -1044,8 +1044,9 @@ struct Run {
 
 /// Why `task`'s review has stalled, when the failure the log ends on is one the
 /// coordinator has to look at: the same blocking finding came back in two
-/// rounds in a row, or the failed rounds reached `tasks.review_rounds`. The
-/// planner decides the same way (`shprd_core::gate::after_failure`).
+/// rounds in a row (said with the rounds left), or the failed rounds reached
+/// `tasks.review_rounds` (`no round is left`). The planner decides the same way
+/// (`shprd_core::gate::after_failure`) and words its card the same way.
 fn review_stall(events: &[Event], task: &str, run: Run) -> Option<String> {
     // The newest failed review of each attempt, in attempt order.
     let mut rounds: Vec<(u32, &[Finding])> = Vec::new();
@@ -1069,12 +1070,11 @@ fn review_stall(events: &[Event], task: &str, run: Run) -> Option<String> {
         && *newest_n == before_n.saturating_add(1)
         && findings_repeat(before, newest, run.must_fix)
     {
-        return Some(String::from(
-            "the same finding came back in two rounds in a row",
-        ));
+        let failed = u32::try_from(rounds.len()).unwrap_or(u32::MAX);
+        return Some(shprd_core::gate::stall_reason(failed, run.review_rounds));
     }
     let failed = u32::try_from(rounds.len()).unwrap_or(u32::MAX);
-    (failed >= run.review_rounds).then(|| format!("it has failed {failed} review rounds"))
+    (failed >= run.review_rounds).then(|| shprd_core::gate::stall_reason(failed, run.review_rounds))
 }
 
 /// The newest failed review's blocking findings of `task`, one phrase.
@@ -1177,17 +1177,30 @@ fn action_line(
             "[{task}] handed in, but its review has not started: ask the human whether to \
              retry the review or take it as it is (the tick has not requested one){asked}"
         )),
-        EventKind::GateFailed { .. } => {
+        EventKind::GateFailed { attempt, .. } => {
             let why = review_stall(events, task, run).unwrap_or_default();
-            let found = last_findings(events, task);
-            Some(format!(
-                "[{task}] review stalled ({why}); findings: {found}. This is yours, not the \
-             person's: answer it yourself. Choices: send it back with guidance (answer its \
-             `review-out-<n>` card with `retry with another round` and `shprd agent prompt` \
-             the worker what to do differently), hand it to another program with `shprd agent \
-             handoff --task {task} --reason \"<why>\"`, Accept anyway (answer the card with \
-             `take it as it is`), or drop it with `shprd agent propose drop {task}`. Then tell \
-             the person in one line only what you chose{asked}"
+            Some(stall_line(
+                task,
+                *attempt,
+                &why,
+                &last_findings(events, task),
+                asked,
+            ))
+        }
+        // A stalled review's card is the coordinator's to settle, like the
+        // failed review that raised it; every other escalation is the person's.
+        EventKind::Escalated { body, .. }
+            if shprd_core::gate::card_attempt(task, body).is_some()
+                && body.starts_with(&format!("{task}: its review of ")) =>
+        {
+            let attempt = shprd_core::gate::card_attempt(task, body).unwrap_or_default();
+            let why = review_stall(events, task, run).unwrap_or_else(|| shorten(body));
+            Some(stall_line(
+                task,
+                attempt,
+                &why,
+                &last_findings(events, task),
+                asked,
             ))
         }
         EventKind::Escalated {
@@ -1200,6 +1213,26 @@ fn action_line(
         )),
         _ => None,
     }
+}
+
+/// The notice for a stalled review: why it stalled, the findings, and only the
+/// choices that work on a task whose review failed.
+///
+/// The task is Failed, so `agent handoff` and `agent review` refuse it, and
+/// taking it as it is is the person's Accept anyway, never an agent's answer.
+/// What works is the card's `retry with another round` (the tick sends the task
+/// back, and the new worker can then be prompted) or proposing the drop.
+fn stall_line(task: &str, attempt: u32, why: &str, found: &str, asked: &str) -> String {
+    let ask = shprd_core::gate::rounds_spent_ask(attempt);
+    format!(
+        "[{task}] review stalled ({why}); findings: {found}. This is yours, not the \
+         person's: settle it yourself. Choices: send it back for one more round (answer its \
+         `{ask}` card with `{}`; once the new attempt runs, `shprd agent prompt --task {task}` \
+         the worker what to do differently), or propose dropping it with `shprd agent propose \
+         drop {task} --reason \"<why>\"`. Then tell the person in one line only what you \
+         chose{asked}",
+        shprd_core::gate::RETRY_CHOICE
+    )
 }
 
 /// What the log says this task's worker asked the person, and what they answered.
@@ -4773,12 +4806,8 @@ project_dirs = []
                 assert_eq!(sent.len(), 1, "{sent:?}");
                 assert!(sent[0].contains("[T1] review stalled"), "{}", sent[0]);
                 assert!(sent[0].contains("wrong "), "findings ride along");
-                assert!(sent[0].contains("Accept anyway"), "choices ride along");
-                assert!(
-                    sent[0].contains("hand it to another program"),
-                    "{}",
-                    sent[0]
-                );
+                assert!(sent[0].contains("no round is left"), "{}", sent[0]);
+                assert!(sent[0].contains("review-out-"), "choices ride along");
             }
         }
     }
@@ -4802,6 +4831,101 @@ project_dirs = []
             "{}",
             second[0]
         );
+    }
+
+    /// Every choice the stalled-review notice offers is accepted at runtime, and
+    /// the two it used to offer that a failed task refuses are gone.
+    #[test]
+    fn a_stalled_review_offers_only_choices_that_work() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh"]);
+        let mux = mux_with_workspace(&scratch);
+        record_orchestrator(&mux, &ctx, &scratch);
+        let rounds = env.settings.resolve(None).tasks().review_rounds;
+        let mut watcher = Watcher::new(Policy::default());
+        fail_review_and_tick(&mut watcher, &mux, &env, &ctx, 1, "Missing test");
+        let second = fail_review_and_tick(&mut watcher, &mux, &env, &ctx, 2, "missing test");
+        assert_eq!(second.len(), 1, "{second:?}");
+        let text = &second[0];
+        // It says why, with the rounds left, and never that none is left.
+        assert!(
+            text.contains(&format!(
+                "the same finding came back, with {} round(s) left",
+                rounds - 2
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("no round is left"), "{text}");
+        // The retired wording and the choices that do not work are gone.
+        assert!(!text.contains("ask the human"), "{text}");
+        assert!(!text.contains("Accept anyway"), "{text}");
+        assert!(!text.contains("agent handoff"), "{text}");
+        assert!(text.contains("settle it yourself"), "{text}");
+        let card = shprd_core::gate::rounds_spent_ask(2);
+        assert!(text.contains(&format!("`{card}`")), "{text}");
+        assert!(text.contains(shprd_core::gate::RETRY_CHOICE), "{text}");
+
+        // Choice 1: the card's retry answer is a granted round.
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        let task = state.tasks.get("T1").unwrap_or_else(|| panic!("no T1"));
+        assert!(
+            shprd_core::gate::spent_options(task)
+                .iter()
+                .any(|option| option == shprd_core::gate::RETRY_CHOICE)
+        );
+        assert!(shprd_core::gate::wants_another_round(
+            shprd_core::gate::RETRY_CHOICE
+        ));
+        // Choice 2: proposing the drop raises its card on the failed task.
+        assert!(text.contains("agent propose drop T1"), "{text}");
+        crate::cmd::propose::propose_verb(
+            &ctx,
+            &crate::cli::ProposeArgs {
+                verb: crate::cli::ProposedVerb::Drop,
+                task: "T1".to_string(),
+                reason: "shprd test".to_string(),
+                rule: None,
+                agent: None,
+            },
+        )
+        .unwrap_or_else(|err| panic!("the drop proposal was refused: {err:?}"));
+    }
+
+    /// A stalled review's escalation (the card the verdict raises) reaches the
+    /// coordinator as the same settle-it-yourself notice, not "ask the human".
+    #[test]
+    fn a_stall_escalation_is_settled_by_the_coordinator() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh"]);
+        let mux = mux_with_workspace(&scratch);
+        record_orchestrator(&mux, &ctx, &scratch);
+        let mut watcher = Watcher::new(Policy::default());
+        fail_review_and_tick(&mut watcher, &mux, &env, &ctx, 1, "Missing test");
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        let task = state.tasks.get("T1").unwrap_or_else(|| panic!("no T1"));
+        let body = shprd_core::gate::rounds_spent_body(task, 1, 1, 1);
+        assert!(body.contains("no round is left"), "{body}");
+        ctx.commit(EventKind::Escalated {
+            task: Some("T1".to_string()),
+            body,
+            default_action: shprd_core::gate::ESCALATION_ACTION.to_string(),
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+        let before = prompts(&mux).len();
+        watcher
+            .tick(&mux, &env, 1_700_000_100_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let sent: Vec<String> = prompts(&mux)
+            .into_iter()
+            .skip(before)
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("settle it yourself"), "{}", sent[0]);
+        assert!(!sent[0].contains("ask the human"), "{}", sent[0]);
+        assert!(!sent[0].contains("agent handoff"), "{}", sent[0]);
     }
 
     /// Two things to act on in one tick are one prompt, not two.

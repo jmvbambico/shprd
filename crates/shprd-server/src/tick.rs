@@ -3318,13 +3318,14 @@ impl Worker {
         }
     }
 
-    /// Puts a task whose review rounds are spent in front of a person, once.
+    /// Raises the card of a task whose review stalled (the same finding came
+    /// back, or the rounds are spent), once, for the coordinator to settle.
     ///
-    /// The verdict decision normally records this card as it decides the last
-    /// round; the planner plans this step for a failure that reached the log any
-    /// other way, so the run asks its person under the service's tick alone —
-    /// with no coordinator to tell and nothing typed into a terminal. The body
-    /// says what failed and names the verb behind each choice.
+    /// The verdict decision normally records this card as it decides the round;
+    /// the planner plans this step for a failure that reached the log any other
+    /// way, so the card exists under the service's tick alone, with nothing
+    /// typed into a terminal. The body says why it stalled, what failed, and
+    /// names the verb behind each choice.
     fn escalate_review(
         &self,
         state: &RunState,

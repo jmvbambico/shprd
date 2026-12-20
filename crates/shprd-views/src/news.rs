@@ -1011,22 +1011,24 @@ fn settle_choices(task: &str, reading: &Reading, event: NewsEvent) -> Option<Str
         format!(
             "Retry review (the `task.resend_brief` action on {task}) to send the brief again; do not start a new review"
         )
-    } else if reason.contains("no round is left") {
-        // The review has spent its rounds: `agent review` is not available. The
-        // card carries its own choices (`ROUNDS_SPENT_OPTIONS`), answered by
-        // its ask id (`rounds_spent_ask`), so the first choice is one of those.
+    } else if reason.contains("no round is left") || reason.contains("the same finding came back") {
+        // A stalled review (its rounds spent, or the same finding back): the
+        // task is Failed, so `agent review` and `agent handoff` do not apply.
+        // The card carries its own choices (`ROUNDS_SPENT_OPTIONS`), answered
+        // by its ask id (`rounds_spent_ask`). `take it as it is` is the
+        // person's Accept anyway, so it is not offered.
         let original = reading.reason.as_deref().unwrap_or_default();
-        match shprd_core::gate::card_attempt(task, original) {
+        let answer = match shprd_core::gate::card_attempt(task, original) {
             Some(attempt) => format!(
-                "Answer the card `{}` on {task} (`POST /api/asks/answer`) with `{}` to spend one more round",
-                shprd_core::gate::rounds_spent_ask(attempt),
-                shprd_core::gate::RETRY_CHOICE
+                "Answer the card `{}` on {task} (`POST /api/asks/answer`)",
+                shprd_core::gate::rounds_spent_ask(attempt)
             ),
-            None => format!(
-                "Answer the review card on {task} (`POST /api/asks/answer`) with `{}`",
-                shprd_core::gate::RETRY_CHOICE
-            ),
-        }
+            None => format!("Answer the review card on {task} (`POST /api/asks/answer`)"),
+        };
+        return Some(format!(
+            "Choices: {answer} with `{}` to send it back for one more round; or propose dropping it with `shprd agent propose drop {task} --reason \"<why>\"`.",
+            shprd_core::gate::RETRY_CHOICE
+        ));
     } else if reason.contains("review") || reason.contains("findings") {
         format!("Start its review again with `shprd agent review --task {task}`")
     } else {
@@ -1962,6 +1964,19 @@ mod tests {
         );
         assert!(!told.contains("shprd agent review --task T5"), "{told}");
         assert!(!told.contains("agent spawn --task T5"), "{told}");
+        assert!(!told.contains("agent handoff"), "{told}");
+        assert!(!told.contains("take it as it is"), "{told}");
+        assert!(told.contains("agent propose drop T5"), "{told}");
+        // A repeated finding with rounds left is the same card, the same choices.
+        spent.reason = Some(String::from(
+            "T5: its review of T5·a2 failed 2 time(s); the same finding came back, with 4 round(s) left",
+        ));
+        let told = line("T5", &spent, NewsEvent::NeedsYou, None);
+        assert!(
+            told.contains("Answer the card `review-out-2` on T5"),
+            "{told}"
+        );
+        assert!(!told.contains("agent handoff"), "{told}");
         let mut stopped = reading("repo", DerivedStatus::NeedsYou);
         stopped.need = Some(Need::Stopped);
         let told = line("T2", &stopped, NewsEvent::Failed, None);

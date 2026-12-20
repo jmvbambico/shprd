@@ -564,17 +564,40 @@ pub fn landing_spent_body(task: &Task, attempt: u32, rounds: u32) -> String {
     )
 }
 
-/// The words every escalation about a review that spent its rounds begins with.
+/// The words every escalation about a stalled review begins with.
 ///
 /// It is the marker that makes one card one card: the verdict step, the planner
 /// and the watchdog all write it, and every one of them compares it before
 /// writing, so one failure is told once. It names the attempt, so a second
-/// failure after another round is a new card rather than a repeat.
+/// failure after another round is a new card rather than a repeat. It stops
+/// before the reason, which differs between a stall by repeated finding and one
+/// by spent rounds, so both write the same marker.
 pub fn rounds_spent_prefix(task: &str, attempt: u32, rounds: u32) -> String {
     format!(
-        "{task}: its review of {} failed {rounds} time(s) and no round is left",
+        "{task}: its review of {} failed {rounds} time(s)",
         crate::event::attempt_label(task, attempt)
     )
+}
+
+/// The words after a stall card's marker: ` and no round is left`, or
+/// `; the same finding came back, with N round(s) left`.
+pub fn stall_tail(failed: u32, allowed: u32) -> String {
+    match allowed.checked_sub(failed).filter(|left| *left > 0) {
+        Some(_) => format!("; {}", stall_reason(failed, allowed)),
+        None => format!(" and {}", stall_reason(failed, allowed)),
+    }
+}
+
+/// Why a stalled review stalled, as the card words it.
+///
+/// `allowed` is the allowance (configured plus the rounds a coordinator
+/// granted). Rounds left say the stall is a repeated finding, and the card says
+/// so; `no round is left` is kept for a review whose rounds are spent.
+pub fn stall_reason(failed: u32, allowed: u32) -> String {
+    match allowed.checked_sub(failed).filter(|left| *left > 0) {
+        Some(left) => format!("the same finding came back, with {left} round(s) left"),
+        None => String::from("no round is left"),
+    }
 }
 
 /// The attempt a card's body names, when `body` is one about `task`.
@@ -615,16 +638,18 @@ fn tagged_attempt(task: &str, body: &str) -> Option<u32> {
     after(&format!("({task}·a")).or_else(|| after("(attempt "))
 }
 
-/// The card a review that spent its rounds puts in front of a person.
+/// The card a stalled review raises, for the coordinator to settle.
 ///
-/// It says what failed and what the person can do about it, so a board can draw
-/// it without knowing anything about reviews, and names the verb behind each
-/// choice so the card answers itself.
-pub fn rounds_spent_body(task: &Task, attempt: u32, rounds: u32) -> String {
+/// It says why the review stalled (the same finding came back, or no round is
+/// left), what failed, and the choices, so a board can draw it without knowing
+/// anything about reviews. `allowed` is the review allowance, to tell the two
+/// reasons apart.
+pub fn rounds_spent_body(task: &Task, attempt: u32, rounds: u32, allowed: u32) -> String {
     let found = findings_line(task);
     format!(
-        "{}: {found}; answer the card `{}`: retry with another round, take it as it is, or drop it",
+        "{}{}: {found}; answer the card `{}`: retry with another round, take it as it is, or drop it",
         rounds_spent_prefix(&task.id, attempt, rounds),
+        stall_tail(rounds, allowed),
         rounds_spent_ask(attempt),
     )
 }
@@ -1050,7 +1075,7 @@ pub fn decide(
     if after_failure(&after, policy.rounds, policy.must_fix) == Next::Escalate {
         events.push(EventKind::Escalated {
             task: Some(task.id.clone()),
-            body: rounds_spent_body(&after, attempt, failed_review_rounds(&after)),
+            body: rounds_spent_body(&after, attempt, failed_review_rounds(&after), policy.rounds),
             default_action: ESCALATION_ACTION.to_string(),
         });
     }
@@ -1460,9 +1485,31 @@ mod tests {
             source: None,
             seq: 5,
         });
-        let body = rounds_spent_body(&task(vec![failed]), 1, 2);
+        let body = rounds_spent_body(&task(vec![failed]), 1, 2, 2);
         assert!(body.contains("finding 1; finding 2; finding 3"), "{body}");
         assert!(!body.contains("finding 4"), "{body}");
+    }
+
+    #[test]
+    fn a_stall_card_says_why_it_stalled() {
+        let failed = attempt(1, vec![gate(REVIEW_GATE, false)]);
+        let found = task(vec![failed]);
+        // A repeated finding with rounds left: says so, never "no round is left".
+        let repeated = rounds_spent_body(&found, 2, 2, 6);
+        assert!(
+            repeated.contains("the same finding came back, with 4 round(s) left"),
+            "{repeated}"
+        );
+        assert!(!repeated.contains("no round is left"), "{repeated}");
+        // Rounds spent: the old words, and only then.
+        let spent = rounds_spent_body(&found, 2, 6, 6);
+        assert!(spent.contains("and no round is left"), "{spent}");
+        assert!(!spent.contains("the same finding"), "{spent}");
+        // Both are the one card of the attempt, so the marker and the attempt read.
+        assert!(repeated.starts_with(&rounds_spent_prefix("T1", 2, 2)));
+        assert!(spent.starts_with(&rounds_spent_prefix("T1", 2, 6)));
+        assert_eq!(card_attempt("T1", &repeated), Some(2));
+        assert_eq!(card_attempt("T1", &spent), Some(2));
     }
 
     #[test]

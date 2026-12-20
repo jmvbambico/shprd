@@ -685,7 +685,7 @@ mod tests {
 
     /// A run holding `T1` and its spent-review card, as the failure leaves it.
     fn spent_run(answer: Option<&str>) -> (RunState, Escalation) {
-        let body = gate::rounds_spent_body(&task(TaskStatus::Failed, vec![attempt(1)]), 1, 2);
+        let body = gate::rounds_spent_body(&task(TaskStatus::Failed, vec![attempt(1)]), 1, 2, 2);
         let mut state = RunState::default();
         state.tasks.insert(
             String::from("T1"),
