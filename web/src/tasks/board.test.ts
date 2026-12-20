@@ -149,7 +149,7 @@ describe("a task that handed in", () => {
   const reviewing = task("R", "working", {
     status: "reported",
     last_status: { message: "mul done; test-file scope question", progress: 70, seq: 3 },
-    attempts: [{ gates: [], reviews: [{ reviewer: "codex", degraded: false }] } as never],
+    attempts: [{ gates: [], reviews: [{ reviewer: "codex", degraded: false, screenshots_unseen: false }] } as never],
   });
 
   it("says it is in review, not its worker's last progress line, and draws no old percent", () => {

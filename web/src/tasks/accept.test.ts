@@ -12,6 +12,7 @@ import {
   findings,
   openUrl,
   reviewLine,
+  screenshotsUnseenLine,
   taskPr,
   threadViews,
   verbs,
@@ -81,9 +82,25 @@ describe("checks and review", () => {
 
   it("says plainly when the review was not independent", () => {
     const degraded = task("T", "ready", {
-      attempts: [{ ...attemptWithReport(), reviews: [{ reviewer: "claude", degraded: true }] }],
+      attempts: [{ ...attemptWithReport(), reviews: [{ reviewer: "claude", degraded: true, screenshots_unseen: false }] }],
     });
     expect(reviewLine(degraded).degraded).toBe(true);
+  });
+});
+
+describe("screenshots no reviewer saw", () => {
+  const withReview = (screenshots_unseen: boolean) =>
+    task("T", "ready", {
+      attempts: [{ ...attemptWithReport(), reviews: [{ reviewer: "pi", degraded: false, screenshots_unseen }] }],
+    });
+
+  it("says no reviewer saw them when the reviewer could not read images", () => {
+    expect(screenshotsUnseenLine(withReview(true))).toMatch(/No reviewer saw these screenshots/);
+  });
+
+  it("says nothing when the reviewer could read images, or there was no review", () => {
+    expect(screenshotsUnseenLine(withReview(false))).toBeNull();
+    expect(screenshotsUnseenLine(task("T", "ready"))).toBeNull();
   });
 });
 
