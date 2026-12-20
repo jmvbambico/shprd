@@ -55,6 +55,7 @@ pub const FAKE_FORGE_ENV: &str = "SHPRD_FAKE_FORGE";
 const REVIEW_PASSED: &str = shprd_views::pr::REVIEW_PASSED;
 
 /// The line a body ends with when no independent review could be had.
+#[cfg(test)]
 const REVIEW_DEGRADED: &str = shprd_views::pr::REVIEW_DEGRADED;
 
 /// How much of a sha a human line shows.
@@ -884,54 +885,14 @@ fn write_body(worktree: &integrate::IntegrationWorktree, body: &str) -> Result<P
 
 /// The pull request body: the run's facts, the review marker, the attribution.
 fn render_body(state: &RunState, events: &[Event], protected: &[String]) -> String {
-    let mut body = shprd_views::pr::pr_body_flagged(state, events, protected);
-    if !body.ends_with('\n') {
-        body.push('\n');
-    }
-    body.push('\n');
-    body.push_str(&review_marker(state));
-    body.push('\n');
-    body.push('\n');
-    let tasks = integrated_tasks(state);
-    body.push_str(&shprd_views::pr::attribution(
-        &shprd_views::pr::workers_of(tasks.iter().copied()),
-        &shprd_views::pr::reviewers_of(tasks.iter().copied()),
-    ));
-    body.push('\n');
-    body
+    shprd_views::pr::run_pr_body(state, events, protected)
 }
 
 /// The review marker for the body, followed by one line per task that made it
 /// degraded.
-///
-/// The passed review line is a claim about recorded facts: every
-/// integrated task's latest attempt needs a review that was not degraded and a
-/// passed `review` gate that carries its reviewer provenance. Anything else —
-/// no review requested, only degraded reviews, no passed review gate, a verdict
-/// nothing proves, a review a human overrode — is the degraded line, and the
-/// reasons say which tasks caused it and why.
+#[cfg(test)]
 fn review_marker(state: &RunState) -> String {
-    let gaps = review_gaps(state);
-    if gaps.is_empty() {
-        return shprd_views::pr::review_passed_line(&shprd_views::pr::reviewers_of(
-            integrated_tasks(state),
-        ));
-    }
-    let mut marker = String::from(REVIEW_DEGRADED);
-    for gap in gaps {
-        marker.push_str("\n- ");
-        marker.push_str(&gap);
-    }
-    marker
-}
-
-/// One line per integrated task whose latest attempt lacks an independent,
-/// passing review.
-fn review_gaps(state: &RunState) -> Vec<String> {
-    integrated_tasks(state)
-        .into_iter()
-        .filter_map(shprd_views::pr::review_gap)
-        .collect()
+    shprd_views::pr::run_review_marker(&integrated_tasks(state))
 }
 
 /// The short form of a sha, for the human line.

@@ -37,8 +37,6 @@ pub fn pr_body(state: &RunState, events: &[Event]) -> String {
 /// empty, and the section then says `none`.
 pub fn pr_body_flagged(state: &RunState, events: &[Event], protected: &[String]) -> String {
     let mut out: Vec<String> = Vec::new();
-    out.push("## Tasks".to_string());
-    out.push(String::new());
     // A research or chat task landed nothing, so the pull request does not list it.
     let tasks: Vec<&Task> = state
         .tasks
@@ -46,6 +44,18 @@ pub fn pr_body_flagged(state: &RunState, events: &[Event], protected: &[String])
         .map(|t| &**t)
         .filter(|task| task.mode.changes_code())
         .collect();
+    out.push("## Summary".to_string());
+    out.push(String::new());
+    let summaries = summary_lines(&tasks);
+    if summaries.is_empty() {
+        out.push("none".to_string());
+    } else {
+        out.extend(summaries);
+    }
+
+    out.push(String::new());
+    out.push("## Tasks".to_string());
+    out.push(String::new());
     if tasks.is_empty() {
         out.push("none".to_string());
     } else {
@@ -116,6 +126,114 @@ pub fn pr_body_flagged(state: &RunState, events: &[Event], protected: &[String])
         }
     }
     out.join("\n")
+}
+
+/// One bullet per landed task: its one-line summary, how its review went, and
+/// the failure a person accepted anyway, when one was.
+fn summary_lines(tasks: &[&Task]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for task in tasks
+        .iter()
+        .filter(|task| task.status == TaskStatus::Integrated)
+    {
+        let summary = task
+            .latest_attempt()
+            .and_then(|attempt| attempt.report.as_ref())
+            .map(|report| report.summary.trim())
+            .filter(|text| !text.is_empty())
+            .unwrap_or("no summary");
+        lines.push(format!(
+            "- {}: {} ({})",
+            task.id,
+            cell(summary),
+            cell(&task.title)
+        ));
+        lines.push(format!("  - {}", review_outcome(task)));
+        if let Some(accepted) = accepted_anyway(task) {
+            lines.push(format!("  - Accept anyway: {}", cell(&accepted)));
+        }
+    }
+    lines
+}
+
+/// How `task`'s review went, in one line.
+fn review_outcome(task: &Task) -> String {
+    match review_gap(task) {
+        None => review_passed_line(&reviewers_of([task])),
+        Some(gap) => {
+            let prefix = format!("{}: ", task.id);
+            let why = gap.strip_prefix(&prefix).unwrap_or(&gap);
+            format!("Review: {}", cell(why))
+        }
+    }
+}
+
+/// The failure a person took as it is on `task`'s newest attempt, with the
+/// reason they gave; `None` when nobody did.
+fn accepted_anyway(task: &Task) -> Option<String> {
+    if !shprd_core::rules::accepted_after_failure(task) {
+        return None;
+    }
+    let failed = task
+        .latest_attempt()?
+        .gates
+        .iter()
+        .rfind(|gate| !gate.passed)?
+        .gate
+        .clone();
+    let reason = task
+        .overrides
+        .iter()
+        .rev()
+        .find(|record| record.rule == shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE)
+        .map(|record| record.reason.trim().to_string())
+        .filter(|reason| !reason.is_empty())
+        .unwrap_or_else(|| "no reason given".to_string());
+    Some(format!("`{failed}` failed; {reason}"))
+}
+
+/// The review marker of the run's pull request: the passed line only when every
+/// landed task has an independent, passing review, else the degraded line
+/// followed by one line per task that made it degraded.
+pub fn run_review_marker(landed: &[&Task]) -> String {
+    let gaps: Vec<String> = landed.iter().filter_map(|task| review_gap(task)).collect();
+    if gaps.is_empty() {
+        return review_passed_line(&reviewers_of(landed.iter().copied()));
+    }
+    let mut marker = String::from(REVIEW_DEGRADED);
+    for gap in gaps {
+        marker.push_str("\n- ");
+        marker.push_str(&gap);
+    }
+    marker
+}
+
+/// The Markdown body of the run's pull request as it is pushed: the run's
+/// facts, the review marker, the attribution.
+///
+/// The CLI's `land` verb and the service's tick both compose it here, so the
+/// body a person read through one path is the one the other refreshes.
+pub fn run_pr_body(state: &RunState, events: &[Event], protected: &[String]) -> String {
+    let landed: Vec<&Task> = state
+        .tasks
+        .values()
+        .map(|task| &**task)
+        .filter(|task| task.status == TaskStatus::Integrated)
+        .collect();
+    let mut body = pr_body_flagged(state, events, protected);
+    if !body.ends_with('\n') {
+        body.push('\n');
+    }
+    body.push('\n');
+    body.push_str(&run_review_marker(&landed));
+    body.push('\n');
+    body.push('\n');
+    body.push_str(&attribution(
+        &workers_of(landed.iter().copied()),
+        &reviewers_of(landed.iter().copied()),
+    ));
+    body.push('\n');
+    body
 }
 
 /// The start of the review line a pull-request body carries when its review
@@ -651,6 +769,47 @@ mod tests {
         assert!(
             body.contains("| M1.3 | roster | - | - | - | - | - |"),
             "a task nobody ran is all dashes: {body}"
+        );
+    }
+
+    #[test]
+    fn the_summary_lists_each_landed_task_with_its_review_and_what_was_accepted() {
+        let mut state = fixture::state();
+        let body = run_pr_body(&state, &fixture::events(), &[]);
+        let summary = body.split("## Tasks").next().unwrap_or_default();
+        assert!(
+            summary.starts_with("## Summary\n\n- M1.1: wrote the log (event log)"),
+            "{body}"
+        );
+        assert!(
+            summary.contains("\n  - Review: no review was requested for attempt 1"),
+            "{body}"
+        );
+        assert!(!summary.contains("Accept anyway"), "{body}");
+        // A person takes a failed check as it is: the body says so, with why.
+        let Some(task) = state.task_mut("M1.1") else {
+            panic!("fixture task");
+        };
+        if let Some(attempt) = task.attempts.last_mut() {
+            attempt.gates.push(shprd_core::state::GateResult {
+                gate: "tests".into(),
+                passed: false,
+                findings: Vec::new(),
+                source: None,
+                seq: 50,
+            });
+        }
+        task.overrides.push(OverrideRecord {
+            rule: shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE.into(),
+            reason: "flaky on CI".into(),
+            attempt: None,
+            gate: None,
+            seq: 60,
+        });
+        let body = run_pr_body(&state, &fixture::events(), &[]);
+        assert!(
+            body.contains("  - Accept anyway: `tests` failed; flaky on CI"),
+            "{body}"
         );
     }
 

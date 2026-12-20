@@ -83,7 +83,7 @@ export function attemptWithReport(): AttemptDto {
         ],
       },
     ],
-    reviews: [{ reviewer: "codex", degraded: false }],
+    reviews: [{ reviewer: "codex", degraded: false, screenshots_unseen: false }],
   };
 }
 

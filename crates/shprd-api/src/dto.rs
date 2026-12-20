@@ -759,6 +759,10 @@ pub struct ReviewDto {
     pub reviewer: String,
     /// True when the reviewer shares the author's vendor.
     pub degraded: bool,
+    /// True when the reviewer's model cannot read images, so no reviewer saw
+    /// the screenshots the worker named and the person checks them at Accept.
+    #[serde(default)]
+    pub screenshots_unseen: bool,
 }
 
 /// What the run knows about one agent.
