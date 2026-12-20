@@ -49,7 +49,7 @@ import {
   window,
 } from "herdr";
 
-import { adoptCache, attach, downNotice, forgetAll, heldLine, isMiss, onNoService, onReadError, readBoard, reason, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { adoptCache, attach, downNotice, forgetAll, heldLine, isMiss, onNoService, onReadError, readBoard, reason, singleFlight, syncRepo } from "./lib/client.js";
 import { agentsMoved } from "./lib/agentwatch.js";
 import { followFeed } from "./lib/feed.js";
 import {
@@ -158,7 +158,6 @@ export default class Tabs extends View {
     });
     // Keeping the coordinator's tab selected may select a tab and write shared state:
     // that is a beat's work, never `render`'s (D19).
-    watchSwitch(this, cx);
     cx.timer.every(KEEP_MS, () => this.keepCoordinator(this.space()));
     cx.timer.every(LOOK_MS, () => this.look());
     // The keys' way in (`layout:shprd` in keys.json): Ctrl+Shift+N comes here as

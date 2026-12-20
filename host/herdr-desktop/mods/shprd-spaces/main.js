@@ -43,7 +43,7 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { closeOverlay, exec, layoutOptions, nextCommand, openOverlay, props, run, setShared, shared, spaces, theme } from "herdr";
 
-import { heldLine, adoptCache, attach, ensureClient, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { heldLine, adoptCache, attach, ensureClient, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo } from "./lib/client.js";
 import { GONE, MENU, closeWords, inTempDir, isOpen, menuHeight, menuItems, pickOpen, removeRefusal, removeWords, spaceMark, toggleOpen } from "./lib/spaces.js";
 import { herdrSpaceOf, livePick, plainSpaces, resolveSpace, spaceTree, subtitle } from "./lib/tree.js";
 import { activeTaskId, note, openNewSpace, openSettings, openTaskChat, openThread, statusGlyph } from "./lib/panel.js";
@@ -122,7 +122,6 @@ export default class Spaces extends View {
     // The board comes from the window's one reader (`lib/feed.js`, D17): this pane reads
     // only when the reader's token names a board it does not hold, and on its own slow floor.
     followFeed(this, cx);
-    watchSwitch(this, cx);
     // Commands, for a key, the palette or a script: `pick:<space id>` and
     // `fold` act as their clicks do.
     cx.spawn(async () => {

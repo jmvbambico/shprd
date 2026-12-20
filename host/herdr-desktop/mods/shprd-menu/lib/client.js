@@ -393,8 +393,10 @@ export class RepoCache {
  * - [`syncRepo`] at the top of `render`: after a switch, `state` is the shown
  *   repository's last board (or null while it was never read: the panel says
  *   "Loading…", never an empty state), once per switch;
- * - [`watchSwitch`] in `init`: a switch is noticed within 100 ms and read at once,
- *   not at the next floor tick;
+ * - [`switchBeat`] on the pane's feed beat (`feedBeat`): a switch is noticed on
+ *   that beat (the chrome's own 100 ms beat publishes the word, then the pane's next 100 ms
+ *   beat reads it: within ~200 ms at worst) and read at once, not at the next floor tick,
+ *   with no timer of its own;
  * - [`forgetAll`] when no service answers: an old board is not painted for it.
  */
 export function adoptCache(owner) {
@@ -505,18 +507,53 @@ export function forgetAll(owner) {
   owner.state = null;
 }
 
-/** How often a pane looks at which space is shown, ms: a switch is drawn within this (SHP-48). */
-export const SWITCH_BEAT_MS = 100;
+/** The shared key the one space poller publishes the shown space under (SHP-49). */
+export const SPACE = "space.shown";
 
-/** Notices a switch of space on a [`SWITCH_BEAT_MS`] beat: draws the cached board and reads at once. */
-export function watchSwitch(owner, cx) {
-  everyVisible(cx, SWITCH_BEAT_MS, (cx) => {
-    if (!owner.cache || owner.cache.key() === owner.shownKey) return;
-    syncRepo(owner);
-    markSwitched(owner);
-    cx.notify();
-    owner.refresh(cx);
-  });
+/**
+ * The key of the space the window shows (`""` for none), read from the word the footer
+ * publishes ([`publishSpace`]): a shared read, no host call. With no footer word yet
+ * it asks Herdr itself.
+ */
+export function shownSpace(get = shared) {
+  try {
+    const word = get(SPACE);
+    if (word && typeof word.key === "string") return word.key;
+  } catch {
+    // No shared state yet: ask Herdr.
+  }
+  const folder = activeFolder();
+  return folder ? normalizeFolder(folder) : "";
+}
+
+/**
+ * The window's one space poller calls this on each look: writes the shown space under
+ * [`SPACE`] only when it moved, which repaints every mod once. Answers whether it wrote.
+ */
+export function publishSpace(folder = activeFolder(), { get = shared, put = setShared } = {}) {
+  const key = folder ? normalizeFolder(folder) : "";
+  let held = null;
+  try {
+    held = get(SPACE);
+  } catch {
+    held = null;
+  }
+  if (held && held.key === key) return false;
+  put(SPACE, { key, at: Date.now() });
+  return true;
+}
+
+/**
+ * One look at which space is shown, for a pane's existing beat (SHP-49: no timer of its
+ * own): on a switch it draws the cached board and reads at once. Answers whether it switched.
+ */
+export function switchBeat(owner, cx, get = shared) {
+  if (!owner.cache || owner.shownKey === undefined || shownSpace(get) === owner.shownKey) return false;
+  syncRepo(owner);
+  markSwitched(owner);
+  cx.notify();
+  owner.refresh(cx);
+  return true;
 }
 
 /** The verbs' words for a refusal line: "Accept SHPR-3: <why>". */

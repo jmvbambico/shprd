@@ -22,7 +22,7 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { shared, theme } from "herdr";
 
-import { heldLine, adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { heldLine, adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo } from "./lib/client.js";
 import { taskById } from "./lib/board.js";
 import { card as surface, cardHeader, note } from "./lib/panel.js";
 import { PR_WORDS, branchLine, openUrl, prSize, taskPr } from "./lib/taskpr.js";
@@ -47,7 +47,6 @@ export default class TaskPr extends View {
     // The board comes from the window's one reader (`lib/feed.js`, D17): this pane reads
     // only when the reader's token names a board it does not hold, and on its own slow floor.
     followFeed(this, cx);
-    watchSwitch(this, cx);
   }
 
   /** The task the panel picked, from the one shared selection. */
