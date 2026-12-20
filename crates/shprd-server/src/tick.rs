@@ -58,6 +58,8 @@ use shprd_watch::fallback::{
 };
 use shprd_watch::records::ErrorKind as CutKind;
 
+mod integration_pr;
+
 use crate::clean;
 use crate::error::ServerError;
 use crate::hub::Hub;
@@ -1146,6 +1148,8 @@ impl Worker {
         // The release pull request reaches the board only clean and green: a
         // conflict is synced or told, a red check is told, both once.
         self.release_pass(&state);
+        // With every task landed, the full checks and the one pull request.
+        self.integration_pass(&state, &config);
         // A spent rate limit is told once, with the reset time, whichever of the
         // pass or the board's snapshot first ran into it.
         if let Some(line) = self.forge().take_notice() {

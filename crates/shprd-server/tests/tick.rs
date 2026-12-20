@@ -4357,6 +4357,27 @@ fn checks_fixture_with(
     (TempDir, String, String),
     TempDir,
 ) {
+    policy_fixture(
+        checks,
+        base,
+        open_pr,
+        shprd_core::config::MergePolicy::Checks,
+    )
+}
+
+/// [`checks_fixture_with`] under another merge policy.
+fn policy_fixture(
+    checks: Option<bool>,
+    base: &str,
+    open_pr: bool,
+    policy: shprd_core::config::MergePolicy,
+) -> (
+    Fixture,
+    Arc<SharedFake>,
+    Worker,
+    (TempDir, String, String),
+    TempDir,
+) {
     let mut tip = real_tip();
     let remote = TempDir::new().expect("remote dir");
     git_in(remote.path(), &["init", "--bare", "-b", "main"]);
@@ -4430,10 +4451,45 @@ fn checks_fixture_with(
     let worker = fixture.worker(
         facts,
         shared,
-        config(shprd_core::config::MergePolicy::Checks),
+        config(policy),
         recording_start(Arc::new(Mutex::new(Vec::new()))),
     );
     (fixture, forge, worker, tip, remote)
+}
+
+/// With `tasks.merge = auto` and a run based on its own integration branch (the
+/// release target is another branch), a reviewed task lands by itself: no card,
+/// no Accept, no escalation. The pass opens and merges the task's pull request
+/// into the integration branch.
+#[test]
+fn auto_merge_lands_a_reviewed_task_on_the_integration_branch_by_itself() {
+    let (fixture, forge, worker, tip, _remote) = policy_fixture(
+        Some(true),
+        "integration/m8",
+        true,
+        shprd_core::config::MergePolicy::Auto,
+    );
+    fixture.settings("version = 1\n\n[tasks]\nrelease_target = \"main\"\n");
+    let report = worker.tick().expect("the pass ran");
+    assert!(
+        report.steps.iter().any(|s| s.action == "land" && s.ok),
+        "{:?}",
+        report.steps
+    );
+    assert!(
+        forge
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("merge 1") && c.contains(&tip.2)),
+        "merged at the reviewed head: {:?}",
+        forge.calls()
+    );
+    let state = fixture.state();
+    assert_eq!(
+        state.tasks.get("A").map(|task| task.status),
+        Some(shprd_core::state::TaskStatus::Integrated)
+    );
+    assert!(state.escalations.is_empty(), "{:?}", state.escalations);
 }
 
 #[test]
