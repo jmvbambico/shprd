@@ -872,7 +872,7 @@ pub fn scan(repo: &Path, layout: &Layout, repo_name: &str, state: &RunState) -> 
     actions
 }
 
-/// Total bytes freed by the build output removals in `outcomes` that succeeded.
+/// Total bytes freed by the build output and review-copy removals in `outcomes` that succeeded.
 pub fn freed_bytes(outcomes: &[Outcome]) -> u64 {
     outcomes
         .iter()

@@ -216,13 +216,12 @@ pub(crate) fn worker_with_hub(
             .map_err(|err| err.to_string());
             // The verdict is recorded, so the reviewer's disposable copy of the
             // code (and its build output) goes with its tab, as the verb does.
-            let reviews = crate::ctx::resolve_layout(Some(&close_home), repo)
-                .map(|layout| layout.reviews_root())
-                .map_err(|err| err.to_string())?;
-            crate::cmd::review::discard_copy(
-                repo,
-                &crate::cmd::review::packet_dir(&reviews, &run, task, attempt),
-            );
+            if let Ok(layout) = crate::ctx::resolve_layout(Some(&close_home), repo) {
+                crate::cmd::review::discard_copy(
+                    repo,
+                    &crate::cmd::review::packet_dir(&layout.reviews_root(), &run, task, attempt),
+                );
+            }
             closed
         }) as shprd_server::ReviewCloser
     });
