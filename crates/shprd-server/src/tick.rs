@@ -664,6 +664,9 @@ impl StepReport {
 #[derive(Debug)]
 struct DiskHeld;
 
+/// What the landing queue's row says while its head waits for free disk space.
+pub(crate) const LAND_DISK_HOLD: &str = "Waiting for free disk space";
+
 /// The error text an update returns when its checks ran out of disk.
 const NO_SPACE: &str = "the checks ran out of disk space";
 
@@ -1112,6 +1115,9 @@ impl Worker {
         self.start_queued(&config, &planned, host_known, &mut report);
         // With no land pending, the `_int` worktree must not hold the integration
         // branch: a base sync takes it back and nothing else lets it go.
+        if !landing && let Some(run) = state.run.as_ref() {
+            crate::snapshot::forget_land_hold(run);
+        }
         if landing {
             // A landing may move the branch: the next idle pass realigns at
             // once rather than waiting out the interval.
@@ -2293,7 +2299,15 @@ impl Worker {
         let layout = Layout::from_settings(&self.home, &self.repo);
         let target = self.update_target(run);
         let mut any = false;
+        // An accepted task waiting behind the head of the landing queue keeps
+        // the commit it was accepted at: it is brought onto the base when its
+        // turn comes, after the tasks before it have landed, so only one
+        // task's checks run at a time.
+        let queue = shprd_core::tick::landing_queue(state, &shprd_core::tick::Facts::default());
         for task in state.tasks.values() {
+            if queue.iter().skip(1).any(|id| *id == task.id) {
+                continue;
+            }
             // Not while a landing of this very task holds it.
             let Ok(Some(_land)) = integrate::try_lock_land_in(&layout, &repo_name, &task.id) else {
                 continue;
@@ -2525,57 +2539,16 @@ impl Worker {
     /// read that fails, leaves the task held for a new review. Returns whether
     /// anything was recorded.
     fn repin_unchanged(&self, state: &RunState) -> bool {
-        let Some(run) = state.run.as_ref() else {
-            return false;
-        };
-        // The branch tasks land onto, as fresh as it is known: the merge the
-        // engine made brought in exactly this.
-        let bases = [
-            shprd_git::sync::freshest_base(&Git::new(&self.repo), &self.update_target(run)),
-            run.integration_branch.clone(),
-        ];
         let mut any = false;
         for task in state
             .tasks
             .values()
             .filter(|task| task.status == TaskStatus::Passed)
         {
-            let (Some(attempt), Some(reviewed)) = (
-                task.latest_attempt(),
-                shprd_core::rules::reviewed_head(task),
-            ) else {
+            let Some(kind) = repin_event(&self.repo, self.local, state, task) else {
                 continue;
             };
-            let Ok(tip) = land::task_tip(&self.repo, Path::new(&attempt.worktree), &attempt.branch)
-            else {
-                continue;
-            };
-            if !shprd_core::rules::moved_after_review(task, &tip) {
-                continue;
-            }
-            // Merging either branch (the one tasks land onto, or the run's
-            // integration branch) that brought in nothing of the task's own.
-            let unchanged = bases.iter().any(|base| {
-                matches!(
-                    shprd_git::changed::only_base_merged_since(
-                        Path::new(&attempt.worktree),
-                        base,
-                        reviewed,
-                        &tip,
-                    ),
-                    Ok(true)
-                )
-            });
-            if !unchanged {
-                continue;
-            }
-            let recorded = self.commit(EventKind::ReviewRepinned {
-                task: task.id.clone(),
-                attempt: attempt.n,
-                from: reviewed.to_string(),
-                head: tip,
-            });
-            match recorded {
+            match self.commit(kind) {
                 Ok(_) => any = true,
                 Err(err) => tracing::warn!(task = %task.id, %err, "could not re-pin the review"),
             }
@@ -4171,6 +4144,7 @@ impl Worker {
         let updated = match self.update_if_behind(state, found, &self.update_target(run)) {
             Ok(updated) => updated,
             Err(DiskHeld) => {
+                crate::snapshot::remember_land_hold(run, task, LAND_DISK_HOLD);
                 return Ok(StepReport::done(
                     &step,
                     format!(
@@ -4180,6 +4154,7 @@ impl Worker {
                 ));
             }
         };
+        crate::snapshot::forget_land_hold(run);
         if updated {
             self.repin_unchanged(state);
             let again = ledger::load(&self.repo).ok().and_then(|(fresh, _)| {
@@ -5455,6 +5430,57 @@ fn collect_pr_facts(
 /// finished task cost a `gh pr list` every pass for ever.
 fn wants_forge_facts(status: TaskStatus) -> bool {
     !matches!(status, TaskStatus::Integrated | TaskStatus::Dropped)
+}
+
+/// The re-pin `task` is owed, if its branch only merged the integration branch
+/// since its review: the review's commit moves to the tip, so the work is not
+/// held as changed (and an Accept of it stands). `None` when the branch has not
+/// moved past its review, or moved by anything but a merge of the base, or git
+/// cannot tell.
+pub(crate) fn repin_event(
+    repo: &Path,
+    local: bool,
+    state: &RunState,
+    task: &Task,
+) -> Option<EventKind> {
+    let run = state.run.as_ref()?;
+    let (attempt, reviewed) = (
+        task.latest_attempt()?,
+        shprd_core::rules::reviewed_head(task)?,
+    );
+    let tip = land::task_tip(repo, Path::new(&attempt.worktree), &attempt.branch).ok()?;
+    if !shprd_core::rules::moved_after_review(task, &tip) {
+        return None;
+    }
+    // The branch tasks land onto, as fresh as it is known: the merge the
+    // engine made brought in exactly this; or the run's integration branch.
+    let target = if local {
+        land::checkout_target(repo, &run.integration_branch)
+            .unwrap_or_else(|| run.integration_branch.clone())
+    } else {
+        run.base_branch.clone()
+    };
+    let bases = [
+        shprd_git::sync::freshest_base(&Git::new(repo), &target),
+        run.integration_branch.clone(),
+    ];
+    let unchanged = bases.iter().any(|base| {
+        matches!(
+            shprd_git::changed::only_base_merged_since(
+                Path::new(&attempt.worktree),
+                base,
+                reviewed,
+                &tip,
+            ),
+            Ok(true)
+        )
+    });
+    unchanged.then(|| EventKind::ReviewRepinned {
+        task: task.id.clone(),
+        attempt: attempt.n,
+        from: reviewed.to_string(),
+        head: tip,
+    })
 }
 
 #[cfg(test)]

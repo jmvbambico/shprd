@@ -1510,6 +1510,13 @@ test("the Tasks popups list their rows and mark the one in force", () => {
   assert.deepEqual(more.map((r) => [r.label, r.hint]), [["Done", "4"]]);
 });
 
+test("a queued task's row says its place in the landing queue, and why the head waits", () => {
+  const row = (reason) => ({ title: "t", derived: { status: "merging", reason }, landing_place: 2, landing_total: 3 });
+  assert.equal(secondLine(row("Landing 2 of 3")), "Landing 2 of 3");
+  assert.equal(secondLine(row("Landing 1 of 3")), "Landing 1 of 3");
+  assert.equal(secondLine(row("Waiting for free disk space")), "Waiting for free disk space");
+});
+
 test("a Waiting line from the engine keeps its path and task id on the row", () => {
   const line = "Waiting: crates/shprd/tests is in use by install-layout-source";
   assert.equal(secondLine({ title: "t", last_status: { message: line } }), line);

@@ -382,6 +382,14 @@ pub struct TaskDto {
     /// Accept button.
     #[serde(default)]
     pub awaits_accept: bool,
+    /// This task's place in the landing queue (1 is landing now), when a person
+    /// accepted it and it has not landed. The queue lands one task at a time,
+    /// in the order the tasks were accepted.
+    #[serde(default)]
+    pub landing_place: Option<u32>,
+    /// How many accepted tasks are in the landing queue, when this one is.
+    #[serde(default)]
+    pub landing_total: Option<u32>,
     /// The word of the task's review button, decided once by the service so no
     /// board derives it: `accept` when the task waits on the person, else
     /// `review`. A payload without it comes from an old service: read it as
