@@ -25,6 +25,7 @@
 //! service prepared without one reads only the shipped static catalogs, so a
 //! test never starts a program on this machine.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -54,36 +55,40 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(3);
 /// a request in that minute costs a clone.
 pub(crate) const ROSTER_TTL: Duration = Duration::from_secs(60);
 
-/// The last answer that ran programs: what it was read with, when, and the answer.
-type Cached = (String, String, Instant, RosterDto);
+/// The answers that ran programs, by what each was read with (the data directory's
+/// label and the `PATH`): when it was read, and the answer.
+type Cache = HashMap<(String, String), (Instant, RosterDto)>;
 
 /// The roster, from the cache when the same data and `PATH` were read less than
-/// [`ROSTER_TTL`] ago.
+/// [`ROSTER_TTL`] ago. Each data directory and `PATH` has its own entry, so one
+/// caller's look never evicts another's.
 ///
 /// Only an answer that started programs is kept: a service told no `PATH` reads
 /// the shipped files alone, which is cheap, and a test's answer never leaks into
 /// another test's. Requests that arrive while a listing runs wait for it instead
 /// of starting their own.
 pub(crate) fn cached(data: Option<&DataDir>, path_env: Option<&str>) -> RosterDto {
-    static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
     let (Some(dir), Some(env)) = (data, path_env) else {
         return read(data, path_env);
     };
-    let label = dir.label();
+    let key = (dir.label(), env.to_owned());
     let Ok(mut slot) = CACHE.lock() else {
         return read(data, path_env);
     };
-    if let Some((was_label, was_env, at, roster)) = slot.as_ref()
-        && *was_label == label
-        && was_env == env
+    let map = slot.get_or_insert_with(HashMap::new);
+    if let Some((at, roster)) = map.get(&key)
         && at.elapsed() < ROSTER_TTL
     {
         return roster.clone();
     }
     let roster = read(data, path_env);
+    // Answers past their time are dropped, so the map stays as small as the
+    // distinct looks of the last minute.
+    map.retain(|_, (at, _)| at.elapsed() < ROSTER_TTL);
     // A table that could not be read is not kept: the next look reads it again.
     if !roster.programs.is_empty() {
-        *slot = Some((label, env.to_owned(), Instant::now(), roster.clone()));
+        map.insert(key, (Instant::now(), roster.clone()));
     }
     roster
 }
