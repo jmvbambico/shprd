@@ -321,6 +321,71 @@ mod tests {
         assert!(program_of(&first, "opencode").installed);
     }
 
+    /// Different data directories and `PATH`s each keep their own cache entry:
+    /// looking with another data directory or `PATH` never evicts the first, so
+    /// one test's roster cannot make another test start its programs again.
+    #[cfg(unix)]
+    #[test]
+    fn different_data_dirs_and_paths_do_not_evict_each_other() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let shipped_harness =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/harness/opencode.toml");
+        let data_dir = || {
+            let dir = tempfile::tempdir().unwrap();
+            let harness = dir.path().join("harness");
+            std::fs::create_dir_all(&harness).unwrap();
+            std::fs::copy(&shipped_harness, harness.join("opencode.toml")).unwrap();
+            let data = DataDir::resolve(Some(dir.path()), None);
+            (dir, data)
+        };
+        let (_dir_a, data_a) = data_dir();
+        let (_dir_b, data_b) = data_dir();
+
+        let bin_with_count = |model: &str| {
+            let bin = tempfile::tempdir().unwrap();
+            let count = bin.path().join("starts");
+            let script = bin.path().join("opencode");
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\necho start >> '{}'\necho '{model}'\n",
+                    count.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let env = bin.path().display().to_string();
+            (bin, env, count)
+        };
+        let (_bin_a, env_a, count_a) = bin_with_count("shprd-test/model-a-2099");
+        let (_bin_b, env_b, count_b) = bin_with_count("shprd-test/model-b-2099");
+        let starts = |count: &Path| {
+            std::fs::read_to_string(count)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+
+        // One cache slot shared by all keys would re-run `env_a` when `data_b`
+        // replaces `data_a`, and `env_b` when it replaces `env_a`.
+        let first = cached(Some(&data_a), Some(&env_a));
+        assert_eq!(starts(&count_a), 1);
+        let _other_data = cached(Some(&data_b), Some(&env_a));
+        assert_eq!(starts(&count_a), 2, "a new data directory lists once");
+        assert_eq!(cached(Some(&data_a), Some(&env_a)), first);
+        assert_eq!(starts(&count_a), 2, "data_a's answer is still cached");
+
+        let other_path = cached(Some(&data_a), Some(&env_b));
+        assert_eq!(starts(&count_b), 1);
+        let _again_a = cached(Some(&data_a), Some(&env_a));
+        assert_eq!(starts(&count_a), 2, "env_a's answer is still cached");
+        assert_eq!(cached(Some(&data_a), Some(&env_b)), other_path);
+        assert_eq!(starts(&count_b), 1, "env_b's answer is still cached");
+        let _again_b_data = cached(Some(&data_b), Some(&env_a));
+        assert_eq!(starts(&count_a), 2, "data_b's answer is still cached");
+    }
+
     /// A stand-in `agy` that answers like 1.5.25 (`models` prints one
     /// `<id><TAB><name>` a line): the roster lists its models, its levels and its
     /// modes, and says it is Google's.
