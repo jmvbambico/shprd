@@ -393,8 +393,10 @@ export class RepoCache {
  * - [`syncRepo`] at the top of `render`: after a switch, `state` is the shown
  *   repository's last board (or null while it was never read: the panel says
  *   "Loading…", never an empty state), once per switch;
- * - [`switchBeat`] on the pane's feed beat (`feedBeat`): a switch is noticed within
- *   100 ms and read at once, not at the next floor tick, with no timer of its own;
+ * - [`switchBeat`] on the pane's feed beat (`feedBeat`): a switch is noticed on
+ *   that beat (the chrome's own 100 ms beat publishes the word, then the pane's next 100 ms
+ *   beat reads it: within ~200 ms at worst) and read at once, not at the next floor tick,
+ *   with no timer of its own;
  * - [`forgetAll`] when no service answers: an old board is not painted for it.
  */
 export function adoptCache(owner) {

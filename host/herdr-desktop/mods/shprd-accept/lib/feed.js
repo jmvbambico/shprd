@@ -210,7 +210,7 @@ function heldFor(owner, key) {
  */
 export function feedBeat(owner, cx, options = {}) {
   // A pane that keeps a board per space notices a switch on this same beat (SHP-49).
-  if (options.switch !== false && owner.cache && switchBeat(owner, cx, options.get)) return "switch";
+  if (owner.cache && switchBeat(owner, cx, options.get)) return "switch";
   const { floor = PANE_FLOOR_MS, retry = RETRY_MS, onStamp = null, get = shared, now = Date.now() } = options;
   // A press whose pane closed before the answer is nobody's to confirm: any pane ends
   // it once it is past the write deadline (D24).
