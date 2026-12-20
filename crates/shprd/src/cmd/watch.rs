@@ -865,9 +865,20 @@ impl Watcher {
     ) -> Result<(), CliError> {
         let (state, events) = env.ctx.load_owned()?;
         let tasks = env.settings.resolve(None).tasks();
+        let allowances: BTreeMap<String, u32> = state
+            .tasks
+            .values()
+            .map(|task| {
+                (
+                    task.id.clone(),
+                    shprd_core::gate::allowance(&state, task, tasks.review_rounds),
+                )
+            })
+            .collect();
         let run = Run {
             merge: tasks.merge,
             review_rounds: tasks.review_rounds,
+            allowances: &allowances,
             must_fix: tasks.must_fix,
             now_ms,
         };
@@ -1029,12 +1040,15 @@ const REVIEW_START_GRACE_MS: u64 = 2 * 60_000;
 
 /// What the watch knows about the run when it decides which news to send.
 #[derive(Debug, Clone, Copy)]
-struct Run {
+struct Run<'a> {
     /// The run's merge policy, which the passed-review line states so the
     /// notice and the tick agree about who lands the task.
     merge: MergePolicy,
     /// The review rounds a task may spend (`tasks.review_rounds`); 0 is review off.
     review_rounds: u32,
+    /// The allowance of a task a coordinator granted rounds to
+    /// (`gate::allowance`); a task not listed has the configured rounds.
+    allowances: &'a BTreeMap<String, u32>,
     /// The least severe finding a review must fix (`tasks.must_fix`): only such
     /// findings count when the same one comes back.
     must_fix: Severity,
@@ -1045,9 +1059,15 @@ struct Run {
 /// Why `task`'s review has stalled, when the failure the log ends on is one the
 /// coordinator has to look at: the same blocking finding came back in two
 /// rounds in a row (said with the rounds left), or the failed rounds reached
-/// `tasks.review_rounds` (`no round is left`). The planner decides the same way
+/// the task's allowance (`tasks.review_rounds` plus granted rounds; `no round is left`). The planner decides the same way
 /// (`shprd_core::gate::after_failure`) and words its card the same way.
-fn review_stall(events: &[Event], task: &str, run: Run) -> Option<String> {
+fn review_stall(events: &[Event], task: &str, run: Run<'_>) -> Option<String> {
+    // The allowance, as the planner counts it: configured plus granted rounds.
+    let allowed = run
+        .allowances
+        .get(task)
+        .copied()
+        .unwrap_or(run.review_rounds);
     // The newest failed review of each attempt, in attempt order.
     let mut rounds: Vec<(u32, &[Finding])> = Vec::new();
     for event in events {
@@ -1071,10 +1091,10 @@ fn review_stall(events: &[Event], task: &str, run: Run) -> Option<String> {
         && findings_repeat(before, newest, run.must_fix)
     {
         let failed = u32::try_from(rounds.len()).unwrap_or(u32::MAX);
-        return Some(shprd_core::gate::stall_reason(failed, run.review_rounds));
+        return Some(shprd_core::gate::stall_reason(failed, allowed));
     }
     let failed = u32::try_from(rounds.len()).unwrap_or(u32::MAX);
-    (failed >= run.review_rounds).then(|| shprd_core::gate::stall_reason(failed, run.review_rounds))
+    (failed >= allowed).then(|| shprd_core::gate::stall_reason(failed, allowed))
 }
 
 /// The newest failed review's blocking findings of `task`, one phrase.
@@ -1130,7 +1150,7 @@ fn action_line(
     task: &str,
     event: &Event,
     events: &[Event],
-    run: Run,
+    run: Run<'_>,
     asked: &str,
 ) -> Option<String> {
     let kind = &event.kind;
@@ -1292,7 +1312,7 @@ fn ask_history(events: &[Event], task: &str) -> String {
 /// sequence the orchestrator was told about, so a restart replays nothing.
 /// `run` carries the merge policy (the passed-review line states it so the notice
 /// and the tick agree about who lands the task), the review rounds and the clock.
-fn notices(events: &[Event], since: Option<u64>, run: Run) -> Vec<Notice> {
+fn notices(events: &[Event], since: Option<u64>, run: Run<'_>) -> Vec<Notice> {
     let older = |seq: u64| since.is_some_and(|since| seq <= since);
     let mut plan: Vec<String> = Vec::new();
     let mut newest: BTreeMap<String, &Event> = BTreeMap::new();
@@ -5404,13 +5424,51 @@ project_dirs = []
     }
 
     /// A run with the default two review rounds, and a clock far past any grace.
-    fn run(merge: MergePolicy) -> Run {
+    fn run(merge: MergePolicy) -> Run<'static> {
+        static NONE: BTreeMap<String, u32> = BTreeMap::new();
         Run {
             merge,
             review_rounds: 2,
+            allowances: &NONE,
             must_fix: Severity::Major,
             now_ms: u64::MAX / 2,
         }
+    }
+
+    /// The stall reason counts the allowance (configured plus granted rounds),
+    /// as the planner does: two failed rounds of a task granted two more are
+    /// not "no round is left".
+    #[test]
+    fn a_stall_reason_counts_the_granted_rounds() {
+        let failed = |seq: u64, attempt: u32, title: &str| {
+            ev(
+                seq,
+                EventKind::GateFailed {
+                    task: "T1".to_string(),
+                    attempt,
+                    gate: REVIEW_GATE.to_string(),
+                    findings: vec![Finding {
+                        severity: Severity::Major,
+                        title: title.to_string(),
+                        location: None,
+                        detail: String::new(),
+                    }],
+                    source: None,
+                },
+            )
+        };
+        let events = vec![failed(1, 1, "one"), failed(2, 2, "two")];
+        let spent = review_stall(&events, "T1", run(MergePolicy::Auto));
+        assert_eq!(spent.as_deref(), Some("no round is left"));
+        let granted: BTreeMap<String, u32> = BTreeMap::from([("T1".to_string(), 4)]);
+        let mut with_grant = run(MergePolicy::Auto);
+        with_grant.allowances = &granted;
+        assert_eq!(review_stall(&events, "T1", with_grant), None);
+        let repeat = vec![failed(1, 1, "same"), failed(2, 2, "same")];
+        assert_eq!(
+            review_stall(&repeat, "T1", with_grant).as_deref(),
+            Some("the same finding came back, with 2 round(s) left")
+        );
     }
 
     /// Every action the orchestrator can be told about names its own command.
