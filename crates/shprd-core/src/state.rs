@@ -112,6 +112,10 @@ pub struct RunState {
     pub notified_up_to_seq: Option<u64>,
     /// Sequence number of the last applied event, 0 before the first.
     pub last_seq: u64,
+    /// The log sequence of each task's latest Accept, which is the place it
+    /// holds in the landing queue (the earlier the Accept, the earlier it lands).
+    /// An Accept of the commit already accepted keeps its place.
+    pub accepted_at: BTreeMap<TaskId, u64>,
     /// Events of a kind this build does not know, as `(seq, kind)`: a newer
     /// build wrote them, and the fold skipped them. A reader warns about them.
     pub skipped: Vec<(u64, String)>,
@@ -1550,6 +1554,15 @@ impl RunState {
                 number,
                 head_sha,
             } => {
+                let kept = self.tasks.get(task).is_some_and(|entry| {
+                    entry
+                        .approved_head
+                        .as_deref()
+                        .is_some_and(|approved| crate::tick::same_commit(approved, head_sha))
+                }) && self.accepted_at.contains_key(task);
+                if !kept && self.tasks.contains_key(task) {
+                    self.accepted_at.insert(task.clone(), event.seq);
+                }
                 if let Some(entry) = self.task_mut(task) {
                     // A local landing has no pull request: the task itself
                     // carries the approval, and a forge landing reads the same

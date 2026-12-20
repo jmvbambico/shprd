@@ -41,7 +41,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, MergePolicy};
-use crate::event::{LandOutcome, ReportStatus};
+use crate::event::{LandOutcome, ReportStatus, TaskId};
 use crate::gate::{self, Next};
 use crate::rules;
 use crate::state::{RunState, Task, TaskStatus};
@@ -636,7 +636,14 @@ fn step_for(
             },
         });
     }
-    if !busy && !landed && !nothing_to_merge && rules::ready_to_land(task).is_ok() {
+    // An accepted task waits its turn: only the head of the landing queue is
+    // landed, so a pass never starts a second landing while one is due.
+    let queue = landing_queue(state, facts);
+    let behind = queue
+        .iter()
+        .position(|id| *id == task.id)
+        .is_some_and(|place| place > 0);
+    if !busy && !landed && !nothing_to_merge && !behind && rules::ready_to_land(task).is_ok() {
         let policy = land_policy(input.config, state, facts, task);
         let land = Step::Land {
             task: task.id.clone(),
@@ -1234,6 +1241,35 @@ pub fn awaits_person(policy: MergePolicy, task: &Task, tip: Option<&str>) -> boo
 /// tip the review never saw releases nothing.
 pub fn approval_matches(task: &Task, tip: Option<&str>) -> bool {
     tip.is_some_and(|tip| rules::approved_at(task, tip) && rules::may_land(task, tip).is_ok())
+}
+
+/// The accepted tasks waiting to land, in the order they were accepted.
+///
+/// A task is in the queue when a person's Accept names the commit its review
+/// saw (an Accept of an older commit says nothing, so a task that moved leaves
+/// the queue), it passes [`rules::ready_to_land`], its branch tip is not past
+/// that commit, and it has work to land. The head lands first; the rest wait
+/// for it, so landings never overlap and each starts from the base the
+/// previous one left.
+pub fn landing_queue(state: &RunState, facts: &Facts) -> Vec<TaskId> {
+    let mut queued: Vec<(u64, &Task)> = state
+        .tasks
+        .values()
+        .filter(|task| {
+            !matches!(task.status, TaskStatus::Integrated | TaskStatus::Dropped)
+                && task.nothing_to_merge.is_none()
+                && !task.pr.as_ref().is_some_and(|pr| pr.merged)
+                && rules::ready_to_land(task).is_ok()
+                && !facts.held_at_tip(task)
+                && rules::reviewed_head(task).is_some_and(|head| rules::approved_at(task, head))
+        })
+        .filter_map(|task| Some((*state.accepted_at.get(&task.id)?, &**task)))
+        .collect();
+    queued.sort_by_key(|(seq, task)| (*seq, task.id.clone()));
+    queued
+        .into_iter()
+        .map(|(_, task)| task.id.clone())
+        .collect()
 }
 
 /// The short form of a commit id, for a line a person reads.
@@ -2786,6 +2822,90 @@ mod tests {
             matches!(steps.as_slice(), [Step::Land { task, .. }] if task == "A"),
             "{steps:?}"
         );
+    }
+
+    /// Two ready tasks, `B` accepted before `A`, both approved at their own
+    /// commit.
+    fn two_accepted_log() -> Vec<Event> {
+        let mut log = vec![started(1), added(2, "A", &[]), added(3, "B", &[])];
+        for (n, id) in [(4, "A"), (5, "B")] {
+            log.push(spawned(n, id, 1));
+        }
+        for (n, id) in [(6, "A"), (7, "B")] {
+            log.push(reported(n, id, 1));
+        }
+        for (n, id) in [(8, "A"), (9, "B")] {
+            log.push(review_requested(n, id, 1));
+        }
+        log.push(review_passed(10, "A", 1, 8));
+        log.push(review_passed(11, "B", 1, 9));
+        for (seq, id) in [(20, "B"), (21, "A")] {
+            log.push(Event {
+                seq,
+                at_ms: seq * 1_000,
+                actor: Actor::Human,
+                kind: EventKind::TaskApproved {
+                    task: id.to_string(),
+                    number: 0,
+                    head_sha: format!("{id}-commit"),
+                },
+            });
+        }
+        log
+    }
+
+    #[test]
+    fn accepted_tasks_land_one_at_a_time_in_the_order_accepted() {
+        let state = folded(&two_accepted_log());
+        let mut facts = Facts::default();
+        facts.tips.insert("A".to_string(), "A-commit".to_string());
+        facts.tips.insert("B".to_string(), "B-commit".to_string());
+        assert_eq!(landing_queue(&state, &facts), vec!["B", "A"]);
+        let steps = plan_for(&state, &facts, &config(MergePolicy::Ask, 4));
+        let lands: Vec<&str> = steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Land { task, .. } => Some(task.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lands, vec!["B"], "{steps:?}");
+    }
+
+    #[test]
+    fn the_next_accepted_task_lands_once_the_head_has_landed() {
+        let mut log = two_accepted_log();
+        log.push(Event {
+            seq: 30,
+            at_ms: 30_000,
+            actor: Actor::Engine,
+            kind: EventKind::TaskLanded {
+                task: "B".to_string(),
+                number: Some(1),
+                head: "B-commit".to_string(),
+                outcome: LandOutcome::Merged,
+                base: String::from("main"),
+            },
+        });
+        let state = folded(&log);
+        let mut facts = Facts::default();
+        facts.tips.insert("A".to_string(), "A-commit".to_string());
+        assert_eq!(landing_queue(&state, &facts), vec!["A"]);
+        let steps = plan_for(&state, &facts, &config(MergePolicy::Ask, 4));
+        assert!(
+            matches!(steps.as_slice(), [Step::Land { task, .. }] if task == "A"),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn a_task_whose_branch_moved_leaves_the_queue_so_it_cannot_block_it() {
+        let state = folded(&two_accepted_log());
+        let mut facts = Facts::default();
+        facts.tips.insert("B".to_string(), "later00".to_string());
+        facts.moved.insert("B".to_string());
+        facts.tips.insert("A".to_string(), "A-commit".to_string());
+        assert_eq!(landing_queue(&state, &facts), vec!["A"]);
     }
 
     #[test]

@@ -127,6 +127,16 @@ spent_findings: Array<string>,
  */
 awaits_accept: boolean, 
 /**
+ * This task's place in the landing queue (1 is landing now), when a person
+ * accepted it and it has not landed. The queue lands one task at a time,
+ * in the order the tasks were accepted.
+ */
+landing_place: number | null, 
+/**
+ * How many accepted tasks are in the landing queue, when this one is.
+ */
+landing_total: number | null, 
+/**
  * The word of the task's review button, decided once by the service so no
  * board derives it: `accept` when the task waits on the person, else
  * `review`. A payload without it comes from an old service: read it as
