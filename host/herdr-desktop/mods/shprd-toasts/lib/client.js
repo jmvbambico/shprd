@@ -393,7 +393,7 @@ export class RepoCache {
  * - [`syncRepo`] at the top of `render`: after a switch, `state` is the shown
  *   repository's last board (or null while it was never read: the panel says
  *   "Loading…", never an empty state), once per switch;
- * - [`watchSwitch`] in `init`: a switch is noticed within 300 ms and read at once,
+ * - [`watchSwitch`] in `init`: a switch is noticed within 100 ms and read at once,
  *   not at the next floor tick;
  * - [`forgetAll`] when no service answers: an old board is not painted for it.
  */
@@ -457,7 +457,36 @@ export function heldVersion(owner, client = owner.client) {
  * board changed ([`remember`]).
  */
 export async function readBoard(owner, client = owner.client) {
-  return remember(owner, client, await client.state(heldVersion(owner, client)));
+  const held = heldVersion(owner, client);
+  // The first read after a switch of space (SHP-48): when the reader's token already names
+  // the version this pane holds for that space, the board on screen is current and nothing
+  // is asked. Only a switch skips; every other read (a floor, an action) goes to the service.
+  const switched = owner.__switched === true;
+  owner.__switched = false;
+  if (switched && held !== null && tokenNames(client, held)) return remember(owner, client, UNCHANGED);
+  return remember(owner, client, await client.state(held));
+}
+
+/** The shared key the board reader publishes its token under (`lib/feed.js`). */
+export const FEED = "board.feed";
+
+/** Notes that `owner`'s next [`readBoard`] follows a switch of space, so it may use the token. */
+export function markSwitched(owner) {
+  owner.__switched = true;
+}
+
+/** Whether the reader's token says the board of `client`'s repository is at `version` on this service. */
+export function tokenNames(client, version, get = shared) {
+  let feed = null;
+  try {
+    feed = get(FEED);
+  } catch {
+    return false;
+  }
+  const key = client?.folder ? normalizeFolder(client.folder) : "";
+  // Only the shown space's entry is live: the reader follows that space's change file alone,
+  // so another key keeps the version from its last shown visit and may be stale.
+  return Boolean(feed && feed.sid === client.id() && feed.shown === key && feed.boards?.[key]?.v === version);
 }
 
 /**
@@ -476,11 +505,15 @@ export function forgetAll(owner) {
   owner.state = null;
 }
 
-/** Notices a switch of space on a 300 ms beat: draws the cached board and reads at once. */
+/** How often a pane looks at which space is shown, ms: a switch is drawn within this (SHP-48). */
+export const SWITCH_BEAT_MS = 100;
+
+/** Notices a switch of space on a [`SWITCH_BEAT_MS`] beat: draws the cached board and reads at once. */
 export function watchSwitch(owner, cx) {
-  everyVisible(cx, 300, (cx) => {
+  everyVisible(cx, SWITCH_BEAT_MS, (cx) => {
     if (!owner.cache || owner.cache.key() === owner.shownKey) return;
     syncRepo(owner);
+    markSwitched(owner);
     cx.notify();
     owner.refresh(cx);
   });

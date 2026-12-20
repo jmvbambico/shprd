@@ -26,13 +26,13 @@
 
 import { setShared, shared } from "herdr";
 
-import { UNCHANGED, activeFolder, attach, heldVersion, isMiss, normalizeFolder, singleFlight } from "./client.js";
+import { FEED, UNCHANGED, activeFolder, attach, heldVersion, isMiss, markSwitched, normalizeFolder, singleFlight } from "./client.js";
 import { sweep } from "./optimistic.js";
 import { followDir, settingsStamp } from "./watch.js";
 import { everyVisible } from "./visible.js";
 
 /** The shared key the reader publishes its token under. */
-export const FEED = "board.feed";
+export { FEED };
 /** How often the reader asks for the board when the change file says nothing, ms. */
 export const READER_FLOOR_MS = 4000;
 /** How often a pane asks on its own when the reader says nothing, ms (a `304` when unchanged). */
@@ -40,7 +40,7 @@ export const PANE_FLOOR_MS = 30_000;
 /** How soon a pane with no service, or whose last read failed, looks again, ms. */
 export const RETRY_MS = 4000;
 /** How often a pane looks at the token and at which space is shown, ms. */
-export const BEAT_MS = 300;
+export const BEAT_MS = 100;
 /** How many repositories the token remembers, newest last. */
 const KEYS_KEPT = 16;
 
@@ -69,12 +69,14 @@ export function publish({ sid, key, v, c = null }, { get = shared, put = setShar
   const feed = readFeed(get);
   const boards = feed && feed.sid === sid ? { ...(feed.boards ?? {}) } : {};
   const was = boards[key];
-  if (was && was.v === v && (was.c ?? null) === c) return false;
+  // `shown` is the space the reader reads now (SHP-48): a pane that switches finds its key
+  // and the version the reader holds for it in one place.
+  if (was && was.v === v && (was.c ?? null) === c && feed?.sid === sid && feed.shown === key) return false;
   delete boards[key];
   boards[key] = { v, c };
   const keys = Object.keys(boards);
   for (const old of keys.slice(0, Math.max(0, keys.length - KEYS_KEPT))) delete boards[old];
-  put(FEED, { sid, boards });
+  put(FEED, { sid, shown: key, boards });
   return true;
 }
 
@@ -191,6 +193,12 @@ export function followFeed(owner, cx, options = {}) {
   everyVisible(cx, BEAT_MS, (cx) => feedBeat(owner, cx, options));
 }
 
+/** The version of the board `owner` holds for the repository `key`, or null. */
+function heldFor(owner, key) {
+  const board = owner.cache.map.get(key);
+  return typeof board?.version === "string" && board.version !== "" ? board.version : null;
+}
+
 /**
  * One look at the token for `owner` (see [`followFeed`]); answers what it did:
  * `read`, `stamp`, `floor`, `seen` or `idle`. `owner` has `client`, `refresh(cx)`,
@@ -215,7 +223,21 @@ export function feedBeat(owner, cx, options = {}) {
     owner.feedSeen = stamp;
     const mine = owner.client?.id?.() ?? null;
     const c = entry.c ?? null;
-    if (feed.sid !== mine || entry.v !== heldVersion(owner)) {
+    // A pane that keeps a board per space compares with the board it holds for the key the
+    // token names, not the one its client was last pointed at (SHP-48): after a switch the
+    // client still names the space just left until its next look.
+    const held = owner.cache ? heldFor(owner, key) : heldVersion(owner);
+    const pointed = owner.client && owner.cache ? keyOf(owner.client.folder) : key;
+    if (pointed !== key && feed.sid === mine && feed.shown === key && entry.v === held) {
+      // A switch to a space whose board is held and current: the client is pointed at it,
+      // and the read that does it asks the service nothing (`readBoard`).
+      owner.feedTried = now;
+      owner.feedStamp = entry.c ?? null;
+      markSwitched(owner);
+      owner.refresh(cx);
+      return "read";
+    }
+    if (feed.sid !== mine || entry.v !== held) {
       // The board moved: a pass or a ledger write, which bump the change file too.
       // That is not a settings write, so `onStamp` is not told (each engine pass
       // re-read the settings in two panes, D45).

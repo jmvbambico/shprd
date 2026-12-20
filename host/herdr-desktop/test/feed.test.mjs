@@ -12,6 +12,7 @@ import {
   forgetRegistered,
   forgetWoken,
   heldVersion,
+  markSwitched,
   readBoard,
   remember,
   serviceFile,
@@ -81,7 +82,10 @@ test("the token is written only when the board or the change file moved", () => 
   assert.equal(publish({ sid, key: "/work/pad", v: "w1" }), true);
   assert.deepEqual(Object.keys(readFeed().boards), ["/work/shop", "/work/pad"]);
   publish({ sid: "id-two", key: "/work/shop", v: "v9" });
-  assert.deepEqual(readFeed(), { sid: "id-two", boards: { "/work/shop": { v: "v9", c: null } } }, "a new service starts a new token");
+  assert.deepEqual(readFeed(), { sid: "id-two", shown: "/work/shop", boards: { "/work/shop": { v: "v9", c: null } } }, "a new service starts a new token");
+  assert.equal(publish({ sid: "id-two", key: "/work/pad", v: "w1" }), true);
+  assert.equal(readFeed().shown, "/work/pad", "the token names the space the reader shows");
+  assert.equal(publish({ sid: "id-two", key: "/work/shop", v: "v9" }), true, "a switch back to a space with the same board still moves `shown`");
 });
 
 test("a pane reads when the token names a board it lacks, and otherwise only on its slow floor", () => {
@@ -250,4 +254,59 @@ test("a rejected watch ends the loop and the next followDir starts a new one", a
   const again = followDir(owner, "/a", () => {}, io);
   assert.notEqual(again, false, "the dead loop is not mistaken for a live one");
   await again;
+});
+
+test("SHP-48: a switch to a space whose board is held and current asks the service nothing", async () => {
+  herdr.setSpaces([{ id: "s1", active: true, folder: "/work/pad" }]);
+  const calls = [];
+  const client = { id: () => "id-one", folder: "/work/pad", state: async (since) => (calls.push(since), UNCHANGED) };
+  const owner = { client, cache: new RepoCache(), failure: null, holding: null };
+  owner.cache.set("/work/pad", { version: "w1" });
+  herdr.setShared(FEED, { sid: "id-one", shown: "/work/pad", boards: { "/work/pad": { v: "w1", c: null } } });
+  // No switch: a read goes to the service (a floor or an action), token or not.
+  await readBoard(owner, client);
+  assert.deepEqual(calls, ["w1"]);
+  // A switch with the token naming the held version: drawn from the cache, no request.
+  markSwitched(owner);
+  assert.equal(await readBoard(owner, client), false);
+  assert.deepEqual(calls, ["w1"], "the warm switch sent nothing");
+  // The next read is an ordinary one again.
+  await readBoard(owner, client);
+  assert.equal(calls.length, 2);
+  // A switch with a stale token (the reader saw a newer board): the service is asked.
+  herdr.setShared(FEED, { sid: "id-one", shown: "/work/pad", boards: { "/work/pad": { v: "w2", c: null } } });
+  markSwitched(owner);
+  await readBoard(owner, client);
+  assert.equal(calls.length, 3);
+});
+
+test("SHP-48: the beat after a switch repoints a pane whose held board is current, without a mismatch read", () => {
+  herdr.setSpaces([{ id: "s1", active: true, folder: "/work/pad" }]);
+  const reads = [];
+  const cache = new RepoCache();
+  cache.set("/work/pad", { version: "w1" });
+  const owner = { client: { id: () => "id-one", folder: "/work/shop" }, cache, failure: null, holding: null, readAt: 1_000, refresh: () => reads.push(owner.__switched) };
+  herdr.setShared(FEED, { sid: "id-one", shown: "/work/pad", boards: { "/work/pad": { v: "w1", c: null } } });
+  assert.equal(feedBeat(owner, null, { now: 2_000 }), "read");
+  assert.deepEqual(reads, [true], "the look is flagged a switch, so it reads from the token");
+});
+
+test("SHP-48: a token entry for a space the reader is not showing is not trusted at a switch", async () => {
+  herdr.setSpaces([{ id: "s1", active: true, folder: "/work/pad" }]);
+  const calls = [];
+  const client = { id: () => "id-one", folder: "/work/pad", state: async (since) => (calls.push(since), UNCHANGED) };
+  const owner = { client, cache: new RepoCache(), failure: null, holding: null };
+  owner.cache.set("/work/pad", { version: "w1" });
+  // The reader shows another space: its entry for /work/pad is from an old visit.
+  herdr.setShared(FEED, { sid: "id-one", shown: "/work/shop", boards: { "/work/pad": { v: "w1", c: null }, "/work/shop": { v: "s1", c: null } } });
+  markSwitched(owner);
+  await readBoard(owner, client);
+  assert.deepEqual(calls, ["w1"], "the service is asked (a 304 when unchanged)");
+  // The beat does not skip either.
+  const reads = [];
+  const cache = new RepoCache();
+  cache.set("/work/pad", { version: "w1" });
+  const o2 = { client: { id: () => "id-one", folder: "/work/shop" }, cache, failure: null, holding: null, readAt: 1_000, refresh: () => reads.push(o2.__switched) };
+  feedBeat(o2, null, { now: 2_000 });
+  assert.notDeepEqual(reads, [true]);
 });
