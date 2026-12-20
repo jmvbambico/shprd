@@ -39,6 +39,26 @@ pub fn only_base_merged_since(
     reviewed: &str,
     head: &str,
 ) -> Result<bool, GitError> {
+    only_merges_of(repo, Some(base), reviewed, head)
+}
+
+/// Like [`only_base_merged_since`] with no base name: the task's diff is
+/// judged against the commits the merges themselves brought in, so it reads
+/// nothing from the network and does not depend on where a branch points now.
+///
+/// # Errors
+///
+/// Fails when git cannot read one of the commits.
+pub fn only_merges_since(repo: &Path, reviewed: &str, head: &str) -> Result<bool, GitError> {
+    only_merges_of(repo, None, reviewed, head)
+}
+
+fn only_merges_of(
+    repo: &Path,
+    base: Option<&str>,
+    reviewed: &str,
+    head: &str,
+) -> Result<bool, GitError> {
     let git = Git::new(repo);
     if reviewed == head {
         return Ok(true);
@@ -54,16 +74,37 @@ pub fn only_base_merged_since(
     if !plain.trim().is_empty() {
         return Ok(false);
     }
-    let own = |rev: &str| -> Result<String, GitError> {
-        let diff = git.run(&[
-            "diff",
-            "--no-ext-diff",
-            "--no-color",
-            &format!("{base}...{rev}"),
-        ])?;
-        Ok(normalize_patch(&diff))
-    };
-    Ok(own(reviewed)? == own(head)?)
+    // The base as it is now, then each commit the merges brought in: a base
+    // that moved again since the merge (or a name that no longer points where
+    // it did) must not make a clean merge look like a change.
+    let merges = git.run(&[
+        "rev-list",
+        "--first-parent",
+        "--merges",
+        "--parents",
+        &range,
+    ])?;
+    let merged: Vec<String> = merges
+        .lines()
+        .flat_map(|line| line.split_whitespace().skip(2).map(str::to_string))
+        .collect();
+    for base in base.map(str::to_string).iter().chain(&merged) {
+        if own_patch(&git, base, reviewed)? == own_patch(&git, base, head)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The task's diff against `base` at `rev`, comparable across merges.
+fn own_patch(git: &Git, base: &str, rev: &str) -> Result<String, GitError> {
+    let diff = git.run(&[
+        "diff",
+        "--no-ext-diff",
+        "--no-color",
+        &format!("{base}...{rev}"),
+    ])?;
+    Ok(normalize_patch(&diff))
 }
 
 /// What a redo of an accepted attempt changed beyond merging the base.
@@ -160,17 +201,21 @@ pub fn beyond_conflict_resolution(
     Ok(Some(patch))
 }
 
-/// A patch with its blob ids and hunk line numbers removed, so two patches of
-/// the same change at different places compare equal.
+/// The changed lines of a patch, comparable across merges of the base.
+///
+/// Blob ids, hunk headers and context lines are dropped: a merge of the base
+/// shifts line numbers and can change the unchanged lines around a hunk (a base
+/// edit within a few lines of the task's), but never the task's own added and
+/// removed lines.
 fn normalize_patch(diff: &str) -> String {
     diff.lines()
-        .filter(|line| !line.starts_with("index "))
-        .map(|line| match line.strip_prefix("@@") {
-            Some(rest) => match rest.split_once("@@") {
-                Some((_, tail)) => format!("@@{tail}"),
-                None => line.to_string(),
-            },
-            None => line.to_string(),
+        .filter(|line| {
+            line.starts_with("diff --git")
+                || ((line.starts_with('+') || line.starts_with('-'))
+                    && !line.starts_with("+++ ")
+                    && !line.starts_with("--- "))
+                || line.starts_with("+++ b/")
+                || line.starts_with("--- a/")
         })
         .collect::<Vec<_>>()
         .join("\n")

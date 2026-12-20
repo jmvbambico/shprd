@@ -516,6 +516,21 @@ fn accept(ctx: &Context<'_>, task: &str) -> Result<ActionReply, ApiReject> {
     }
     let number = found.pr.as_ref().map(|pr| pr.number).unwrap_or(0);
     let head = head_of(ctx.repo, found)?;
+    // A branch whose only commits after its review are shprd's own clean merges
+    // of the base says what the reviewed one said: its reviewed commit moves to
+    // the tip first, so bringing a task up to date never blocks an Accept.
+    let repinned;
+    let found = if shprd_core::rules::moved_after_review(found, &head)
+        && repin_clean_merges(ctx, found, &head)?
+    {
+        repinned = ledger::load(ctx.repo).map_err(read_error)?.0;
+        repinned
+            .tasks
+            .get(task)
+            .ok_or_else(|| ApiReject::unknown_task(task))?
+    } else {
+        found
+    };
     // What a person approves is what a reviewer saw, at the commit a landing
     // pushes: the branch tip read just now, never a forge head remembered from
     // an earlier pass, so a restart leaves nothing to fall back on. The one rule
@@ -531,6 +546,37 @@ fn accept(ctx: &Context<'_>, task: &str) -> Result<ActionReply, ApiReject> {
         head_sha: head,
     };
     commit(ctx, kind)
+}
+
+/// Moves `task`'s reviewed commit to `head` when the commits after the review
+/// are only merges that brought in nothing of the task's own, and records it.
+/// Returns whether it did; a failed ledger write is refused with its own reason.
+fn repin_clean_merges(ctx: &Context<'_>, task: &Task, head: &str) -> Result<bool, ApiReject> {
+    let (Some(attempt), Some(reviewed)) = (
+        task.latest_attempt(),
+        shprd_core::rules::reviewed_head(task),
+    ) else {
+        return Ok(false);
+    };
+    if !matches!(
+        shprd_git::changed::only_merges_since(ctx.repo, reviewed, head),
+        Ok(true)
+    ) {
+        return Ok(false);
+    }
+    match ledger::commit(
+        ctx.repo,
+        ctx.actor,
+        EventKind::ReviewRepinned {
+            task: task.id.clone(),
+            attempt: attempt.n,
+            from: reviewed.to_string(),
+            head: head.to_string(),
+        },
+    ) {
+        Ok(_) => Ok(true),
+        Err(e) => Err(commit_error(e)),
+    }
 }
 
 /// The commit a task's branch is at, which is what an acceptance names.
