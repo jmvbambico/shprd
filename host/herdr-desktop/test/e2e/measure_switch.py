@@ -59,6 +59,46 @@ def settle(e, scratch, started, stable, limit):
     return limit
 
 
+def cpu_seconds(base):
+    """CPU time (user+system, seconds) of every process of the private window: its process group, or any command naming `base`."""
+    try:
+        pgid = int(open(f"{base}/window.pid").read().strip())
+    except (OSError, ValueError):
+        pgid = -1
+    out = subprocess.run(["ps", "-axo", "pid=,pgid=,time=,command="], capture_output=True, text=True).stdout
+    total = 0.0
+    for line in out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 4 or not (int(parts[1]) == pgid or base in parts[3]):
+            continue
+        clock = parts[2].split(":")
+        secs = 0.0
+        for piece in clock:
+            secs = secs * 60 + float(piece)
+        total += secs
+    return total
+
+
+def window_pids(base):
+    try:
+        pgid = int(open(f"{base}/window.pid").read().strip())
+    except (OSError, ValueError):
+        pgid = -1
+    out = subprocess.run(["ps", "-axo", "pid=,pgid=,command="], capture_output=True, text=True).stdout
+    return {int(l.split(None, 2)[0]) for l in out.splitlines() if len(l.split(None, 2)) == 3 and (int(l.split(None, 2)[1]) == pgid or base in l.split(None, 2)[2])}
+
+
+def idle_wakeups(base, secs):
+    """Idle wakeups per second of the window's processes over `secs` (top's second sample, taken `secs` after the first)."""
+    pids = window_pids(base)
+    out = subprocess.run(["top", "-l", "2", "-s", str(int(secs)), "-n", "500", "-stats", "pid,idlew"], capture_output=True, text=True, timeout=secs + 60).stdout
+    counts = []  # idlew is a running total per process: the rate is the second sample minus the first
+    for sample in out.split("PID")[1:]:
+        counts.append({int(p[0]): int(p[1]) for p in (l.split() for l in sample.splitlines()) if len(p) == 2 and p[0].isdigit() and p[1].isdigit()})
+    total = sum(counts[-1].get(pid, 0) - counts[0].get(pid, 0) for pid in pids) if len(counts) >= 2 else 0
+    return round(total / secs, 1)
+
+
 def summary(values):
     if not values:
         return {"n": 0}
@@ -75,6 +115,7 @@ def main():
     ap.add_argument("--stable", type=int, default=3, help="identical screenshots in a row that mean the screen has settled")
     ap.add_argument("--limit", type=float, default=15.0)
     ap.add_argument("--label", default="run")
+    ap.add_argument("--idle", type=float, default=0.0, help="seconds of quiet to measure the window's CPU time over, once the spaces are made (SHP-49)")
     args = ap.parse_args()
     binary = os.path.abspath(args.shprd)
     binary_dir = os.path.dirname(binary)
@@ -134,6 +175,15 @@ def main():
                 sc.app_do(e, "tab.close", id=made["tab"], confirmed="true")
             spaces.append(made["space"])
         time.sleep(3)
+
+        if args.idle:
+            sc.app_do(e, "space.select", id=warm_id(e, "warm"))
+            settle(e, scratch, time.time(), args.stable, args.limit)
+            before = cpu_seconds(base)
+            result["idle_wakeups_per_s"] = idle_wakeups(base, args.idle)
+            result["idle_cpu_s"] = round(cpu_seconds(base) - before, 2)
+            result["idle_window_s"] = args.idle
+            print(json.dumps({"label": args.label, "idle_cpu_s": result["idle_cpu_s"], "idle_wakeups_per_s": result["idle_wakeups_per_s"], "over_s": args.idle}), flush=True)
 
         for label, key in (("first", "first"), ("revisit", "revisit")):
             for i, space in enumerate(spaces):

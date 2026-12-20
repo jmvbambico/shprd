@@ -13,8 +13,11 @@ import {
   forgetWoken,
   heldVersion,
   markSwitched,
+  publishSpace,
   readBoard,
   remember,
+  shownSpace,
+  switchBeat,
   serviceFile,
   stateDir,
   tokenFile,
@@ -309,4 +312,32 @@ test("SHP-48: a token entry for a space the reader is not showing is not trusted
   const o2 = { client: { id: () => "id-one", folder: "/work/shop" }, cache, failure: null, holding: null, readAt: 1_000, refresh: () => reads.push(o2.__switched) };
   feedBeat(o2, null, { now: 2_000 });
   assert.notDeepEqual(reads, [true]);
+});
+
+test("SHP-49: one poller publishes the shown space once per change; panes read the word, not Herdr", () => {
+  assert.equal(publishSpace("/work/pad"), true);
+  assert.equal(publishSpace("/work/pad"), false, "no write while it has not moved");
+  assert.equal(shownSpace(), "/work/pad");
+  // Herdr now says another space, but a pane reads only the published word.
+  herdr.setSpaces([{ id: "s2", active: true, folder: "/work/shop" }]);
+  assert.equal(shownSpace(), "/work/pad");
+  assert.equal(publishSpace("/work/shop"), true);
+  assert.equal(shownSpace(), "/work/shop");
+});
+
+test("SHP-49: a pane notices a switch on its feed beat, with no timer of its own", () => {
+  herdr.setSpaces([{ id: "s1", active: true, folder: "/work/pad" }]);
+  const cache = new RepoCache();
+  const reads = [];
+  let notified = 0;
+  const owner = { client: null, cache, shownKey: "/work/pad", failure: null, holding: null, readAt: 1_000, refresh: () => reads.push(owner.__switched) };
+  const cx = { notify: () => notified++ };
+  publishSpace("/work/pad");
+  assert.equal(switchBeat(owner, cx), false);
+  publishSpace("/work/shop");
+  herdr.setSpaces([{ id: "s2", active: true, folder: "/work/shop" }]);
+  assert.equal(feedBeat(owner, cx, { now: 2_000 }), "switch");
+  assert.equal(owner.shownKey, "/work/shop");
+  assert.deepEqual(reads, [true]);
+  assert.equal(notified, 1);
 });

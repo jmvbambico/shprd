@@ -2293,3 +2293,22 @@ test("a quote is plain text, clipped to two whole lines ending in an ellipsis", 
   assert.equal(clipped[0], "one two three");
   assert.deepEqual(clipLines("a b c d", 10, 2), ["a b c d"]);
 });
+
+test("SHP-49: a wheel starts a short burst of quick scroll looks, then they stop", () => {
+  const { view } = panel([page()]);
+  const queue = [];
+  view.cx.timer = { after: (ms, fn) => queue.push({ ms, fn }), every: () => {} };
+  let looks = 0;
+  view.watchScroll = () => looks++;
+  view.wheel({ delta: { x: 0, y: -10 } });
+  view.wheel({ delta: { x: 0, y: -10 } });
+  assert.equal(queue.length, 1, "a second event extends the burst, it starts no second chain");
+  assert.equal(queue[0].ms, 60);
+  queue.shift().fn();
+  assert.equal(looks, 1);
+  assert.equal(queue.length, 1, "the burst goes on while it is live");
+  view.burstUntil = 0;
+  queue.shift().fn();
+  assert.equal(queue.length, 0, "and ends when it runs out");
+  assert.equal(view.bursting, false);
+});

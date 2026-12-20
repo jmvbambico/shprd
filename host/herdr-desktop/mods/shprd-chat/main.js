@@ -118,7 +118,11 @@ import { followDir } from "./lib/watch.js";
 /** How often the chat reads the conversation when nothing wakes it, ms. */
 const FLOOR_MS = 3000;
 /** How often the scroll position is looked at, for the drawn window. */
-const SCROLL_MS = 60;
+const SCROLL_MS = 250;
+/** How soon after a scroll event (a wheel, a press) or a draw the scroll watch looks again, ms (SHP-49). */
+const SCROLL_SOON_MS = 60;
+/** How long a scroll event keeps the quick look going, ms. */
+const SCROLL_BURST_MS = 1500;
 /** How long a scroll the chat asked for itself takes to be laid out. */
 const SETTLE_MS = 250;
 /** How long a wheel-up holds off the return to following (the view needs a tick to move off the bottom). */
@@ -357,8 +361,9 @@ export default class Chat extends View {
     // when the window's one reader says the board moved (`lib/feed.js`), on [`beat`].
     everyVisible(cx, FLOOR_MS, (cx) => this.refresh(cx, "floor"));
     everyVisible(cx, BEAT_MS, (cx) => this.beat(cx));
-    // The scroll area tells a mod where it is but not when it moves: look at it often
-    // (a cheap native read) to draw the next window above, or the newest rows again.
+    // The scroll area tells a mod where it is but not when it moves. The look is event-driven
+    // (SHP-49): a wheel, a press, a release and a draw that moved the rows start a short burst of
+    // quick looks (`scrollSoon`), and a slow floor catches what no event reports (a scrollbar drag).
     everyVisible(cx, SCROLL_MS, () => this.watchScroll());
     // The app's way into a focusable mod (`herdr-app do shprd-chat.<command>`, the palette, a
     // key): one command at a time. A live check has no pointer or keyboard for the window, so
@@ -1718,10 +1723,12 @@ export default class Chat extends View {
             // press on a row's control ("Show more", a collapse) never lets go.
             this.grabbedAt = onScrollbar(event) ? Date.now() : 0;
             this.pressedAt = Date.now();
+            this.scrollSoon();
           })
           .on_mouse_up("left", () => {
             this.grabbedAt = 0;
             this.pressedAt = 0;
+            this.scrollSoon();
           })
           .children(
             rows.length === 0
@@ -1858,6 +1865,7 @@ export default class Chat extends View {
       return;
     }
     if (rows.length > 0 && (grew || this.pinned !== null)) {
+      this.scrollSoon();
       const card = firstCard(rows);
       // The newest is the spacer after the last row, so a tall last reply shows its end.
       const at = (this.pinned === "card" || cards > this.drawn.cards) && card !== -1 ? card : rows.length;
@@ -1890,6 +1898,7 @@ export default class Chat extends View {
    * here, `watchScroll` follows again once the person reaches the bottom.
    */
   wheel(event) {
+    this.scrollSoon();
     // A wheel means no button is held on the scrollbar: a grab whose release never reached
     // the list (let go outside it) is over.
     this.grabbedAt = 0;
@@ -1897,6 +1906,19 @@ export default class Chat extends View {
     if ((event?.delta?.y ?? 0) <= 0) return;
     this.following = false;
     this.letGoUntil = Date.now() + LET_GO_MS;
+  }
+
+  /** Starts (or extends) a short burst of quick scroll looks after a scroll event or a draw. */
+  scrollSoon() {
+    this.burstUntil = Date.now() + SCROLL_BURST_MS;
+    if (this.bursting || !this.cx?.timer?.after) return;
+    this.bursting = true;
+    const step = () => {
+      this.watchScroll();
+      if (Date.now() < this.burstUntil) this.cx.timer.after(SCROLL_SOON_MS, step);
+      else this.bursting = false;
+    };
+    this.cx.timer.after(SCROLL_SOON_MS, step);
   }
 
   /**

@@ -26,7 +26,7 @@
 
 import { setShared, shared } from "herdr";
 
-import { FEED, UNCHANGED, activeFolder, attach, heldVersion, isMiss, markSwitched, normalizeFolder, singleFlight } from "./client.js";
+import { FEED, UNCHANGED, activeFolder, attach, heldVersion, isMiss, markSwitched, normalizeFolder, publishSpace, shownSpace, singleFlight, switchBeat } from "./client.js";
 import { sweep } from "./optimistic.js";
 import { followDir, settingsStamp } from "./watch.js";
 import { everyVisible } from "./visible.js";
@@ -99,8 +99,12 @@ export class BoardReader {
   start(cx) {
     this.read(cx);
     everyVisible(cx, READER_FLOOR_MS, (cx) => this.read(cx));
+    // The window's one poller of which space is shown (SHP-49): it asks Herdr, publishes the
+    // word once on a change, and every pane reads that word on its own beat.
     everyVisible(cx, BEAT_MS, (cx) => {
-      if (this.key !== null && keyOf(activeFolder()) !== this.key) this.read(cx);
+      const folder = activeFolder();
+      publishSpace(folder, this.io);
+      if (this.key !== null && keyOf(folder) !== this.key) this.read(cx);
     });
   }
 
@@ -186,7 +190,7 @@ export class BoardReader {
  * another service), and on its own floor otherwise. `onStamp(cx)` is for a pane
  * that reads something else on a change (the settings): it is called when the
  * change file moved but the board did not. A switch of space is the pane's own
- * (`watchSwitch` in `lib/client.js`).
+ * (`switchBeat` in `lib/client.js`, run on the pane's feed beat).
  */
 export function followFeed(owner, cx, options = {}) {
   owner.feedBorn = Date.now();
@@ -205,6 +209,8 @@ function heldFor(owner, key) {
  * `readAt` and either a `cache` (a [`RepoCache`]) or its `state`.
  */
 export function feedBeat(owner, cx, options = {}) {
+  // A pane that keeps a board per space notices a switch on this same beat (SHP-49).
+  if (owner.cache && switchBeat(owner, cx, options.get)) return "switch";
   const { floor = PANE_FLOOR_MS, retry = RETRY_MS, onStamp = null, get = shared, now = Date.now() } = options;
   // A press whose pane closed before the answer is nobody's to confirm: any pane ends
   // it once it is past the write deadline (D24).
@@ -216,7 +222,7 @@ export function feedBeat(owner, cx, options = {}) {
     }
   }
   const feed = readFeed(get);
-  const key = owner.cache ? owner.cache.key() : keyOf(options.folder ?? owner.client?.folder ?? activeFolder());
+  const key = owner.cache ? shownSpace(options.get) : keyOf(options.folder ?? owner.client?.folder ?? activeFolder());
   const entry = feed?.boards?.[key] ?? null;
   const stamp = entry ? `${feed.sid}|${key}|${entry.v}|${entry.c ?? ""}` : null;
   if (stamp !== null && stamp !== owner.feedSeen) {

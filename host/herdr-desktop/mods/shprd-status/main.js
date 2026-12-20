@@ -22,7 +22,7 @@ import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { keys, run, shared, spaces, theme, window } from "herdr";
 
-import { SEND_PROBLEM, SERVICE_STATUS, activeFolder, adoptCache, attach, downNotice, forgetAll, gitBranch, normalizeFolder, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { SEND_PROBLEM, SERVICE_STATUS, activeFolder, adoptCache, attach, downNotice, forgetAll, gitBranch, normalizeFolder, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo } from "./lib/client.js";
 import { counts, lastFailure, runShort, since } from "./lib/board.js";
 import { needTask } from "./lib/asks.js";
 import { badge, countBadge, icon, openNeeds, openSettings } from "./lib/panel.js";
@@ -57,7 +57,6 @@ export default class Status extends View {
     // The board comes from the window's one reader (`lib/feed.js`, D17): this bar reads
     // only when the reader's token names a board it does not hold, and on its own slow floor.
     followFeed(this, cx);
-    watchSwitch(this, cx);
     // The branch is a file of the folder's own, not the service's: it keeps its own beat.
     cx.timer.every(BRANCH_MS, (cx) => {
       const was = this.branch;
