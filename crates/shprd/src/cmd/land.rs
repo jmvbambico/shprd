@@ -55,6 +55,7 @@ pub const FAKE_FORGE_ENV: &str = "SHPRD_FAKE_FORGE";
 const REVIEW_PASSED: &str = shprd_views::pr::REVIEW_PASSED;
 
 /// The line a body ends with when no independent review could be had.
+#[cfg(test)]
 const REVIEW_DEGRADED: &str = shprd_views::pr::REVIEW_DEGRADED;
 
 /// How much of a sha a human line shows.
