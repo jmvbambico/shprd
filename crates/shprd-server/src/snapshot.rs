@@ -1675,6 +1675,7 @@ mod tests {
             state.tasks.get("T1").expect("the fixture's task"),
             1,
             2,
+            2,
         );
         std::sync::Arc::make_mut(&mut state.escalations).push(shprd_core::state::Escalation {
             task: Some("T1".to_string()),
@@ -1828,6 +1829,7 @@ mod tests {
             });
         let body = shprd_core::gate::rounds_spent_body(
             state.tasks.get("T1").expect("the fixture's task"),
+            1,
             1,
             1,
         );

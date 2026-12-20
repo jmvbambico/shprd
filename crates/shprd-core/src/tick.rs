@@ -25,8 +25,9 @@
 //!   left: a new attempt, through the same spawn path a person's
 //!   `agent spawn --task` uses, which already carries the reviewer's findings
 //!   into the new brief;
-//! - [`Step::Escalate`] a task whose review rounds are spent: one card in front
-//!   of a person, recorded even when the run has no coordinator;
+//! - [`Step::Escalate`] a task whose review stalled (the same finding came back,
+//!   or its rounds are spent): one card for the coordinator to settle, recorded
+//!   even when the run has no coordinator;
 //! - [`Step::NeedsYou`] for a task whose policy is `ask`, recorded once and not
 //!   again on every pass.
 //!
@@ -326,10 +327,11 @@ pub enum Step {
         /// The attempt that failed its review and that this replaces.
         attempt: u32,
     },
-    /// Ask a person what to do with a task whose review rounds are spent.
+    /// Raise the card of a task whose review stalled, for the coordinator to
+    /// settle: the same finding came back, or the review rounds are spent.
     ///
-    /// It is planned for a failed review whose card cannot be answered yet, so
-    /// it appears under the service's tick alone, with no coordinator and no
+    /// It is planned for a failed review whose card is not raised yet, so it
+    /// appears under the service's tick alone, with no coordinator and no
     /// orchestrator to tell. The executor records exactly one card per failure,
     /// and its choices once, as an ask a board answers through the API.
     Escalate {
@@ -887,7 +889,12 @@ fn after_failed_review(
             } else {
                 (
                     gate::rounds_spent_ask(attempt),
-                    gate::rounds_spent_body(task, attempt, gate::failed_review_rounds(task)),
+                    gate::rounds_spent_body(
+                        task,
+                        attempt,
+                        gate::failed_review_rounds(task),
+                        allowed,
+                    ),
                 )
             };
             if state.asks.contains_key(&(task.id.clone(), ask.clone())) {
