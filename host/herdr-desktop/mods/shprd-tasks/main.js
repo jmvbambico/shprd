@@ -26,7 +26,7 @@ import { View, div } from "gpui-kit";
 import { Input, InputState, h_flex, v_flex } from "gpui-base";
 import { nextCommand, openOverlay, run, setShared, shared, spaces, theme } from "herdr";
 
-import { RepoCache, activeFolder, attach, ensureClient, heldLine, normalizeFolder, downNotice, onNoService, onReadError, markSwitched, press, readBoard, reason, singleFlight } from "./lib/client.js";
+import { RepoCache, activeFolder, attach, ensureClient, heldLine, normalizeFolder, downNotice, onNoService, onReadError, markSwitched, press, readBoard, reason, shownSpace, singleFlight } from "./lib/client.js";
 import { errorLine, startReview } from "./lib/optimistic.js";
 import {
   counts,
@@ -141,7 +141,7 @@ export default class Tasks extends View {
       if (Date.now() - this.countsAt > COUNTS_MS) this.readCounts(cx);
       // A switch of space is noticed on this beat: the cached board is drawn at
       // once and read again now, not at the next 4 s floor.
-      if (this.cache.key() !== this.shownKey) {
+      if (shownSpace() !== this.shownKey) {
         this.sync();
         markSwitched(this);
         cx.notify();

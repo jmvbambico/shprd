@@ -15,7 +15,7 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { props, shared, theme } from "herdr";
 
-import { heldLine, adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo, watchSwitch } from "./lib/client.js";
+import { heldLine, adoptCache, attach, downNotice, forgetAll, onNoService, onReadError, reason, readBoard, singleFlight, syncRepo } from "./lib/client.js";
 import { taskById } from "./lib/board.js";
 import { VIEW_WORDS, artifactSections, streamLines } from "./lib/taskview.js";
 import { threadAgent } from "./lib/accept.js";
@@ -42,7 +42,6 @@ export default class TaskView extends View {
     // read on its own fast beat, never with the board.
     followFeed(this, cx);
     if (this.kind === "stream") cx.timer.every(STREAM_MS, (cx) => this.screenBeat(cx));
-    watchSwitch(this, cx);
   }
 
   /** The task the panel picked, from the one shared selection. */
