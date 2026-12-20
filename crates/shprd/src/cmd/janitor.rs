@@ -54,9 +54,12 @@ pub fn plan_verb(
     let run = run_id(&state)?;
     let now_ms = SystemClock.now_ms();
     let repo_name = crate::cmd::land::repo_name(ctx)?;
+    let free_build = settings_free_build(ctx, home)?;
     if !args.apply {
         let mut actions = janitor::plan(&state, &events, &layout, now_ms, archive_days);
-        actions.extend(janitor::scan(&ctx.root, &layout, &repo_name, &state));
+        actions.extend(janitor::scan(
+            &ctx.root, &layout, &repo_name, &state, free_build,
+        ));
         print_plan(ctx, &actions);
         return Ok(());
     }
@@ -70,7 +73,9 @@ pub fn plan_verb(
     // copy read before waiting for it.
     let (state, events) = ctx.load()?;
     let mut actions = janitor::plan(&state, &events, &layout, now_ms, archive_days);
-    actions.extend(janitor::scan(&ctx.root, &layout, &repo_name, &state));
+    actions.extend(janitor::scan(
+        &ctx.root, &layout, &repo_name, &state, free_build,
+    ));
     let outcomes = janitor::execute(&ctx.root, &layout, &actions);
     let mut failures = 0u32;
     for outcome in &outcomes {
@@ -330,6 +335,15 @@ pub fn restore_verb(
         }
     };
     emit(ctx, &event)
+}
+
+/// Whether `tasks.free_build` is on: a passed task's build output is then part
+/// of the janitor's plan.
+fn settings_free_build(ctx: &Ctx, home: Option<&Path>) -> Result<bool, CliError> {
+    let home = resolve_home(home)?;
+    let loaded = shprd_core::settings::Loaded::read(&home, Some(&ctx.root))
+        .map_err(|err| CliError::other(anyhow!(err).context("loading the settings")))?;
+    Ok(loaded.resolve(None).tasks().free_build)
 }
 
 /// Days a done task waits before the janitor archives it: `tasks.archive_after`

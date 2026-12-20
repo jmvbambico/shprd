@@ -1577,6 +1577,14 @@ fn the_disk_floor_defaults_to_fifteen_gigabytes_and_zero_turns_it_off() {
 }
 
 #[test]
+fn freeing_build_folders_after_review_is_on_by_default_and_can_be_turned_off() {
+    let resolved = resolve(&File::default(), &Request::default());
+    assert!(resolved.tasks().free_build);
+    let off = resolve(&you("[tasks]\nfree_build = false\n"), &Request::default());
+    assert!(!off.tasks().free_build);
+}
+
+#[test]
 fn protected_paths_are_lines_a_repo_may_name_and_fall_back_to_the_yaml() {
     let key = Key::parse("tasks.protected_paths").expect("the key parses");
     assert_eq!(key.kind(), Kind::Text);

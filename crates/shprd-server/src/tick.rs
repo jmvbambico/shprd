@@ -1398,6 +1398,9 @@ impl Worker {
         let Ok((state, _)) = ledger::load(&self.repo) else {
             return;
         };
+        let free_build = shprd_core::settings::Loaded::read(&self.home, Some(&self.repo))
+            .map(|loaded| loaded.resolve(None).tasks().free_build)
+            .unwrap_or(true);
         let Some(run) = state.run.clone() else {
             return;
         };
@@ -1411,7 +1414,7 @@ impl Worker {
         let Ok(Some(lock)) = integrate::try_lock_run_in(layout, &name, &run.run_id) else {
             return;
         };
-        let actions = shprd_git::janitor::scan(&self.repo, layout, &name, &state);
+        let actions = shprd_git::janitor::scan(&self.repo, layout, &name, &state, free_build);
         for outcome in shprd_git::janitor::execute(&self.repo, layout, &actions) {
             match outcome.result {
                 // One action's events (an archive ref and the branch it
@@ -1507,7 +1510,13 @@ impl Worker {
         // Past runs' worktrees and handed-in tasks' build output are found on
         // disk, not in the plan; a dirty past worktree is kept and reported as a step, never removed.
         if let Some(name) = repo_name.as_deref() {
-            actions.extend(shprd_git::janitor::scan(&self.repo, &layout, name, &state));
+            actions.extend(shprd_git::janitor::scan(
+                &self.repo,
+                &layout,
+                name,
+                &state,
+                tasks.free_build,
+            ));
         }
         // Another verb holds the lock: leave everything, and the failure record,
         // exactly as they were, and look again next pass.
