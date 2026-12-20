@@ -340,6 +340,12 @@ pub(crate) struct LandWaits {
     /// What an engine-landed task is waiting for, when it waits on its pull
     /// request's checks: the words its Merging row shows in place of "Landing".
     pub reasons: BTreeMap<String, String>,
+    /// The accepted tasks waiting to land, in the order accepted: the first is
+    /// landing now, the rest wait their turn.
+    pub queue: Vec<String>,
+    /// The queue's head and why it cannot go on yet (the free-disk floor), if
+    /// the land step is waiting.
+    pub hold: Option<(String, String)>,
 }
 
 /// Sorts the tasks at the land gate into the engine's and the person's.
@@ -391,7 +397,11 @@ pub(crate) fn land_waits(
             ..Default::default()
         }
     });
-    let mut waits = LandWaits::default();
+    let mut waits = LandWaits {
+        queue: shprd_core::tick::landing_queue(state, &facts),
+        hold: land_hold(state),
+        ..LandWaits::default()
+    };
     for task in state.tasks.values().filter(|task| {
         !matches!(
             task.status,
@@ -471,11 +481,33 @@ pub(crate) fn apply_landing(snapshot: &mut SnapshotDto, waits: &LandWaits) {
         if waits.engine.contains(&task.id) {
             task.derived.status = DerivedStatusDto::Merging;
             task.derived.need = None;
+            let place = waits.queue.iter().position(|id| *id == task.id);
+            if let Some(place) = place {
+                task.landing_place = Some(place as u32 + 1);
+                task.landing_total = Some(waits.queue.len() as u32);
+            }
             task.derived.reason = Some(
                 waits
                     .reasons
                     .get(&task.id)
                     .cloned()
+                    .or_else(|| {
+                        waits
+                            .hold
+                            .as_ref()
+                            .filter(|(held, _)| *held == task.id)
+                            .map(|(_, reason)| reason.clone())
+                    })
+                    .or_else(|| {
+                        place.map(|place| {
+                            format!(
+                                "{} {} of {}",
+                                shprd_views::derived::LANDING,
+                                place + 1,
+                                waits.queue.len()
+                            )
+                        })
+                    })
                     .unwrap_or_else(|| shprd_views::derived::LANDING.to_string()),
             );
             task.derived.for_you = false;
@@ -761,6 +793,8 @@ fn task_of_indexed(
             Vec::new()
         },
         awaits_accept: false,
+        landing_place: None,
+        landing_total: None,
         row_action: RowActionDto::Review,
         added_at_ms: task.added_at_ms,
         touched_at_ms: task.touched_at_ms,
@@ -815,6 +849,31 @@ pub(crate) fn remember_facts(state: &RunState, facts: &shprd_core::tick::Facts) 
     if let Ok(mut all) = LAST_FACTS.lock() {
         all.insert(facts_key(run), facts.clone());
     }
+}
+
+/// The landing queue's head and why it is waiting, per run: set by the land
+/// step when it cannot go on (the free-disk floor), cleared when it can.
+static LAND_HOLD: std::sync::Mutex<BTreeMap<(String, String), (String, String)>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Remembers that `task`, the head of the landing queue, waits for `reason`.
+pub(crate) fn remember_land_hold(run: &shprd_core::state::RunInfo, task: &str, reason: &str) {
+    if let Ok(mut all) = LAND_HOLD.lock() {
+        all.insert(facts_key(run), (task.to_string(), reason.to_string()));
+    }
+}
+
+/// Forgets the wait: the land step went on, or has nothing to land.
+pub(crate) fn forget_land_hold(run: &shprd_core::state::RunInfo) {
+    if let Ok(mut all) = LAND_HOLD.lock() {
+        all.remove(&facts_key(run));
+    }
+}
+
+/// The task the land step is waiting on, and why, if it is.
+fn land_hold(state: &RunState) -> Option<(String, String)> {
+    let run = state.run.as_ref()?;
+    LAND_HOLD.lock().ok()?.get(&facts_key(run)).cloned()
 }
 
 /// The facts the last tick pass of `state`'s run planned from, if there was one.
@@ -2635,6 +2694,38 @@ mod tests {
             Some(shprd_views::derived::LANDING)
         );
         assert!(!snap.tasks[0].derived.for_you);
+    }
+
+    #[test]
+    fn queued_tasks_show_their_place_and_the_disk_wait_on_the_head() {
+        let mut snap = snapshot(&run_with_a_task(), NOW);
+        snap.tasks[0].derived.status = DerivedStatusDto::Ready;
+        let mut waits = LandWaits::default();
+        waits.engine.insert("T1".to_string());
+        waits.queue = vec!["T0".into(), "T1".into(), "T2".into()];
+        crate::snapshot::apply_landing(&mut snap, &waits);
+        assert_eq!(
+            snap.tasks[0].derived.reason.as_deref(),
+            Some("Landing 2 of 3")
+        );
+        assert_eq!(
+            (snap.tasks[0].landing_place, snap.tasks[0].landing_total),
+            (Some(2), Some(3))
+        );
+        // The head waiting on the free-disk floor says so on its own row.
+        let mut snap = snapshot(&run_with_a_task(), NOW);
+        snap.tasks[0].derived.status = DerivedStatusDto::Ready;
+        waits.queue = vec!["T1".into(), "T2".into()];
+        waits.hold = Some((
+            "T1".to_string(),
+            "Waiting: the disk is too full".to_string(),
+        ));
+        crate::snapshot::apply_landing(&mut snap, &waits);
+        assert_eq!(
+            snap.tasks[0].derived.reason.as_deref(),
+            Some("Waiting: the disk is too full")
+        );
+        assert_eq!(snap.tasks[0].landing_place, Some(1));
     }
 
     #[test]

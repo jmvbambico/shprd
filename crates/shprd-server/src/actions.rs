@@ -492,30 +492,75 @@ fn accept(ctx: &Context<'_>, task: &str) -> Result<ActionReply, ApiReject> {
         answer_ask(ctx, task, &card, shprd_core::gate::TAKE_IT_CHOICE)?;
         folded = ledger::load(ctx.repo).map_err(read_error)?.0;
     }
-    let found = folded
-        .tasks
-        .get(task)
-        .ok_or_else(|| ApiReject::unknown_task(task))?;
+    if !folded.tasks.contains_key(task) {
+        return Err(ApiReject::unknown_task(task));
+    }
     // Whose turn it is is the land step's own reading (the settings, the branch
     // the landing writes, the protected list and the protected paths), the same
     // one the board's For-you list uses: an Accept is refused only where the
     // engine lands the task by itself, never where the board offers it.
-    if let Some(policy) = ctx.merge
-        && crate::snapshot::land_waits(ctx.repo, ctx.home, &folded)
-            .engine
-            .contains(task)
-    {
-        let word = shprd_core::settings::merge_name(policy);
-        if overrode {
-            // The override is recorded; the engine lands the task itself.
+    if let Some(policy) = ctx.merge {
+        let waits = crate::snapshot::land_waits(ctx.repo, ctx.home, &folded);
+        // Already accepted and waiting its turn in the landing queue: pressing
+        // Accept again changes nothing, and is no mistake to refuse.
+        if waits.queue.iter().any(|queued| queued == task) {
             return folded_task(ctx.repo, task, folded.last_seq);
         }
-        return Err(ApiReject::refused(format!(
-            "nothing waits for an acceptance: tasks.merge is {word:?}, so {task} lands on its own"
-        )));
+        if waits.engine.contains(task) {
+            return refuse_engine_lands(ctx, &folded, task, policy, overrode);
+        }
     }
+    accept_head(ctx, task)
+}
+
+/// The Accept of a task the engine lands by itself: refused, unless the press
+/// was the override of a spent review (recorded already).
+fn refuse_engine_lands(
+    ctx: &Context<'_>,
+    folded: &shprd_core::state::RunState,
+    task: &str,
+    policy: shprd_core::config::MergePolicy,
+    overrode: bool,
+) -> Result<ActionReply, ApiReject> {
+    let word = shprd_core::settings::merge_name(policy);
+    if overrode {
+        // The override is recorded; the engine lands the task itself.
+        return folded_task(ctx.repo, task, folded.last_seq);
+    }
+    Err(ApiReject::refused(format!(
+        "nothing waits for an acceptance: tasks.merge is {word:?}, so {task} lands on its own"
+    )))
+}
+
+/// Records the person's Accept of the task's branch tip, joining the landing
+/// queue behind the tasks accepted before it.
+fn accept_head(ctx: &Context<'_>, task: &str) -> Result<ActionReply, ApiReject> {
+    let (mut folded, _) = ledger::load(ctx.repo).map_err(read_error)?;
+    let mut found = folded
+        .tasks
+        .get(task)
+        .ok_or_else(|| ApiReject::unknown_task(task))?
+        .clone();
+    let mut head = head_of(ctx.repo, &found)?;
+    // The engine brings the base into a branch that waited behind other tasks:
+    // a merge that only brought the base in leaves the review standing, so the
+    // Accept is never refused because main moved. The re-pin is the one the
+    // engine's own pass would record.
+    if shprd_core::rules::moved_after_review(&found, &head) {
+        let local = shprd_git::land::lands_locally(&shprd_git::git::Git::new(ctx.repo));
+        if let Some(kind) = crate::tick::repin_event(ctx.repo, local, &folded, &found) {
+            commit(ctx, kind)?;
+            folded = ledger::load(ctx.repo).map_err(read_error)?.0;
+            found = folded
+                .tasks
+                .get(task)
+                .ok_or_else(|| ApiReject::unknown_task(task))?
+                .clone();
+            head = head_of(ctx.repo, &found)?;
+        }
+    }
+    let found = &*found;
     let number = found.pr.as_ref().map(|pr| pr.number).unwrap_or(0);
-    let head = head_of(ctx.repo, found)?;
     // What a person approves is what a reviewer saw, at the commit a landing
     // pushes: the branch tip read just now, never a forge head remembered from
     // an earlier pass, so a restart leaves nothing to fall back on. The one rule

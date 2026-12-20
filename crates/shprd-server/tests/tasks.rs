@@ -1551,6 +1551,32 @@ async fn accepting_a_task_pins_the_head_its_branch_is_at() {
     );
 }
 
+/// An accepted task joins the landing queue: the board shows its place, and a
+/// second press on it is no refusal and records nothing more.
+#[tokio::test]
+async fn an_accepted_task_joins_the_landing_queue_and_accepting_again_is_no_refusal() {
+    let fixture = passed(with_a_task_branch()).settings("[tasks]\nmerge = \"ask\"\n");
+    let reply = fixture
+        .act(json!({"kind": "task.accept", "task": "T1"}))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let again = fixture
+        .act(json!({"kind": "task.accept", "task": "T1"}))
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{:?}", again.body);
+    let approvals = fixture
+        .events()
+        .iter()
+        .filter(|event| matches!(&event.kind, EventKind::TaskApproved { .. }))
+        .count();
+    assert_eq!(approvals, 1, "the second press recorded nothing");
+    let state = fixture.send(Method::GET, "/api/state", None).await;
+    let task = task_in(&state, "T1");
+    assert_eq!(task["landing_place"], json!(1), "{task}");
+    assert_eq!(task["landing_total"], json!(1), "{task}");
+    assert_eq!(task["derived"]["reason"], json!("Landing 1 of 1"), "{task}");
+}
+
 /// SHP-93: Accept decides from the tip it reads and the log, never from a forge
 /// head remembered by an earlier pass. A fresh service (a restart: no pass has
 /// run, nothing is remembered) refuses a tip past the review and writes
