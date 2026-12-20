@@ -258,6 +258,18 @@ pub trait Host: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// The pane a headless agent's handle names, found directly by its address
+    /// instead of through [`Host::list_agents`] or [`Host::list_tabs`].
+    ///
+    /// A terminal that carries a tab placement (a person opened it, or its chat
+    /// is showing) is a tab of the layout rather than a listed headless agent,
+    /// and may be neither under its original handle. `Ok(None)` is "this host
+    /// does not know that handle": a host with no headless agents, or one whose
+    /// terminal is gone.
+    fn agent_pane(&self, _handle: &TabId) -> Result<Option<PaneId>> {
+        Ok(None)
+    }
+
     /// Split `pane` into a second pane, returning the new one.
     ///
     /// `ratio` is the share of the split axis the *existing* pane keeps, in
@@ -504,6 +516,10 @@ macro_rules! forward_a_wrapper {
 
                 fn list_agents(&self) -> Result<Vec<LiveAgent>> {
                     (**self).list_agents()
+                }
+
+                fn agent_pane(&self, handle: &TabId) -> Result<Option<PaneId>> {
+                    (**self).agent_pane(handle)
                 }
 
                 fn split(

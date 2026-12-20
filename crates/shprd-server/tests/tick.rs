@@ -119,6 +119,7 @@ impl Fixture {
             review: None,
             close_reviewer: None,
             switch_reviewers: None,
+            probe_stuck: None,
             close_worker: None,
             sweep_asks: None,
             actor: Actor::Engine,
@@ -839,6 +840,7 @@ fn a_pass_publishes_its_writes_on_the_service_hub() {
         review: None,
         close_reviewer: None,
         switch_reviewers: None,
+        probe_stuck: None,
         close_worker: None,
         sweep_asks: None,
         actor: Actor::Engine,
@@ -1132,6 +1134,7 @@ fn a_hand_in_starts_the_engine_reviewer() {
         review: Some(review),
         close_reviewer: None,
         switch_reviewers: None,
+        probe_stuck: None,
         close_worker: None,
         sweep_asks: None,
         actor: Actor::Engine,
@@ -1173,6 +1176,7 @@ fn a_pass_without_a_reviewer_passes_the_hand_in_on_its_checks() {
         review: Some(review),
         close_reviewer: None,
         switch_reviewers: None,
+        probe_stuck: None,
         close_worker: None,
         sweep_asks: None,
         actor: Actor::Engine,
@@ -1206,6 +1210,7 @@ fn reviewing(fixture: &Fixture, review: shprd_server::Reviewer) -> Worker {
         review: Some(review),
         close_reviewer: None,
         switch_reviewers: None,
+        probe_stuck: None,
         close_worker: None,
         sweep_asks: None,
         actor: Actor::Engine,
@@ -1571,6 +1576,7 @@ fn a_failed_review_is_sent_back_and_the_second_round_lands() {
         role: None,
         warnings: &[],
         program_line: None,
+        reviewer_prompt: None,
     });
     assert!(
         brief.contains("## Why the previous attempt was sent back"),
@@ -3652,6 +3658,31 @@ fn a_review_out_too_long_becomes_one_card_with_a_review_again_choice() {
     );
     worker.watch_reviews(later + shprd_core::review::STUCK_AFTER_MS + 1);
     assert_eq!(fixture.state().asks.len(), 2);
+}
+
+#[test]
+fn a_stuck_review_is_a_card_only_when_the_reviewer_is_dead() {
+    use shprd_server::StuckVerdict;
+    for (verdict, cards) in [
+        (StuckVerdict::Alive, 0),
+        (StuckVerdict::Restarted, 0),
+        (StuckVerdict::Dead, 1),
+    ] {
+        let fixture = reviewer_out();
+        let mut worker = reviewing(
+            &fixture,
+            Arc::new(|_repo: &Path, task: &str| Ok(format!("started a reviewer on {task}"))),
+        );
+        worker.probe_stuck = Some(Arc::new(
+            move |_repo: &Path, task: &str, attempt, reviewer: &str| {
+                assert_eq!((task, attempt, reviewer), ("A", 1, "opencode"));
+                verdict
+            },
+        ));
+        let later = SystemClock.now_ms() + shprd_core::review::STUCK_AFTER_MS + 1;
+        worker.watch_reviews(later);
+        assert_eq!(fixture.state().asks.len(), cards, "{verdict:?}");
+    }
 }
 
 #[test]
@@ -6240,4 +6271,60 @@ fn three_accepted_tasks_land_in_a_row_each_on_top_of_the_one_before() {
     for file in ["a.txt", "b.txt", "c.txt", "other.txt"] {
         assert!(fixture.repo.join(file).exists(), "{file} landed on main");
     }
+}
+
+#[test]
+fn an_update_whose_checks_run_out_of_disk_is_retried_not_sent_back() {
+    let fixture = ready_repo(&[("A", "a.txt", "a\n")]);
+    main_moves(&fixture, "other.txt", "landed meanwhile\n");
+    let flag = fixture.repo.join("space-is-back");
+    let check = format!(
+        "test -f {} || {{ echo 'error: No space left on device (os error 28)' >&2; exit 1; }}",
+        flag.display()
+    );
+    let worker = update_worker(&fixture, &[check.as_str()]);
+    let _ = worker.tick();
+    assert!(
+        gate_findings(&fixture, "ci").is_empty(),
+        "a full disk is not a code failure"
+    );
+    assert_ne!(
+        fixture.state().tasks["A"].status,
+        shprd_core::state::TaskStatus::Integrated
+    );
+    std::fs::write(&flag, "ok").expect("space returns");
+    tick_until_landed(&fixture, &worker, &["A"], 6);
+    assert_eq!(
+        fixture.state().tasks["A"].status,
+        shprd_core::state::TaskStatus::Integrated,
+        "the update and its checks ran again once there was room"
+    );
+    assert!(gate_findings(&fixture, "ci").is_empty());
+}
+
+#[test]
+fn an_update_waits_while_the_disk_is_below_the_floor_and_runs_when_space_returns() {
+    let fixture = ready_repo(&[("A", "a.txt", "a\n")]);
+    main_moves(&fixture, "other.txt", "landed meanwhile\n");
+    let marker = fixture.repo.join("check-ran");
+    let check = format!("touch {}", marker.display());
+    let mut worker = update_worker(&fixture, &[check.as_str()]);
+    let free = Arc::new(std::sync::atomic::AtomicU64::new(1024 * 1024 * 1024));
+    let reader_free = Arc::clone(&free);
+    worker.free_space = Some(Arc::new(move |_| {
+        Some(reader_free.load(std::sync::atomic::Ordering::SeqCst))
+    }));
+    for _ in 0..3 {
+        let _ = worker.tick();
+    }
+    assert!(!marker.exists(), "no re-check runs on a nearly full disk");
+    free.store(
+        100 * 1024 * 1024 * 1024,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    tick_until_landed(&fixture, &worker, &["A"], 6);
+    assert!(
+        marker.exists(),
+        "the re-check ran by itself once space was back"
+    );
 }

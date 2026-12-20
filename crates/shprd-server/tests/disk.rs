@@ -154,6 +154,7 @@ impl Fixture {
             review: None,
             close_reviewer: None,
             switch_reviewers: None,
+            probe_stuck: None,
             close_worker: None,
             sweep_asks: None,
             actor: Actor::Engine,
@@ -243,7 +244,7 @@ fn below_the_floor_nothing_starts_and_one_card_is_raised_across_passes() {
     let cards = fixture.cards();
     assert_eq!(cards.len(), 1, "one card, not one per pass: {cards:?}");
     assert!(cards[0].contains("1.0 GB"), "{}", cards[0]);
-    assert!(cards[0].contains("3 GB"), "{}", cards[0]);
+    assert!(cards[0].contains("15 GB"), "{}", cards[0]);
 }
 
 #[test]
@@ -357,4 +358,34 @@ fn a_layout_clash_is_one_card_naming_the_command_and_closes_when_settled() {
     LayoutUpdate::default().write(&worker.state_dir).unwrap();
     worker.tick().expect("the pass ran");
     assert_eq!(dismissed(&fixture), 1, "the settled clash closes its card");
+}
+
+#[test]
+fn a_full_disk_in_a_command_output_is_told_apart_and_waiting_for_space_polls() {
+    use std::cell::Cell;
+    assert!(shprd_server::disk::is_no_space(
+        "error: No space left on device (os error 28)"
+    ));
+    assert!(!shprd_server::disk::is_no_space("assertion failed"));
+    let polls = Cell::new(0u32);
+    let reader: FreeSpace = Arc::new(|_| Some(GIB));
+    let waited = shprd_server::disk::wait_for_space(
+        &reader,
+        Path::new("/tmp"),
+        15,
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(15),
+        &|_| polls.set(polls.get() + 1),
+    );
+    assert!(!waited, "space never came back");
+    assert_eq!(polls.get(), 4);
+    let back: FreeSpace = Arc::new(|_| Some(20 * GIB));
+    assert!(shprd_server::disk::wait_for_space(
+        &back,
+        Path::new("/tmp"),
+        15,
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(15),
+        &|_| {},
+    ));
 }

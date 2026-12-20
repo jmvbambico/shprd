@@ -221,6 +221,26 @@ pub(crate) fn worker_with_hub(
             crate::cmd::review::switch_exhausted(&*switch_host, &ctx, &switch_home)
         }) as shprd_server::ReviewSwitcher
     });
+    // A review past the stuck threshold is looked at before a card is raised: a
+    // working reviewer raises nothing, a gone or idle one is restarted once.
+    let probe_home = home.to_path_buf();
+    let probe_host = std::sync::Arc::clone(&host);
+    let probe_actor = actor.clone();
+    let probe_seen = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let probe_stuck: Option<shprd_server::StuckProbe> = (!record_only()).then(|| {
+        std::sync::Arc::new(
+            move |repo: &Path, task: &str, attempt: u32, reviewer: &str| {
+                let ctx = Ctx::new(repo.to_path_buf(), probe_actor.clone(), false, true);
+                crate::cmd::review::probe_stuck(
+                    &*probe_host,
+                    &ctx,
+                    &probe_home,
+                    (task, attempt, reviewer),
+                    &probe_seen,
+                )
+            },
+        ) as shprd_server::StuckProbe
+    });
     // A landing closes the task's whole space, for the same reason and through
     // the same one path `shprd agent integrate` uses: the worker and the
     // reviewer are tabs of it, so one close takes both, and a landed task cannot
@@ -306,6 +326,7 @@ pub(crate) fn worker_with_hub(
         review,
         close_reviewer,
         switch_reviewers,
+        probe_stuck,
         close_worker,
         sweep_asks,
         actor,

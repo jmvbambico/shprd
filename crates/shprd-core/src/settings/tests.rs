@@ -1568,10 +1568,10 @@ fn sounds_enabled_is_written_into_the_sounds_table() {
 }
 
 #[test]
-fn the_disk_floor_defaults_to_three_gigabytes_and_zero_turns_it_off() {
+fn the_disk_floor_defaults_to_fifteen_gigabytes_and_zero_turns_it_off() {
     let resolved = resolve(&File::default(), &Request::default());
-    assert_eq!(resolved.tasks().min_free_gb, 3);
-    assert_eq!(DEFAULT_MIN_FREE_GB, 3);
+    assert_eq!(resolved.tasks().min_free_gb, 15);
+    assert_eq!(DEFAULT_MIN_FREE_GB, 15);
     let off = resolve(&you("[tasks]\nmin_free_gb = 0\n"), &Request::default());
     assert_eq!(off.tasks().min_free_gb, 0);
 }

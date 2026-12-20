@@ -556,7 +556,7 @@ pub enum TaskKey {
 }
 
 /// The free gigabytes `tasks.min_free_gb` keeps when nothing sets it.
-pub const DEFAULT_MIN_FREE_GB: u32 = 3;
+pub const DEFAULT_MIN_FREE_GB: u32 = 15;
 
 /// Every `tasks.*` key, in the order a settings UI lists them.
 pub const TASK_KEYS: [TaskKey; 24] = [

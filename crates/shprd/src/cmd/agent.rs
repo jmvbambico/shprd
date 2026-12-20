@@ -872,25 +872,30 @@ fn run_engine_checks(
             args.task
         )));
     };
-    let ran: Vec<CheckReport> = commands
-        .iter()
-        .map(|command| {
-            let run = shprd_git::gate::run_gate(
-                &worktree,
-                std::slice::from_ref(command),
-                std::time::Duration::from_secs(CHECK_STEP_SECS),
-                &[],
-            );
-            let step = run.steps.into_iter().next();
-            CheckReport {
-                gate: String::from("check"),
-                command: command.clone(),
-                exit_code: step.as_ref().and_then(|step| step.exit_code),
-                output_tail: step.map(|step| step.output_tail).unwrap_or_default(),
-                pre_existing: None,
-            }
-        })
-        .collect();
+    let run_all = || -> Vec<CheckReport> {
+        commands
+            .iter()
+            .map(|command| {
+                let run = shprd_git::gate::run_gate(
+                    &worktree,
+                    std::slice::from_ref(command),
+                    std::time::Duration::from_secs(CHECK_STEP_SECS),
+                    &[],
+                );
+                let step = run.steps.into_iter().next();
+                CheckReport {
+                    gate: String::from("check"),
+                    command: command.clone(),
+                    exit_code: step.as_ref().and_then(|step| step.exit_code),
+                    output_tail: step.map(|step| step.output_tail).unwrap_or_default(),
+                    pre_existing: None,
+                }
+            })
+            .collect()
+    };
+    // A check that fails because the disk is full is not the code's fault: wait
+    // for space and run them again rather than send the worker back for it.
+    let ran = run_checks_retrying(run_all, || wait_for_disk_space(ctx, home, &worktree));
     let ran = relativize_checks(ran, &worktree);
     let ran = match state {
         Some(state) => label_pre_existing(&state.gate_baselines, ran),
@@ -937,6 +942,52 @@ fn run_engine_checks(
         progress: None,
     });
     Err(CliError::Invalid(anyhow!(text)))
+}
+
+/// How many times checks that ran out of disk are run again.
+const NO_SPACE_RETRIES: u32 = 3;
+
+/// Runs `run_all`; while a failing check says the disk was full and `wait`
+/// reports that space is back, runs it again (at most [`NO_SPACE_RETRIES`]
+/// times). Returns the last run.
+fn run_checks_retrying(
+    run_all: impl Fn() -> Vec<CheckReport>,
+    wait: impl Fn() -> bool,
+) -> Vec<CheckReport> {
+    let mut ran = run_all();
+    for _ in 0..NO_SPACE_RETRIES {
+        let out_of_space = ran.iter().any(|check| {
+            check.exit_code != Some(0) && shprd_server::disk::is_no_space(&check.output_tail)
+        });
+        if !out_of_space || !wait() {
+            break;
+        }
+        ran = run_all();
+    }
+    ran
+}
+
+/// Waits (up to half an hour) for the disk holding the worktree root to be back
+/// above `tasks.min_free_gb`.
+fn wait_for_disk_space(ctx: &Ctx, home: Option<&Path>, worktree: &Path) -> bool {
+    let home = match home {
+        Some(home) => home.to_path_buf(),
+        None => match crate::ctx::resolve_home(None) {
+            Ok(home) => home,
+            Err(_) => return false,
+        },
+    };
+    let floor_gb = shprd_core::settings::Loaded::read(&home, Some(&ctx.root))
+        .map(|loaded| loaded.resolve(None).tasks().min_free_gb)
+        .unwrap_or(0);
+    shprd_server::disk::wait_for_space(
+        &shprd_server::disk::df_free_space(),
+        worktree,
+        floor_gb.max(1),
+        std::time::Duration::from_secs(1800),
+        std::time::Duration::from_secs(15),
+        &std::thread::sleep,
+    )
 }
 
 /// Strips the worker's checkout folder from each failing check's output, so its
@@ -1402,6 +1453,55 @@ mod tests {
         Actor, NoteSend, acts_as_orchestrator, deliver_notes_with, has_unrecorded_work,
         overlap_warning, parse_check, scope_warnings,
     };
+
+    /// Checks that ran out of disk are run again once space is back, and a
+    /// check that fails for a code reason is never run again.
+    #[test]
+    fn checks_that_ran_out_of_disk_are_retried_after_space_returns() {
+        use super::{CheckReport, run_checks_retrying};
+        use std::cell::Cell;
+        let report = |exit: i32, tail: &str| CheckReport {
+            gate: String::from("check"),
+            command: String::from("cargo test"),
+            exit_code: Some(exit),
+            output_tail: tail.to_string(),
+            pre_existing: None,
+        };
+        let runs = Cell::new(0);
+        let ran = run_checks_retrying(
+            || {
+                runs.set(runs.get() + 1);
+                if runs.get() == 1 {
+                    vec![report(1, "error: No space left on device (os error 28)")]
+                } else {
+                    vec![report(0, "")]
+                }
+            },
+            || true,
+        );
+        assert_eq!(runs.get(), 2);
+        assert_eq!(ran[0].exit_code, Some(0));
+        let runs = Cell::new(0);
+        let ran = run_checks_retrying(
+            || {
+                runs.set(runs.get() + 1);
+                vec![report(101, "assertion failed")]
+            },
+            || true,
+        );
+        assert_eq!(runs.get(), 1, "a code failure is not retried");
+        assert_eq!(ran[0].exit_code, Some(101));
+        // Space that never comes back leaves the failure as it was.
+        let runs = Cell::new(0);
+        run_checks_retrying(
+            || {
+                runs.set(runs.get() + 1);
+                vec![report(1, "No space left on device")]
+            },
+            || false,
+        );
+        assert_eq!(runs.get(), 1);
+    }
 
     /// SHP-3: the coordinator (an agent with no task) acts as the orchestrator
     /// for spawn; a worker (it has a task) and a verb outside the coordinator's

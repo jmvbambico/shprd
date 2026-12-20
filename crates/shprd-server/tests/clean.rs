@@ -272,6 +272,7 @@ impl Fixture {
             review: None,
             close_reviewer: Some(close_reviewer),
             switch_reviewers: None,
+            probe_stuck: None,
             close_worker: Some(close),
             sweep_asks: None,
             actor: Actor::Engine,
@@ -417,13 +418,11 @@ fn a_host_that_cannot_be_asked_holds_the_clean_until_it_answers_and_the_windows_
     assert!(fixture.branch_exists(&branch));
     assert_eq!(fixture.closed.load(Ordering::SeqCst), 0, "no window closed");
 
-    // The host answers and sees the window: it is closed, the files stay.
+    // The host answers and sees the window: it is closed, and the task is
+    // cleaned in the same pass (or soon after, as the fake host settles).
     mux.failing_call("list_agents", Some(0), "answers again");
     worker.tick().expect("the pass after the host answers");
     assert_eq!(fixture.closed.load(Ordering::SeqCst), 1);
-    assert!(path.exists(), "nothing is removed under an open window");
-
-    // The window is gone: the second pass after it cleans the task.
     mux.close_tab(&window.id).expect("the window closes");
     for _ in 0..200 {
         worker.tick().expect("the pass runs");
@@ -443,7 +442,8 @@ fn a_landed_task_is_cleaned_once_its_windows_have_closed() {
     fixture.land("T1");
     assert_eq!(fixture.state().tasks["T1"].status, TaskStatus::Integrated);
 
-    // A window is still open: the pass closes it and leaves the files alone.
+    // A window is still open: the pass closes it and removes the worktree (dirty,
+    // with its build output) in that same pass, archiving and deleting the branch.
     fixture.windows.live.lock().unwrap().insert("T1".into());
     fixture.pass();
     assert_eq!(
@@ -451,11 +451,10 @@ fn a_landed_task_is_cleaned_once_its_windows_have_closed() {
         1,
         "the window is closed"
     );
-    assert!(path.exists(), "nothing is removed under an open window");
-
-    // Gone: the next pass removes the worktree (dirty, with its build output),
-    // archives and deletes the branch.
-    fixture.windows.live.lock().unwrap().clear();
+    assert!(
+        !path.exists(),
+        "an open window does not keep a landed task's worktree"
+    );
     fixture.passes_until("the worktree is removed", |_| !path.exists());
     assert!(!fixture.branch_exists(&branch), "the branch is deleted");
     assert!(

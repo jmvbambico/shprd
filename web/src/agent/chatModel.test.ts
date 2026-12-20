@@ -4,7 +4,7 @@ import type { ChatDto } from "../gen";
 import { ask, snapshot } from "../tasks/fixtures";
 import { cards } from "../tasks/asks";
 import { scrollDown } from "./chatModel";
-import { COORDINATOR, FOLD, KEEP, attachmentName, empty, fold, folding, normalize, outgoing, timeline, toolLine, when } from "./chatModel";
+import { COORDINATOR, FOLD, plainText, KEEP, attachmentName, empty, fold, folding, normalize, outgoing, timeline, toolLine, when } from "./chatModel";
 
 function page(over: Partial<ChatDto> = {}): ChatDto {
   return {
@@ -244,5 +244,28 @@ describe("a window that does not fill the scroller", () => {
   it("stops at the start of the record", () => {
     expect(fillStep(newestWindow(), 30, null, short)).toBeNull();
     expect(fillStep(newestWindow(), 30, "", short)).toBeNull();
+  });
+});
+
+describe("a message sent mid-turn", () => {
+  it("shows by its send time, none lost or doubled, and stays put as the turn streams in", () => {
+    const at = (text: string, at_ms: number | null, role = "assistant") => ({ role, text, tools: [], at_ms, attachments: [] });
+    let chat = fold(null, page({ messages: [at("step", 100), at("later reply", 300), at("news", null, "news")], cursor: "c1" }));
+    chat = fold(chat, page({ messages: [at("also this", 200, "user")], cursor: "c2" }));
+    const order = () => timeline(chat).flatMap((r) => (r.kind === "message" ? [r.message.text] : []));
+    expect(order()).toEqual(["step", "also this", "later reply", "news"]);
+    chat = fold(chat, page({ messages: [at("newest", 400)], cursor: "c3" }));
+    expect(order()).toEqual(["step", "also this", "later reply", "news", "newest"]);
+  });
+});
+
+describe("plainText", () => {
+  it("keeps snake_case, file names and globs", () => {
+    expect(plainText("edit my_file_name.rs and snake_case_word")).toBe("edit my_file_name.rs and snake_case_word");
+    expect(plainText("match *.rs and *.ts files")).toBe("match *.rs and *.ts files");
+  });
+  it("still drops real emphasis", () => {
+    expect(plainText("a *bold* and _it_ and **strong** and __also__ word")).toBe("a bold and it and strong and also word");
+    expect(plainText("`my_file.rs` is *new*")).toBe("my_file.rs is new");
   });
 });

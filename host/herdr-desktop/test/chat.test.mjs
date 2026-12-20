@@ -411,6 +411,22 @@ function waiting(over = {}) {
   return { id: "ask:T1:a1", from: "ask", task: "T1", ask: "a1", at: null, ...over };
 }
 
+test("a message sent mid-turn shows by its send time, none lost or doubled, and stays put as the turn streams in", () => {
+  const reply = { role: "assistant", text: "later reply", at_ms: 300 };
+  const first = { role: "assistant", text: "step", tools: [{ name: "Bash", summary: "ls" }], at_ms: 100 };
+  const sent = { role: "user", text: "also this", at_ms: 200 };
+  const undated = { role: "news", text: "news", at_ms: null };
+  let chat = fold(empty("T1"), page({ space: "T1", messages: [first, reply, undated], cursor: "c1" }));
+  chat = fold(chat, page({ space: "T1", messages: [sent], cursor: "c2" }));
+  const order = (c) => timeline(c).filter((r) => r.kind === "message").map((r) => r.message.text);
+  assert.deepEqual(order(chat), ["step", "also this", "later reply", "news"]);
+  const times = timeline(chat).filter((r) => r.kind === "message" && r.message.at_ms !== null).map((r) => r.message.at_ms);
+  assert.deepEqual(times, [...times].sort((a, b) => a - b));
+  assert.equal(timeline(chat).filter((r) => r.kind === "tools").length, 1);
+  chat = fold(chat, page({ space: "T1", messages: [{ role: "assistant", text: "newest", at_ms: 400 }], cursor: "c3" }));
+  assert.deepEqual(order(chat), ["step", "also this", "later reply", "news", "newest"]);
+});
+
 test("the timeline puts waiting cards among the messages by time, and the rest last", () => {
   const chat = fold(
     empty("T1"),
@@ -1728,7 +1744,7 @@ const tools = (id, n = 1) => ({ id, role: "agent", kind: "tools", text: "", call
 test("SHP-303: a five-reply turn with tool rows and pauses stays at the end after every reply", () => {
   const { view, spot, frame } = follower();
   for (let n = 1; n <= 5; n += 1) {
-    view.chat = fold(view.chat, page({ messages: many(1, 900 + n * 10) }));
+    view.chat = fold(view.chat, page({ messages: many(1, 1000 * n) }));
     spot.content += 700; // the reply laid out tall
     const { scrolled } = frame();
     assert.ok(scrolled, `reply ${n} is scrolled to`);
@@ -1740,7 +1756,7 @@ test("SHP-303: a five-reply turn with tool rows and pauses stays at the end afte
     assert.equal(view.following, true, `still following after reply ${n} was measured`);
     assert.equal(atBottom({ y: spot.y, view: spot.view, content: spot.content }), true, `reply ${n}'s end is in view`);
     // The tool row, then the pause with the working footer changing the view's height.
-    view.chat = fold(view.chat, page({ messages: many(1, 950 + n) }));
+    view.chat = fold(view.chat, page({ messages: many(1, 1000 * n + 50) }));
     spot.content += 60;
     frame();
     spot.view -= 24;
@@ -2250,4 +2266,30 @@ test("SHP-20: the coordinator's chat switches to its terminal whatever the tab i
   const t = paneChat({ pane: { pane: "p5", mod: CHAT_MOD, tab: "tbT" }, terminals: worker, spaces: task });
   assert.equal(t.agent, "tw");
   assert.equal(t.taskTab, true);
+});
+
+test("plain text keeps snake_case, file names and globs, and drops real emphasis", async () => {
+  const { plainText } = await import("../mods/lib/chat.js");
+  assert.equal(plainText("edit my_file_name.rs and snake_case_word"), "edit my_file_name.rs and snake_case_word");
+  assert.equal(plainText("match *.rs and *.ts files"), "match *.rs and *.ts files");
+  assert.equal(plainText("a *bold* and _it_ and **strong** and __also__ word"), "a bold and it and strong and also word");
+  assert.equal(plainText("`my_file.rs` is *new*"), "my_file.rs is new");
+});
+
+test("a quote is plain text, clipped to two whole lines ending in an ellipsis", async () => {
+  const { plainText, excerptOf, clipLines, splitQuote } = await import("../mods/lib/chat.js");
+  assert.equal(plainText("**Changed now:**\n- **Review rounds**"), "Changed now: Review rounds");
+  assert.equal(plainText("before\n---\nafter"), "before after");
+  assert.equal(plainText("a\n***\n___\n- - -\nb"), "a b");
+  assert.equal(
+    excerptOf("**Changed now:**\n\n- **Review rounds**\n- `code` [a link](http://x)\n\n# Head\n\n| a | b |\n|---|---|\n| 1 | 2 |"),
+    "Changed now: Review rounds code a link Head a b 1 2",
+  );
+  assert.equal(splitQuote("> the coordinator: **Changed now:** - **Review rounds**\n\nok").quote.excerpt, "Changed now: Review rounds");
+  assert.deepEqual(clipLines("short words", 20), ["short words"]);
+  const clipped = clipLines("one two three four five six seven eight nine ten", 14);
+  assert.equal(clipped.length, 2);
+  assert.ok(clipped[1].endsWith("…") && clipped.every((l) => l.length <= 14), JSON.stringify(clipped));
+  assert.equal(clipped[0], "one two three");
+  assert.deepEqual(clipLines("a b c d", 10, 2), ["a b c d"]);
 });
