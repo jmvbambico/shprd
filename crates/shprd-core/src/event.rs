@@ -493,9 +493,15 @@ pub struct GateStep {
     pub exit_code: Option<i32>,
     /// How long it took, in milliseconds.
     pub duration_ms: u64,
-    /// The last lines it printed, capped at [`GATE_OUTPUT_TAIL_CHARS`].
+    /// Why it stopped (a time limit, a signal, an exit status), then every
+    /// failing test's block and the last lines it printed, capped at
+    /// [`GATE_DIGEST_CHARS`].
     pub output_tail: String,
 }
+
+/// How many characters of a failed gate step's digest the event keeps: room for
+/// the stop reason, every failing test's block and the last lines.
+pub const GATE_DIGEST_CHARS: usize = 16_000;
 
 /// How many characters of a gate step's output the event keeps.
 ///

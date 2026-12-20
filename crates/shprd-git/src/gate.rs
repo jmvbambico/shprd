@@ -16,7 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use shprd_core::baseline::{BaselineEntry, fingerprint, relativize};
-use shprd_core::event::{GATE_OUTPUT_TAIL_CHARS, GateStep};
+use shprd_core::event::{GATE_DIGEST_CHARS, GATE_OUTPUT_TAIL_CHARS, GateStep};
 use shprd_core::spawn;
 
 /// The shell every gate command runs in.
@@ -28,8 +28,176 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// How many lines of a step's output are kept.
 const TAIL_LINES: usize = 40;
 
-/// How many bytes of a step's capture file are read back.
-const TAIL_BYTES: u64 = 64 * 1024;
+/// How many bytes of a step's capture file are read back: enough for a whole
+/// workspace test run, so a failure printed early is still found.
+const TAIL_BYTES: u64 = 8 * 1024 * 1024;
+
+/// How many lines of one `---- test stdout ----` block a digest keeps.
+const BLOCK_LINES: usize = 40;
+
+/// What a failed gate step's output starts with when a time limit stopped it,
+/// so a caller can tell a timeout from a failing test.
+pub const TIMED_OUT_PREFIX: &str = "Stopped: ";
+
+/// Why a step ended the way it did, when it did not simply pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// It ran past the time limit and was killed.
+    TimedOut(Duration),
+    /// A signal ended it (unix), or its status could not be read.
+    Signal(i32),
+    /// It exited with a non-zero code.
+    Exit(i32),
+    /// Its status could not be read.
+    Unknown,
+}
+
+/// The plain words for a signal number.
+fn signal_words(signal: i32) -> String {
+    let name = match signal {
+        1 => "hangup (SIGHUP)",
+        2 => "interrupt (SIGINT)",
+        6 => "abort (SIGABRT)",
+        9 => {
+            "kill (SIGKILL), which the system does when it runs out of memory or a person stops it"
+        }
+        11 => "crash (SIGSEGV)",
+        15 => "terminate (SIGTERM)",
+        24 => "CPU time limit (SIGXCPU)",
+        _ => return format!("signal {signal}"),
+    };
+    format!("signal {signal}, {name}")
+}
+
+/// One sentence saying why a step stopped, for the head of its output.
+fn stop_words(stop: Stop) -> String {
+    match stop {
+        Stop::TimedOut(limit) => {
+            let secs = limit.as_secs();
+            let span = if secs >= 120 && secs % 60 == 0 {
+                format!("{} minutes", secs / 60)
+            } else {
+                format!("{secs} seconds")
+            };
+            format!(
+                "{TIMED_OUT_PREFIX}it ran past the time limit of {span} and was killed, so the output below is cut where it was."
+            )
+        }
+        Stop::Signal(signal) => format!(
+            "Stopped: it was ended by {}, so the output below is cut where it was.",
+            signal_words(signal)
+        ),
+        Stop::Exit(code) => format!("It exited with status {code}."),
+        Stop::Unknown => String::from("Stopped: its exit status could not be read."),
+    }
+}
+
+/// Whether output says a disk filled up.
+pub fn out_of_space(output: &str) -> bool {
+    let lower = output.to_lowercase();
+    lower.contains("no space left on device") || lower.contains("os error 28")
+}
+
+/// A failed step's output as a finding keeps it: one line on why it stopped,
+/// every failing test's block, every `panicked at`, `error[...]` and
+/// `failures:` list, and the last lines, in the order they were printed.
+///
+/// The head of a run is where a failure usually sits and the tail is where a
+/// killed run stopped; a plain tail keeps only the second.
+fn digest(text: &str, stop: Option<Stop>) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut header = stop.map(stop_words).unwrap_or_default();
+    if out_of_space(text) {
+        if !header.is_empty() {
+            header.push('\n');
+        }
+        header.push_str("The disk ran out of space (No space left on device).");
+    }
+    let tail_from = lines.len().saturating_sub(TAIL_LINES);
+    let mut keep = vec![false; lines.len()];
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("---- ") && trimmed.trim_end().ends_with(" ----") {
+            let mut end = index + 1;
+            while end < lines.len()
+                && end - index < BLOCK_LINES
+                && !lines[end].starts_with("---- ")
+                && lines[end] != "failures:"
+                && !lines[end].starts_with("test result:")
+            {
+                end += 1;
+            }
+            for flag in &mut keep[index..end] {
+                *flag = true;
+            }
+            index = end;
+            continue;
+        }
+        if trimmed == "failures:" {
+            let mut end = index + 1;
+            while end < lines.len() && !lines[end].trim().is_empty() {
+                end += 1;
+            }
+            for flag in &mut keep[index..end] {
+                *flag = true;
+            }
+            index = end;
+            continue;
+        }
+        if line.contains("panicked at")
+            || trimmed.starts_with("error[")
+            || trimmed.starts_with("error:")
+            || trimmed.starts_with("test result: FAILED")
+            || trimmed.ends_with("FAILED")
+        {
+            keep[index] = true;
+        }
+        index += 1;
+    }
+    let mut important = String::new();
+    let mut gap = false;
+    for (at, line) in lines[..tail_from].iter().enumerate() {
+        if keep[at] {
+            if gap {
+                important.push_str("...\n");
+                gap = false;
+            }
+            important.push_str(line);
+            important.push('\n');
+        } else if !important.is_empty() {
+            gap = true;
+        }
+    }
+    let mut tail = lines[tail_from..].join("\n");
+    let tail_chars = tail.chars().count();
+    if tail_chars > GATE_OUTPUT_TAIL_CHARS {
+        tail = tail
+            .chars()
+            .skip(tail_chars - GATE_OUTPUT_TAIL_CHARS)
+            .collect();
+    }
+    let mut out = header;
+    if !important.is_empty() {
+        let used = out.chars().count() + tail.chars().count() + 8;
+        let budget = GATE_DIGEST_CHARS.saturating_sub(used);
+        if important.chars().count() > budget {
+            important = important.chars().take(budget).collect::<String>() + "\n(cut)\n";
+        }
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&important);
+        if gap || tail_from > 0 {
+            out.push_str("...\n");
+        }
+    } else if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str(&tail);
+    out
+}
 
 /// What running a gate's commands produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,23 +328,30 @@ fn run_step(
         }
     };
     let deadline = started + timeout;
-    let exit_code = loop {
+    let (exit_code, stop) = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status.code(),
+            Ok(Some(status)) => {
+                break match (status.code(), signal_of(&status)) {
+                    (Some(0), _) => (Some(0), None),
+                    (Some(code), _) => (Some(code), Some(Stop::Exit(code))),
+                    (None, Some(signal)) => (None, Some(Stop::Signal(signal))),
+                    (None, None) => (None, Some(Stop::Unknown)),
+                };
+            }
             Ok(None) => {}
             Err(_) => {
                 kill(&mut child);
-                break None;
+                break (None, Some(Stop::Unknown));
             }
         }
         if Instant::now() >= deadline {
             kill(&mut child);
-            break None;
+            break (None, Some(Stop::TimedOut(timeout)));
         }
         thread::sleep(POLL_INTERVAL);
     };
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let output_tail = capture.tail();
+    let output_tail = capture.tail(stop);
     GateStep {
         command: command.to_string(),
         exit_code,
@@ -241,17 +416,21 @@ impl Capture {
     ///
     /// The file is read, never waited on, so a grandchild that inherited the
     /// descriptor and stays alive cannot hold the gate open.
-    fn tail(&self) -> String {
+    fn tail(&self, stop: Option<Stop>) -> String {
         let Some(path) = &self.path else {
-            return String::new();
+            return stop.map(stop_words).unwrap_or_default();
         };
         let text = read_back(path);
         let _ = remove_file(path);
-        text
+        match stop {
+            // A passing step keeps the plain tail; only a failure is digested.
+            None => tail_lines(&text),
+            Some(_) => digest(&text, stop),
+        }
     }
 }
 
-/// Reads the tail of `path` back as text, without following a file that grew.
+/// Reads the last bytes of `path` back as text, without following a file that grew.
 fn read_back(path: &Path) -> String {
     let Ok(mut file) = File::open(path) else {
         return String::new();
@@ -264,8 +443,20 @@ fn read_back(path: &Path) -> String {
     if file.read_to_end(&mut buf).is_err() {
         return String::new();
     }
-    let text = String::from_utf8_lossy(&buf).to_string();
-    tail_lines(&text)
+    String::from_utf8_lossy(&buf).to_string()
+}
+
+/// The signal that ended a process, when one did.
+#[cfg(unix)]
+fn signal_of(status: &std::process::ExitStatus) -> Option<i32> {
+    use std::os::unix::process::ExitStatusExt as _;
+    status.signal()
+}
+
+/// The signal that ended a process: none off unix.
+#[cfg(not(unix))]
+fn signal_of(_status: &std::process::ExitStatus) -> Option<i32> {
+    None
 }
 
 /// The last [`TAIL_LINES`] lines of `text`, capped at [`GATE_OUTPUT_TAIL_CHARS`].
@@ -484,5 +675,125 @@ mod tests {
         let huge = "x".repeat(10_000);
         let tail = tail_lines(&huge);
         assert_eq!(tail.chars().count(), GATE_OUTPUT_TAIL_CHARS);
+    }
+
+    /// A failing run's output with its blocks early and a long quiet tail.
+    fn failing_run_output() -> String {
+        let mut text = String::from(
+            "running 2 tests\ntest a_good ... ok\ntest a_bad ... FAILED\n\nfailures:\n\n",
+        );
+        text.push_str("---- a_bad stdout ----\nthread 'a_bad' panicked at src/lib.rs:9:5:\nassertion failed: left == right\n\nfailures:\n    a_bad\n\n");
+        text.push_str("test result: FAILED. 1 passed; 1 failed\n");
+        for n in 0..200 {
+            text.push_str(&format!("   Compiling filler-{n}\n"));
+        }
+        text
+    }
+
+    #[test]
+    fn a_failing_test_keeps_its_block_its_panic_and_the_exit_status() {
+        let dir = worktree();
+        if let Err(err) = std::fs::write(dir.path().join("out.txt"), failing_run_output()) {
+            panic!("write failed: {err}");
+        }
+        let run = run_gate(
+            dir.path(),
+            &commands(&["cat out.txt; exit 101"]),
+            Duration::from_secs(10),
+            &[],
+        );
+        let step = &run.steps[0];
+        assert_eq!(step.exit_code, Some(101));
+        let tail = &step.output_tail;
+        assert!(tail.starts_with("It exited with status 101."), "{tail}");
+        assert!(tail.contains("---- a_bad stdout ----"), "{tail}");
+        assert!(tail.contains("panicked at src/lib.rs:9:5"), "{tail}");
+        assert!(tail.contains("    a_bad"), "{tail}");
+        assert!(tail.contains("filler-199"), "the tail stays: {tail}");
+        assert!(
+            !tail.contains("filler-5\n"),
+            "the quiet middle goes: {tail}"
+        );
+        assert!(tail.chars().count() <= GATE_DIGEST_CHARS);
+    }
+
+    #[test]
+    fn a_killed_run_says_which_signal_ended_it() {
+        let dir = worktree();
+        let run = run_gate(
+            dir.path(),
+            &commands(&["echo half a run; kill -9 $$"]),
+            Duration::from_secs(10),
+            &[],
+        );
+        let step = &run.steps[0];
+        assert_eq!(step.exit_code, None);
+        assert!(
+            step.output_tail.contains("signal 9"),
+            "{}",
+            step.output_tail
+        );
+        assert!(step.output_tail.contains("SIGKILL"), "{}", step.output_tail);
+        assert!(
+            step.output_tail.contains("half a run"),
+            "{}",
+            step.output_tail
+        );
+    }
+
+    #[test]
+    fn a_timed_out_run_names_the_limit_and_keeps_what_it_printed() {
+        let dir = worktree();
+        let run = run_gate(
+            dir.path(),
+            &commands(&["echo running 9 tests; sleep 5"]),
+            Duration::from_secs(1),
+            &[],
+        );
+        let step = &run.steps[0];
+        assert_eq!(step.exit_code, None);
+        assert!(
+            step.output_tail.starts_with(TIMED_OUT_PREFIX),
+            "{}",
+            step.output_tail
+        );
+        assert!(
+            step.output_tail.contains("time limit of 1 seconds"),
+            "{}",
+            step.output_tail
+        );
+        assert!(
+            step.output_tail.contains("running 9 tests"),
+            "{}",
+            step.output_tail
+        );
+    }
+
+    #[test]
+    fn a_full_disk_is_said_in_plain_words() {
+        let dir = worktree();
+        let run = run_gate(
+            dir.path(),
+            &commands(&["echo 'write failed: No space left on device'; exit 1"]),
+            Duration::from_secs(10),
+            &[],
+        );
+        assert!(
+            run.steps[0].output_tail.contains("disk ran out of space"),
+            "{}",
+            run.steps[0].output_tail
+        );
+    }
+
+    #[test]
+    fn a_passing_step_keeps_the_plain_tail() {
+        let dir = worktree();
+        let run = run_gate(
+            dir.path(),
+            &commands(&["echo fine"]),
+            Duration::from_secs(10),
+            &[],
+        );
+        assert_eq!(run.steps[0].output_tail, "fine");
     }
 }

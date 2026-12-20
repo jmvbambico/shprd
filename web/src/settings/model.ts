@@ -483,6 +483,7 @@ export const RANGE: Record<string, [number, number]> = {
   "tasks.max_running": [1, 10],
   "tasks.archive_after": [0, 3650],
   "tasks.min_free_gb": [0, 100000],
+  "tasks.check_timeout_mins": [0, 10080],
 };
 
 /** What kind of control one workflow row takes. */
@@ -612,6 +613,15 @@ export const WORKFLOW: WorkflowSpec[] = [
     about: "No new worker starts while the disk has less free space than this; Off never holds.",
     kind: "number",
     unit: "GB",
+    zero: "Off",
+  },
+  {
+    key: "tasks.check_timeout_mins",
+    title: "Landing check time limit",
+    about:
+      "A check run after a task is brought up to date is stopped after this long; Off never stops it. Raise it for a big workspace built cold.",
+    kind: "number",
+    unit: "min",
     zero: "Off",
   },
   {
