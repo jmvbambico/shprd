@@ -11,4 +11,9 @@ reviewer: string,
 /**
  * True when the reviewer shares the author's vendor.
  */
-degraded: boolean, };
+degraded: boolean, 
+/**
+ * True when the reviewer's model cannot read images, so no reviewer saw
+ * the screenshots the worker named and the person checks them at Accept.
+ */
+screenshots_unseen: boolean, };

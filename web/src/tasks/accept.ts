@@ -31,6 +31,7 @@ export const WORDS = {
   changes: "Changes",
   checks: "Checks",
   proof: "Proof",
+  screenshotsUnseen: "No reviewer saw these screenshots: look at them yourself before you accept.",
   review: "Review",
   details: "Details",
   noChanges: "Nothing changed on its branch yet.",
@@ -186,6 +187,13 @@ export function proofs(task: TaskDto | null): ProofRow[] {
     name: path.split("/").filter((part) => part !== "").pop() ?? path,
     path,
   }));
+}
+
+/** The line Accept shows when no reviewer could read the screenshots; null otherwise. */
+export function screenshotsUnseenLine(task: TaskDto | null): string | null {
+  const reviews = attempt(task)?.reviews ?? [];
+  const last = reviews[reviews.length - 1];
+  return last?.screenshots_unseen ? WORDS.screenshotsUnseen : null;
 }
 
 /** One finding row. */

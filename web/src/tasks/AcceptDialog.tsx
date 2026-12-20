@@ -29,6 +29,7 @@ import {
   protectedLine,
   checks,
   proofs,
+  screenshotsUnseenLine,
   commitRows,
   findings,
   reviewLine,
@@ -244,6 +245,7 @@ export function AcceptDialog({
   const listed = changeRows(changes);
   const checked = checks(task);
   const proved = proofs(task);
+  const unseen = screenshotsUnseenLine(task);
   const review = reviewLine(task);
   const found = findings(task);
   const sheet = device === "phone";
@@ -366,6 +368,11 @@ export function AcceptDialog({
                       </li>
                     ))}
                   </ul>
+                  {unseen !== null ? (
+                    <p className="accept-review amber" data-testid="accept-screenshots-unseen">
+                      {unseen}
+                    </p>
+                  ) : null}
                 </Section>
               ) : null}
 
