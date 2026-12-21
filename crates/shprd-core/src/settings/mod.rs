@@ -551,6 +551,8 @@ pub enum TaskKey {
     FreeBuild,
     /// Free gigabytes the worktree root's disk must keep before a worker starts; `0` never holds.
     MinFreeGb,
+    /// Minutes one landing check (a command run after bringing a task up to date) may run before it is stopped; `0` never stops it.
+    CheckTimeoutMins,
     /// The `gh` account every forge call uses; empty uses whichever is active.
     GhUser,
     /// The three-letter prefix of auto-assigned task ids; empty derives it from the repository's name.
@@ -559,6 +561,10 @@ pub enum TaskKey {
 
 /// The free gigabytes `tasks.min_free_gb` keeps when nothing sets it.
 pub const DEFAULT_MIN_FREE_GB: u32 = 15;
+
+/// The minutes `tasks.check_timeout_mins` allows one landing check when nothing
+/// sets it: a cold build of a large workspace under load can take most of an hour.
+pub const DEFAULT_CHECK_TIMEOUT_MINS: u32 = 60;
 
 /// Every `tasks.*` key, in the order a settings UI lists them.
 pub const TASK_KEYS: [TaskKey; 25] = [
@@ -585,6 +591,7 @@ pub const TASK_KEYS: [TaskKey; 25] = [
     TaskKey::AutoClean,
     TaskKey::FreeBuild,
     TaskKey::MinFreeGb,
+    TaskKey::CheckTimeoutMins,
     TaskKey::GhUser,
     TaskKey::IdPrefix,
 ];
@@ -616,6 +623,7 @@ impl TaskKey {
             Self::AutoClean => "auto_clean",
             Self::FreeBuild => "free_build",
             Self::MinFreeGb => "min_free_gb",
+            Self::CheckTimeoutMins => "check_timeout_mins",
             Self::GhUser => "gh_user",
             Self::IdPrefix => "id_prefix",
         }
@@ -645,6 +653,7 @@ impl TaskKey {
             Self::TickSecs => Some((1, 3600)),
             Self::NewsSettleSecs => Some((0, 3600)),
             Self::MinFreeGb => Some((0, 100_000)),
+            Self::CheckTimeoutMins => Some((0, 10_080)),
             _ => None,
         }
     }
@@ -828,7 +837,8 @@ impl Key {
                 | TaskKey::ArchiveAfter
                 | TaskKey::TickSecs
                 | TaskKey::NewsSettleSecs
-                | TaskKey::MinFreeGb => Kind::Number,
+                | TaskKey::MinFreeGb
+                | TaskKey::CheckTimeoutMins => Kind::Number,
                 _ => Kind::Text,
             },
             Self::GraphDagr => Kind::Text,
@@ -1709,6 +1719,10 @@ pub fn builtin() -> Layer {
         Key::Task(TaskKey::MinFreeGb),
         Value::Number(i64::from(DEFAULT_MIN_FREE_GB)),
     );
+    layer.set(
+        Key::Task(TaskKey::CheckTimeoutMins),
+        Value::Number(i64::from(DEFAULT_CHECK_TIMEOUT_MINS)),
+    );
     layer.set(Key::Task(TaskKey::Base), Value::Text(String::new()));
     layer.set(Key::Task(TaskKey::GhUser), Value::Text(String::new()));
     layer.set(Key::Task(TaskKey::IdPrefix), Value::Text(String::new()));
@@ -2267,6 +2281,8 @@ pub struct Tasks {
     pub free_build: bool,
     /// Free gigabytes the worktree root's disk must keep before a worker starts; `0` never holds.
     pub min_free_gb: u32,
+    /// Minutes one landing check may run before it is stopped; `0` never stops it.
+    pub check_timeout_mins: u32,
     /// The branch new tasks start from and merge into.
     pub base: String,
     /// The `gh` account pinned for forge calls; empty means the active one.
@@ -2509,6 +2525,7 @@ impl Resolved {
             auto_clean: self.on(TaskKey::AutoClean, true),
             free_build: self.on(TaskKey::FreeBuild, true),
             min_free_gb: self.count(TaskKey::MinFreeGb, DEFAULT_MIN_FREE_GB),
+            check_timeout_mins: self.count(TaskKey::CheckTimeoutMins, DEFAULT_CHECK_TIMEOUT_MINS),
             base: self.text(TaskKey::Base).unwrap_or_default().to_owned(),
             gh_user: self
                 .text(TaskKey::GhUser)

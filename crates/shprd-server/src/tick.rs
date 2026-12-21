@@ -679,6 +679,38 @@ struct Update<'a> {
     branch: &'a str,
     base_name: &'a str,
     base_ref: &'a str,
+    /// How long one landing check may run (`tasks.check_timeout_mins`); a limit of
+    /// zero minutes is no limit.
+    check_timeout: Duration,
+}
+
+/// The time limit for one landing check: `minutes` of `tasks.check_timeout_mins`,
+/// where zero means no limit (a century, so the deadline sum cannot overflow).
+fn check_timeout_limit(minutes: u32) -> Duration {
+    if minutes == 0 {
+        Duration::from_secs(100 * 365 * 24 * 3600)
+    } else {
+        Duration::from_secs(u64::from(minutes) * 60)
+    }
+}
+
+/// The finding's detail for a landing check that failed: the command, why the
+/// run stopped (a time limit names the setting that sets it) and its digest.
+fn check_failure_detail(failed: &shprd_core::event::GateStep, base_name: &str) -> String {
+    let timed_out = failed.exit_code.is_none()
+        && failed
+            .output_tail
+            .starts_with(shprd_git::gate::TIMED_OUT_PREFIX)
+        && failed.output_tail.contains("time limit");
+    let setting = if timed_out {
+        "\nThe limit is the `tasks.check_timeout_mins` setting; raise it, or set it to 0 for no limit, if the checks just need longer.\n"
+    } else {
+        ""
+    };
+    format!(
+        "`{}` failed on the task merged with the latest {base_name}:{setting}\n{}",
+        failed.command, failed.output_tail
+    )
 }
 
 /// A landing that failed: the line a person reads, and the real cause.
@@ -2378,6 +2410,9 @@ impl Worker {
         }
         let (config, _) = self.pass_config();
         let base_ref = shprd_git::sync::freshest_base(&Git::new(&self.repo), base_name);
+        let check_timeout = shprd_core::settings::Loaded::read(&self.home, Some(&self.repo))
+            .map(|loaded| loaded.resolve(None).tasks().check_timeout_mins)
+            .unwrap_or(shprd_core::settings::DEFAULT_CHECK_TIMEOUT_MINS);
         let one = Update {
             config: &config,
             state,
@@ -2386,6 +2421,7 @@ impl Worker {
             branch: &attempt.branch,
             base_name,
             base_ref: &base_ref,
+            check_timeout: check_timeout_limit(check_timeout),
         };
         match self.update_one(&one) {
             Ok(changed) => Ok(changed),
@@ -2434,7 +2470,7 @@ impl Worker {
                 let run = shprd_git::gate::run_gate(
                     worktree,
                     &one.config.gates.worker,
-                    Duration::from_secs(600),
+                    one.check_timeout,
                     &[],
                 );
                 if run.passed {
@@ -2464,10 +2500,7 @@ impl Worker {
                             "checks failed after bringing it up to date with {base_name}"
                         ),
                         location: None,
-                        detail: format!(
-                            "`{}` failed on the task merged with the latest {base_name}:\n{}",
-                            failed.command, failed.output_tail
-                        ),
+                        detail: check_failure_detail(failed, base_name),
                     }],
                     source: None,
                 }];
@@ -5953,5 +5986,44 @@ mod forge_calls_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(carried, stamped, "the wait carried over the restart");
         assert!(forgetful > stamped, "with no file the wait starts again");
+    }
+}
+
+#[cfg(test)]
+mod check_finding_tests {
+    use super::*;
+    use shprd_core::event::GateStep;
+
+    fn step(exit_code: Option<i32>, tail: &str) -> GateStep {
+        GateStep {
+            command: String::from("cargo test --workspace"),
+            exit_code,
+            duration_ms: 1,
+            output_tail: tail.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_timed_out_check_names_the_setting_that_sets_the_limit() {
+        let tail = "Stopped: it ran past the time limit of 60 minutes and was killed, so the output below is cut where it was.\n\nrunning 9 tests";
+        let detail = check_failure_detail(&step(None, tail), "main");
+        assert!(detail.contains("tasks.check_timeout_mins"), "{detail}");
+        assert!(detail.contains("60 minutes"), "{detail}");
+        assert!(detail.contains("running 9 tests"), "{detail}");
+    }
+
+    #[test]
+    fn a_failing_test_finding_keeps_its_block_and_names_no_setting() {
+        let tail = "It exited with status 101.\n\n---- a_bad stdout ----\npanicked at x";
+        let detail = check_failure_detail(&step(Some(101), tail), "main");
+        assert!(detail.contains("---- a_bad stdout ----"), "{detail}");
+        assert!(!detail.contains("check_timeout_mins"), "{detail}");
+    }
+
+    #[test]
+    fn the_limit_is_in_minutes_and_zero_means_none() {
+        assert_eq!(check_timeout_limit(60), Duration::from_secs(3600));
+        assert!(check_timeout_limit(0) > Duration::from_secs(10 * 365 * 24 * 3600));
+        assert_eq!(shprd_core::settings::DEFAULT_CHECK_TIMEOUT_MINS, 60);
     }
 }
