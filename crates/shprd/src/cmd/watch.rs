@@ -455,6 +455,11 @@ pub struct Watcher {
     reviewer_tails: BTreeMap<String, String>,
     /// When a review request was first seen with no reviewer tab recorded.
     untabbed_since: BTreeMap<(String, u32, u64), std::time::Instant>,
+    /// When each reviewer tab was first missing from the host without this
+    /// watcher ever having seen it alive. Cleared when the tab shows up.
+    unseen_since: BTreeMap<String, std::time::Instant>,
+    /// How long a tab never seen alive may stay missing before it is a crash.
+    unseen_grace: std::time::Duration,
     /// When the orchestrator was first seen waiting on a prompt of its own.
     ///
     /// `None` while it is not, so the clock starts the first tick that finds
@@ -480,12 +485,22 @@ impl Watcher {
             rewrite_asked: BTreeMap::new(),
             reviewer_tails: BTreeMap::new(),
             untabbed_since: BTreeMap::new(),
+            unseen_since: BTreeMap::new(),
+            unseen_grace: shprd_core::review::REWRITE_GRACE,
             orchestrator_blocked_since: None,
             orchestrator_escalated: false,
             // A test never asks a real usage endpoint; one that needs a canary
             // sets its own with `with_canary`.
             canary: if cfg!(test) { no_canary } else { quota_canary },
         }
+    }
+
+    /// This watcher with `grace` as the time a never-seen reviewer tab may be
+    /// missing before it is called a crash.
+    #[cfg(test)]
+    fn with_unseen_grace(mut self, grace: std::time::Duration) -> Self {
+        self.unseen_grace = grace;
+        self
     }
 
     /// This watcher with `probe` as its canary, for a test that must not call
@@ -749,11 +764,26 @@ impl Watcher {
         }
         match pane_for(mux, env, &tab) {
             Ok(Some(pane)) => {
+                self.unseen_since.remove(&tab);
                 if let Ok(screen) = mux.read(&pane, 20) {
                     self.reviewer_tails.insert(tab, screen);
                 }
             }
             Ok(None) | Err(MuxError::NotFound { .. }) => {
+                // A tab this watcher saw alive and then lost is a reviewer that
+                // ended. One it never saw may be a slow start the host has not
+                // listed yet (a pi reviewer takes a while to show up), so it is
+                // given the grace before it is called a crash.
+                if !self.reviewer_tails.contains_key(&tab) {
+                    let since = *self
+                        .unseen_since
+                        .entry(tab.clone())
+                        .or_insert_with(std::time::Instant::now);
+                    if since.elapsed() < self.unseen_grace {
+                        return Ok(());
+                    }
+                }
+                self.unseen_since.remove(&tab);
                 let tail = self.reviewer_tails.remove(&tab).unwrap_or_default();
                 verdict::record_reviewer_crash(env.ctx, task, attempt, &tab, &tail)?;
                 lines.push(format!(
@@ -4399,6 +4429,47 @@ project_dirs = []
 
         let (_, again) = tick_on(&mux, &mut watcher, &ctx, &env, 3_000);
         assert!(!appended(&again, is_escalation), "one card per crash");
+    }
+
+    /// A reviewer the host has not listed yet (a slow start) is not a crash:
+    /// no card while it is missing inside the grace, none once it shows up and
+    /// writes its findings, and one with its last output when it is lost after
+    /// having been seen alive (the test above).
+    #[test]
+    fn a_slow_starting_reviewer_is_not_reported_crashed() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["codex"]);
+        awaiting_review_task(&ctx);
+        let mux = mux_with_workspace(&scratch);
+        let record = review::tab_record_path(&env.briefs_dir, &env.run, "T1", 1);
+        std::fs::create_dir_all(record.parent().unwrap_or(&env.briefs_dir))
+            .unwrap_or_else(|err| panic!("{err}"));
+        // The record names a tab the host does not list yet.
+        std::fs::write(&record, "slow-tab").unwrap_or_else(|err| panic!("{err}"));
+
+        let mut watcher = Watcher::new(Policy::default());
+        let before = events(&ctx).len();
+        for now in [1_000, 2_000, 3_000] {
+            watcher
+                .tick(&mux, &env, now)
+                .unwrap_or_else(|err| panic!("{err}"));
+        }
+        assert!(
+            !appended(&events(&ctx)[before..], is_escalation),
+            "a tab not listed yet is not a crash"
+        );
+
+        // With the grace spent and the tab still missing, it is one.
+        let mut watcher =
+            Watcher::new(Policy::default()).with_unseen_grace(std::time::Duration::ZERO);
+        let lines = watcher
+            .tick(&mux, &env, 4_000)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            appended(&events(&ctx)[before..], is_escalation),
+            "a tab missing past the grace is a crash: {lines:?}"
+        );
     }
 
     /// A blocking finding fails the gate, and the line says so.
