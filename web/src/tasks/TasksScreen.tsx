@@ -109,7 +109,7 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
 
   // The verb the service refused for a stale password: sent again once the person
   // has entered it, so the tap they made is not lost.
-  const refused = useRef<{ task: TaskDto; action: "task.start" | "task.retry" | "task.stop" | "task.accept" } | null>(null);
+  const refused = useRef<{ task: TaskDto; action: "task.start" | "task.retry" | "task.reopen" | "task.stop" | "task.accept" } | null>(null);
   const seen = useRef(reauthed);
   useEffect(() => {
     if (reauthed === seen.current) {
@@ -134,7 +134,7 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
     }
   }, [reauthCancelled]);
 
-  async function verb(task: TaskDto, action: "task.start" | "task.retry" | "task.stop" | "task.accept") {
+  async function verb(task: TaskDto, action: "task.start" | "task.retry" | "task.reopen" | "task.stop" | "task.accept") {
     if (sending.current.has(task.id)) {
       return;
     }
@@ -443,7 +443,7 @@ function TaskRow({
   onOpen: (id: string) => void;
   onReview: (id: string) => void;
   onDrop?: (id: string) => void;
-  onVerb: (task: TaskDto, action: "task.start" | "task.retry" | "task.stop" | "task.accept") => void;
+  onVerb: (task: TaskDto, action: "task.start" | "task.retry" | "task.reopen" | "task.stop" | "task.accept") => void;
 }) {
   const shape = look(task);
   const acts = rowActions(task);
