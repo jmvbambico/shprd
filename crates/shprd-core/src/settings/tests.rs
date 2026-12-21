@@ -1608,6 +1608,12 @@ fn the_disk_floor_defaults_to_fifteen_gigabytes_and_zero_turns_it_off() {
     assert_eq!(DEFAULT_MIN_FREE_GB, 15);
     let off = resolve(&you("[tasks]\nmin_free_gb = 0\n"), &Request::default());
     assert_eq!(off.tasks().min_free_gb, 0);
+    assert_eq!(resolved.tasks().check_timeout_mins, 60);
+    let unlimited = resolve(
+        &you("[tasks]\ncheck_timeout_mins = 0\n"),
+        &Request::default(),
+    );
+    assert_eq!(unlimited.tasks().check_timeout_mins, 0);
 }
 
 #[test]

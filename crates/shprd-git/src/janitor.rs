@@ -732,6 +732,7 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
             Action::RemoveBuildCache { path, .. } => crate::build_cache::remove_dir(layout, path)
                 .map(|_| Vec::new())
                 .map_err(|err| format!("{}: could not be removed: {err}", path.display())),
+            Action::RemoveReviewCopy { path, .. } => {
                 remove_review_copy(repo, path);
                 if std::fs::symlink_metadata(path).is_ok() {
                     Err(format!("{}: could not be removed", path.display()))
@@ -927,9 +928,7 @@ pub fn freed_bytes(outcomes: &[Outcome]) -> u64 {
         .filter_map(|outcome| match &outcome.action {
             Action::RemoveBuildOutput { bytes, .. }
             | Action::RemoveReviewCopy { bytes, .. }
-            | Action::RemoveBuildCache { bytes, .. } => {
-                Some(*bytes)
-            }
+            | Action::RemoveBuildCache { bytes, .. } => Some(*bytes),
             _ => None,
         })
         .sum()
