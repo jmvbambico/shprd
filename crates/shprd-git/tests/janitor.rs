@@ -1058,3 +1058,55 @@ fn a_commit_made_after_the_first_archive_survives_the_branch_deletion() {
     }
     let _ = fold(&all);
 }
+
+/// A reviewer's copy of the code (with a build) goes once its task landed; the
+/// packet's findings stay, and a review still in progress is never touched.
+#[test]
+fn removes_the_review_copy_of_a_landed_task_but_not_an_in_progress_one() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let created = create_in(&repo, "cur", "T1");
+    let events = integrated_run("cur", "T1", &created.branch, &created.path, 1_000);
+    let mut events = archived_task(&events, "T2", "refs/shprd/archive/x");
+    // T2 was added but never landed: its review is still in progress.
+    events.truncate(events.len().saturating_sub(1));
+    let state = fold(&events);
+    let reviews = janitor::review_packets_dir(&layout, "cur")
+        .unwrap_or_else(|| panic!("the run id is plain"));
+    let make = |packet: &str| {
+        let copy = reviews.join(packet).join("worktree");
+        std::fs::create_dir_all(copy.join("target")).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(copy.join("target/big"), vec![0u8; 512]).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(reviews.join(packet).join("findings.json"), "[]")
+            .unwrap_or_else(|e| panic!("{e}"));
+        copy
+    };
+    let landed = make("T1-a1");
+    let running = make("T2-a1");
+
+    let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state);
+    assert!(
+        actions.iter().any(
+            |a| matches!(a, Action::RemoveReviewCopy { path, bytes, .. } if *path == landed && *bytes >= 512)
+        ),
+        "{actions:?}"
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::RemoveReviewCopy { path, .. } if *path == running)),
+        "{actions:?}"
+    );
+    for outcome in janitor::execute(&repo.path, &layout, &actions) {
+        assert!(outcome.result.is_ok(), "{outcome:?}");
+    }
+    assert!(!landed.exists());
+    assert!(
+        reviews.join("T1-a1/findings.json").is_file(),
+        "packet stays"
+    );
+    assert!(
+        running.join("target/big").is_file(),
+        "in-progress untouched"
+    );
+}

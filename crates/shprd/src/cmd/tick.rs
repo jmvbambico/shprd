@@ -206,8 +206,23 @@ pub(crate) fn worker_with_hub(
     let close_reviewer: Option<shprd_server::ReviewCloser> = (!record_only()).then(|| {
         std::sync::Arc::new(move |repo: &Path, task: &str, attempt: u32| {
             let (run, briefs) = run_and_briefs(repo, &close_home)?;
-            crate::cmd::review::close_reviewer(&*close_reviewer_host, &briefs, &run, task, attempt)
-                .map_err(|err| err.to_string())
+            let closed = crate::cmd::review::close_reviewer(
+                &*close_reviewer_host,
+                &briefs,
+                &run,
+                task,
+                attempt,
+            )
+            .map_err(|err| err.to_string());
+            // The verdict is recorded, so the reviewer's disposable copy of the
+            // code (and its build output) goes with its tab, as the verb does.
+            if let Ok(layout) = crate::ctx::resolve_layout(Some(&close_home), repo) {
+                crate::cmd::review::discard_copy(
+                    repo,
+                    &crate::cmd::review::packet_dir(&layout.reviews_root(), &run, task, attempt),
+                );
+            }
+            closed
         }) as shprd_server::ReviewCloser
     });
     // A reviewer whose account is spent hands its review to the next reviewer in

@@ -5740,6 +5740,12 @@ project_dirs = []
             !open_tabs(&mux, &env).contains(&tab),
             "the reviewer tab {tab} outlived its verdict"
         );
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(
+            !packet.join(COPY_DIR).exists(),
+            "the review copy outlived its verdict"
+        );
+        assert!(packet.join("findings.json").exists(), "findings must stay");
     }
 
     /// SHPR-23's contract on the fake host: a task's worker and its reviewer
