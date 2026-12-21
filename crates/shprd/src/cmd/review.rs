@@ -1606,7 +1606,9 @@ fn choose_main_reviewer(
             .map(str::to_owned),
         spec: program.spec.clone(),
         blocking_prompts: program.spec.blocking_prompts.clone(),
-        ready_lines: program.spec.ready.screen.clone(),
+        // The brief is already in the reviewer's context, so a footer that
+        // shows a fresh session shows a share above zero.
+        ready_lines: deliver::lines_with_brief_in_context(&program.spec.ready.screen),
         own_status: !program.spec.status.needs_the_host(),
         // `--degraded` is only recorded where the review needs the label: the
         // branches below set it, and it stays false for an independent review.
