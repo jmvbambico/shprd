@@ -631,6 +631,19 @@ pub(crate) fn apply_row_action(snapshot: &mut SnapshotDto) {
 
 /// The review button's word for one task: Accept when it waits on the person.
 pub(crate) fn row_action_of(task: &TaskDto) -> RowActionDto {
+    // A Ready row whose Accept is refused names the button that works.
+    if task.derived.status == DerivedStatusDto::Ready
+        && task
+            .accept_blocked
+            .as_deref()
+            .is_some_and(|b| !b.is_empty())
+    {
+        return if task.override_releases {
+            RowActionDto::Override
+        } else {
+            RowActionDto::Reopen
+        };
+    }
     if task.derived.status == DerivedStatusDto::NeedsYou
         || task.derived.for_you
         || task.awaits_accept
@@ -2863,6 +2876,21 @@ mod tests {
         // A task still working is Review.
         snap.tasks[0].derived.status = DerivedStatusDto::Working;
         assert_eq!(words(&mut snap), crate::dto::RowActionDto::Review);
+    }
+
+    /// SHP-82: a blocked Ready row names the button that works, never Accept.
+    #[test]
+    fn a_blocked_ready_row_reads_reopen_or_override_never_accept() {
+        let mut snap = snapshot(&run_with_a_task(), NOW);
+        snap.tasks[0].derived.status = DerivedStatusDto::Ready;
+        snap.tasks[0].accept_blocked = Some("a gate failed".to_string());
+        // The same path the API runs: landing marks it for you, then row_action.
+        crate::snapshot::apply_landing(&mut snap, &LandWaits::default());
+        crate::snapshot::apply_row_action(&mut snap);
+        assert_eq!(snap.tasks[0].row_action, crate::dto::RowActionDto::Reopen);
+        snap.tasks[0].override_releases = true;
+        crate::snapshot::apply_row_action(&mut snap);
+        assert_eq!(snap.tasks[0].row_action, crate::dto::RowActionDto::Override);
     }
 
     #[test]
