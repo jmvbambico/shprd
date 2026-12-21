@@ -1090,6 +1090,98 @@ fn a_commit_made_after_the_first_archive_survives_the_branch_deletion() {
     let _ = fold(&all);
 }
 
+/// Makes one run's shared build cache folder holding `bytes` bytes.
+fn make_cache(layout: &shprd_git::worktree::Layout, repo: &Repo, run: &str, bytes: usize) {
+    let dir =
+        shprd_git::build_cache::run_dir(layout, &repo_name(repo), run).join("cargo_target_dir");
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(dir.join("out"), vec![0u8; bytes]).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn a_past_runs_shared_build_cache_goes_and_the_open_runs_stays() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let current = create_in(&repo, "cur", "T1");
+    make_cache(&layout, &repo, "old", 4096);
+    make_cache(&layout, &repo, "cur", 1024);
+
+    let events = integrated_run("cur", "T1", &current.branch, &current.path, 1_000);
+    let state = fold(&events);
+    let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state, false);
+    let removed: Vec<&str> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::RemoveBuildCache { run, .. } => Some(run.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(removed, vec!["old"], "{actions:?}");
+
+    let outcomes = janitor::execute(&repo.path, &layout, &actions);
+    assert!(janitor::freed_bytes(&outcomes) >= 4096);
+    let old = shprd_git::build_cache::run_dir(&layout, &repo_name(&repo), "old");
+    let cur = shprd_git::build_cache::run_dir(&layout, &repo_name(&repo), "cur");
+    assert!(!old.exists());
+    assert!(
+        cur.exists(),
+        "the open run's cache is not a plain cleanup's"
+    );
+}
+
+#[test]
+fn under_the_disk_floor_the_open_runs_cache_goes_unless_a_task_is_building() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let current = create_in(&repo, "cur", "T1");
+    make_cache(&layout, &repo, "cur", 1024);
+    let name = repo_name(&repo);
+
+    // A task that is still working keeps the cache: removing a build folder
+    // under a running build fails that build.
+    let mut events = integrated_run("cur", "T1", &current.branch, &current.path, 1_000);
+    events.retain(|e| {
+        !matches!(
+            e.kind,
+            EventKind::Reported { .. }
+                | EventKind::GatePassed { .. }
+                | EventKind::Integrated { .. }
+        )
+    });
+    let working = fold(&events);
+    assert_eq!(
+        working.tasks["T1"].status,
+        shprd_core::state::TaskStatus::Working
+    );
+    assert!(janitor::plan_build_cache(&layout, &name, &working, true).is_empty());
+
+    let events = integrated_run("cur", "T1", &current.branch, &current.path, 1_000);
+    let idle = fold(&events);
+    assert!(janitor::plan_build_cache(&layout, &name, &idle, false).is_empty());
+    let actions = janitor::plan_build_cache(&layout, &name, &idle, true);
+    assert_eq!(actions.len(), 1, "{actions:?}");
+    for outcome in janitor::execute(&repo.path, &layout, &actions) {
+        assert!(outcome.result.is_ok(), "{outcome:?}");
+    }
+    assert!(!shprd_git::build_cache::run_dir(&layout, &name, "cur").exists());
+}
+
+#[test]
+fn a_build_cache_removal_outside_the_worktree_root_is_refused() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let outside = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(outside.path().join("keep"), b"x").unwrap_or_else(|e| panic!("{e}"));
+    let action = Action::RemoveBuildCache {
+        run: "x".to_string(),
+        path: outside.path().to_path_buf(),
+        bytes: 1,
+    };
+    let outcomes = janitor::execute(&repo.path, &layout, &[action]);
+    assert!(outcomes[0].result.is_ok());
+    assert!(outside.path().join("keep").exists());
+}
+
 /// A reviewer's copy of the code (with a build) goes once its task landed; the
 /// packet's findings stay, and a review still in progress is never touched.
 #[test]
