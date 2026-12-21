@@ -453,3 +453,17 @@ test("a moved-branch row's Reopen is the card's, and the extra acts do not repea
   const extra = extraActions(task, state).filter((e) => !acts.some((a) => a.id === e.id));
   assert.ok(!extra.some((e) => e.id === "reopen"));
 });
+
+test("SHP-76: a Ready row whose Accept is withheld offers Reopen and Drop, not Review", () => {
+  const held = (status) => ({
+    id: "T1",
+    status,
+    accept_blocked: "T1 cannot be accepted: its branch changed after its review",
+    derived: { status: "ready", for_you: true, reason: "its branch changed after its review" },
+    attempts: [],
+  });
+  assert.deepEqual(rowActions(held("passed")).map((a) => [a.id, a.action]), [["reopen", "task.reopen"], ["drop", null]]);
+  assert.deepEqual(rowActions(held("failed")).map((a) => [a.id, a.action]), [["reopen", "task.retry"], ["drop", null]]);
+  const fine = { id: "T1", status: "passed", derived: { status: "ready", for_you: true }, attempts: [] };
+  assert.equal(rowActions(fine)[0].id, "review");
+});
