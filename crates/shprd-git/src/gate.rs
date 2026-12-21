@@ -19,6 +19,8 @@ use shprd_core::baseline::{BaselineEntry, fingerprint, relativize};
 use shprd_core::event::{GATE_DIGEST_CHARS, GATE_OUTPUT_TAIL_CHARS, GateStep};
 use shprd_core::spawn;
 
+use crate::git::Git;
+
 /// The shell every gate command runs in.
 const SHELL: &str = "/bin/sh";
 
@@ -197,6 +199,157 @@ fn digest(text: &str, stop: Option<Stop>) -> String {
     }
     out.push_str(&tail);
     out
+}
+
+/// The package name a `Cargo.toml` declares in its `[package]` table, when it
+/// has one (a workspace-only manifest has none).
+fn package_name(manifest: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+        } else if in_package
+            && let Some(rest) = line.strip_prefix("name")
+            && let Some(value) = rest.trim_start().strip_prefix('=')
+        {
+            let name = value.trim().trim_matches('"');
+            return (!name.is_empty()).then(|| name.to_string());
+        }
+    }
+    None
+}
+
+/// The crate (package name) a repo-relative `path` belongs to: the nearest
+/// `Cargo.toml` above it with a `[package]` inside `worktree`.
+fn crate_of(worktree: &Path, path: &str) -> Option<String> {
+    let mut dir = Path::new(path).parent();
+    while let Some(current) = dir {
+        let manifest = worktree.join(current).join("Cargo.toml");
+        if let Some(name) = std::fs::read_to_string(&manifest)
+            .ok()
+            .and_then(|text| package_name(&text))
+        {
+            return Some(name);
+        }
+        dir = current.parent();
+    }
+    None
+}
+
+/// Whether the diff of `path` between `base_ref` and `HEAD` adds or removes a
+/// line that declares a public item (`pub fn`, `pub struct`, ...): a change a
+/// dependent crate can feel. `pub(crate)` and the like are not public API.
+/// When git cannot tell, the answer is yes, so dependents are tested rather
+/// than skipped.
+fn public_api_changed(worktree: &Path, base_ref: &str, path: &str) -> bool {
+    if !path.ends_with(".rs") {
+        return false;
+    }
+    let range = format!("{base_ref}...HEAD");
+    match Git::new(worktree).run(&["diff", "-U0", &range, "--", path]) {
+        Ok(diff) => diff.lines().any(|line| {
+            (line.starts_with('+') || line.starts_with('-'))
+                && !line.starts_with("+++")
+                && !line.starts_with("---")
+                && line[1..].trim_start().starts_with("pub ")
+        }),
+        Err(_) => true,
+    }
+}
+
+/// Every `Cargo.toml` under `dir`, skipping build output and hidden folders.
+fn manifests(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path.is_dir() {
+            if !(name.starts_with('.') || name == "target" || name == "node_modules") {
+                manifests(&path, out, depth + 1);
+            }
+        } else if name == "Cargo.toml" {
+            out.push(path);
+        }
+    }
+}
+
+/// The dependency names a manifest lists in any `dependencies` table.
+fn dependency_names(manifest: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut in_deps = false;
+    for line in manifest.lines() {
+        let line = line.trim();
+        if let Some(header) = line.strip_prefix('[') {
+            let header = header.trim_end_matches(']');
+            in_deps = header.ends_with("dependencies");
+            if let Some((_, dep)) = header.split_once("dependencies.") {
+                names.push(dep.trim().to_string());
+            }
+        } else if in_deps && let Some((key, _)) = line.split_once('=') {
+            let key = key.trim();
+            let key = key
+                .split('.')
+                .next()
+                .unwrap_or(key)
+                .trim()
+                .trim_matches('"');
+            if !key.is_empty() && !key.starts_with('#') {
+                names.push(key.to_string());
+            }
+        }
+    }
+    names
+}
+
+/// The `cargo test -p <crate>` commands for the crates `paths` (repo-relative
+/// changed files) belong to, found by walking each path up to its nearest
+/// `Cargo.toml` with a `[package]` inside `worktree`. When a changed crate's
+/// public API changed (a `pub` line in its Rust sources differs from
+/// `base_ref`), the workspace crates that depend on it, directly or not, are
+/// tested too. Sorted and without repeats; empty for a repository with no Cargo
+/// packages.
+pub fn changed_crate_tests(worktree: &Path, base_ref: &str, paths: &[String]) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    let mut api_changed = std::collections::BTreeSet::new();
+    for path in paths {
+        if let Some(name) = crate_of(worktree, path) {
+            if !api_changed.contains(&name) && public_api_changed(worktree, base_ref, path) {
+                api_changed.insert(name.clone());
+            }
+            names.insert(name);
+        }
+    }
+    if !api_changed.is_empty() {
+        let mut files = Vec::new();
+        manifests(worktree, &mut files, 0);
+        let crates: Vec<(String, Vec<String>)> = files
+            .iter()
+            .filter_map(|file| std::fs::read_to_string(file).ok())
+            .filter_map(|text| package_name(&text).map(|name| (name, dependency_names(&text))))
+            .collect();
+        let mut frontier = api_changed;
+        while !frontier.is_empty() {
+            let mut next = std::collections::BTreeSet::new();
+            for (name, deps) in &crates {
+                if !names.contains(name) && deps.iter().any(|dep| frontier.contains(dep)) {
+                    names.insert(name.clone());
+                    next.insert(name.clone());
+                }
+            }
+            frontier = next;
+        }
+    }
+    names
+        .into_iter()
+        .map(|name| format!("cargo test -p {name}"))
+        .collect()
 }
 
 /// What running a gate's commands produced.
@@ -531,6 +684,107 @@ mod tests {
             Ok(dir) => dir,
             Err(err) => panic!("temp dir failed: {err}"),
         }
+    }
+
+    #[test]
+    fn changed_files_name_the_crates_to_test() {
+        let dir = worktree();
+        let root = dir.path();
+        let write = |path: &str, text: &str| {
+            let full = root.join(path);
+            if let Some(parent) = full.parent()
+                && let Err(err) = std::fs::create_dir_all(parent)
+            {
+                panic!("mkdir failed: {err}");
+            }
+            if let Err(err) = std::fs::write(full, text) {
+                panic!("write failed: {err}");
+            }
+        };
+        write("Cargo.toml", "[workspace]\nmembers = [\"crates/a\"]\n");
+        write("crates/a/Cargo.toml", "[package]\nname = \"alpha\"\n");
+        write("crates/b/Cargo.toml", "[package]\nname=\"beta\"\n");
+        let paths = commands(&[
+            "crates/a/src/lib.rs",
+            "crates/a/tests/x.rs",
+            "crates/b/src/m.rs",
+            "README.md",
+        ]);
+        assert_eq!(
+            changed_crate_tests(root, "main", &paths),
+            commands(&["cargo test -p alpha", "cargo test -p beta"])
+        );
+        assert!(changed_crate_tests(root, "main", &commands(&["README.md"])).is_empty());
+    }
+
+    #[test]
+    fn a_public_api_change_also_tests_the_dependent_crates() {
+        let dir = worktree();
+        let root = dir.path();
+        let write = |path: &str, text: &str| {
+            let full = root.join(path);
+            if let Some(parent) = full.parent()
+                && let Err(err) = std::fs::create_dir_all(parent)
+            {
+                panic!("mkdir failed: {err}");
+            }
+            if let Err(err) = std::fs::write(full, text) {
+                panic!("write failed: {err}");
+            }
+        };
+        let git = |args: &[&str]| {
+            if let Err(err) = Git::new(root).run(args) {
+                panic!("git {args:?} failed: {err}");
+            }
+        };
+        write("lib/Cargo.toml", "[package]\nname = \"base_lib\"\n");
+        write("lib/src/lib.rs", "fn private() {}\n");
+        write(
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\n\n[dependencies]\nbase_lib = { path = \"../lib\" }\n",
+        );
+        write("other/Cargo.toml", "[package]\nname = \"other\"\n");
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.name=shprd test",
+            "-c",
+            "user.email=t@e.st",
+            "commit",
+            "-qm",
+            "base",
+        ]);
+        git(&["checkout", "-q", "-b", "task"]);
+        write("lib/src/lib.rs", "fn private() { let _ = 1; }\n");
+        git(&[
+            "-c",
+            "user.name=shprd test",
+            "-c",
+            "user.email=t@e.st",
+            "commit",
+            "-qam",
+            "private",
+        ]);
+        let paths = commands(&["lib/src/lib.rs"]);
+        assert_eq!(
+            changed_crate_tests(root, "main", &paths),
+            commands(&["cargo test -p base_lib"])
+        );
+        write("lib/src/lib.rs", "pub fn api() {}\n");
+        git(&[
+            "-c",
+            "user.name=shprd test",
+            "-c",
+            "user.email=t@e.st",
+            "commit",
+            "-qam",
+            "public",
+        ]);
+        assert_eq!(
+            changed_crate_tests(root, "main", &paths),
+            commands(&["cargo test -p app", "cargo test -p base_lib"])
+        );
     }
 
     #[test]
