@@ -267,6 +267,25 @@ describe("SHP-50: Accept anyway on a spent-rounds row", () => {
   });
 });
 
+describe("SHP-76: a Ready row whose Accept is withheld", () => {
+  it("offers Reopen and Drop, never a Review or Accept that is refused", () => {
+    const held = (status: string) =>
+      ({
+        id: "T1",
+        status,
+        accept_blocked: "T1 cannot be accepted: its branch changed after its review",
+        derived: { status: "ready", for_you: true, reason: "its branch changed after its review" },
+      }) as never;
+    expect(rowActions(held("passed"))).toEqual([
+      { id: "reopen", label: "Reopen", action: "task.reopen" },
+      { id: "drop", label: "Drop", action: null },
+    ]);
+    expect(rowActions(held("failed"))[0]).toEqual({ id: "reopen", label: "Reopen", action: "task.retry" });
+    const fine = { id: "T1", status: "passed", derived: { status: "ready", for_you: true } } as never;
+    expect(rowActions(fine)[0]?.id).toBe("review");
+  });
+});
+
 describe("SHP-113: the service's row_action decides the verb", () => {
   it("reads row_action when sent and derives it only for an older service", () => {
     const row = (row_action: unknown) =>
