@@ -486,6 +486,10 @@ pub enum RowActionDto {
     /// Anything else with a button: it reads Review.
     #[default]
     Review,
+    /// A Ready task whose Accept is refused and whose way forward is a send-back.
+    Reopen,
+    /// A Ready task whose Accept is refused only by a review the person may release.
+    Override,
     /// A value this client does not know, sent by a newer service.
     #[serde(other)]
     Unknown,
