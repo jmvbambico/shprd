@@ -554,6 +554,9 @@ test("the Tasks page shows the workflow keys the settings API exposes", () => {
   assert.equal(floor.control, "stepper");
   assert.equal(floor.zero, "Off");
   assert.equal(rows.find((row) => row.key === "tasks.protected_paths").control, "box");
+  const cache = rows.find((row) => row.key === "tasks.build_cache");
+  assert.equal(cache.title, "Shared build cache");
+  assert.equal(cache.control, "box");
   const prefix = rows.find((row) => row.key === "tasks.id_prefix");
   assert.ok(prefix.about.includes("WEB gives WEB-1"), prefix.about);
   assert.equal(rows.find((row) => row.key === "tasks.gh_user").about.includes("land.gh_user"), false);
