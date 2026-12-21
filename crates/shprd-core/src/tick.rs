@@ -918,11 +918,12 @@ fn already_told(state: &RunState, task: &str, marker: &str) -> bool {
 }
 
 /// How many tasks count as running: one per task an agent is live on, or whose
-/// derived status is working or merging.
+/// task status is working (see `is_running`).
 ///
-/// A task that reported and waits on its landing is not running an agent any
-/// more, so it frees its slot; its worktree is still held, which is a different
-/// limit shprd does not need yet.
+/// A task that reported and waits on its review, its merge or the landing queue
+/// is not running an agent any more, so it frees its slot even though the board
+/// reads it as Working; its worktree is still held, which is a different limit
+/// shprd does not need yet.
 fn running_count(state: &RunState, facts: &Facts, phases: &BTreeMap<String, Phase>) -> u32 {
     state
         .tasks
@@ -943,7 +944,13 @@ fn running_count(state: &RunState, facts: &Facts, phases: &BTreeMap<String, Phas
 fn is_running(id: &str, task: &Task, facts: &Facts, phases: &BTreeMap<String, Phase>) -> bool {
     match phases.get(id) {
         Some(Phase::NeedsYou) => false,
-        Some(Phase::Working) => true,
+        // The board reads a handed-in task that waits on its review, its merge
+        // or the landing queue as Working too, with no agent on it. Only a
+        // worker holds a slot (a task at status Working, or one with a live
+        // agent), which is what the start cap counts (`queued_for_slot`):
+        // counting the waiting ones here would leave the
+        // planner at "full" while the cap says free, and nothing would start.
+        Some(Phase::Working) => matches!(task.status, TaskStatus::Working) || facts.is_live(id),
         // A task whose pull request waits on CI has no agent working on it, so
         // it holds no slot; one whose agent is live (a CI fix) still does.
         Some(Phase::Merging) => facts.is_live(id),
@@ -1874,6 +1881,51 @@ mod tests {
             vec![Step::Start {
                 task: "T5".to_string()
             }]
+        );
+    }
+
+    #[test]
+    fn handed_in_tasks_the_board_reads_as_working_hold_no_slot() {
+        // SHP-69: a handed-in task waiting on its review, its merge or the
+        // landing queue reads Working on the board though no agent is on it.
+        // The start cap counts workers (`spawn::queued_for_slot`: tasks at
+        // status Working), so these must not fill the planner's slots: with two
+        // such tasks and two slots, a queued task, and one added since, start.
+        let log = vec![
+            started(1),
+            added(2, "T1", &[]),
+            spawned(3, "T1", 1),
+            reported(4, "T1", 1),
+            added(5, "T2", &[]),
+            spawned(6, "T2", 1),
+            reported(7, "T2", 1),
+            added(8, "T3", &[]),
+            added(9, "T4", &[]),
+        ];
+        let state = folded(&log);
+        let mut phases = phases(&state);
+        phases.insert("T1".to_string(), Phase::Working);
+        phases.insert("T2".to_string(), Phase::Working);
+        let steps: Vec<Step> = plan(&Input {
+            state: &state,
+            phases: &phases,
+            facts: &Facts::default(),
+            config: &config(MergePolicy::Ask, 2),
+            review: false,
+        })
+        .into_iter()
+        .filter(|step| matches!(step, Step::Start { .. }))
+        .collect();
+        assert_eq!(
+            steps,
+            vec![
+                Step::Start {
+                    task: "T3".to_string()
+                },
+                Step::Start {
+                    task: "T4".to_string()
+                },
+            ]
         );
     }
 
