@@ -2869,6 +2869,7 @@ mod tests {
         };
         // Ready and the engine lands it: Review.
         snap.tasks[0].derived.status = DerivedStatusDto::Ready;
+        snap.tasks[0].accept_blocked = None;
         snap.tasks[0].derived.for_you = false;
         assert_eq!(words(&mut snap), crate::dto::RowActionDto::Review);
         // Ready and it waits for the person's Accept.
