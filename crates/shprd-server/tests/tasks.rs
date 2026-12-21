@@ -1655,6 +1655,56 @@ async fn accept_takes_a_tip_that_is_only_shprds_own_merge_of_the_base() {
     );
 }
 
+/// SHP-76 (SHP-73's case): a task passed review, failed its landing check, was
+/// given an override, and then shprd brought the base into its branch. That
+/// update is not new work, so Accept takes the task at the updated tip.
+#[tokio::test]
+async fn accept_takes_an_overridden_task_whose_branch_only_got_the_base_merged() {
+    let fixture = passed(with_a_task_branch()).settings("[tasks]\nmerge = \"ask\"\n");
+    let root = fixture.repo.path().to_path_buf();
+    let path = root.join(".shprd").join("events.jsonl");
+    let mut log = EventLog::open(&path).expect("the log opens");
+    log.append(
+        Actor::Engine,
+        EventKind::GateFailed {
+            task: "T1".to_string(),
+            attempt: 1,
+            gate: shprd_core::rules::CI_FAILED_GATE.to_string(),
+            findings: Vec::new(),
+            source: None,
+        },
+        &SystemClock,
+    )
+    .expect("the failure appends");
+    log.append(
+        Actor::Human,
+        EventKind::Override {
+            task: "T1".to_string(),
+            rule: shprd_core::rules::INTEGRATE_AFTER_FAILED_GATE.to_string(),
+            reason: "shprd test: flaky".to_string(),
+            attempt: None,
+            gate: None,
+        },
+        &SystemClock,
+    )
+    .expect("the override appends");
+    git(
+        &root,
+        &["merge", "-q", "--no-ff", "--no-edit", "integration/m10"],
+    );
+    let reply = fixture
+        .act(json!({"kind": "task.accept", "task": "T1"}))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    assert!(
+        fixture
+            .events()
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::ReviewRepinned { .. })),
+        "the move of the reviewed commit is on the log"
+    );
+}
+
 /// SHP-60: a worker's own commit after the merge is still refused, in words.
 #[tokio::test]
 async fn accept_still_refuses_a_workers_commit_after_the_base_merge() {

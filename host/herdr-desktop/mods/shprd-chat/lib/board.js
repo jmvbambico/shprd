@@ -834,6 +834,14 @@ export function rowActions(task, state = null) {
   if (status === "reported" && word === "needs_you" && /^review (kickoff|brief) not delivered/.test(String(task?.derived?.reason ?? ""))) {
     return [{ id: "retry_review", label: "Retry review", action: "task.review_again" }, ...drop];
   }
+  // A Ready row whose Accept is withheld says why in its line and offers what works
+  // instead: Reopen (a send-back for a failed task) and Drop, never a button that is refused.
+  if (word === "ready" && typeof task?.accept_blocked === "string" && task.accept_blocked !== "") {
+    return [
+      { id: "reopen", label: "Reopen", action: status === "failed" ? "task.retry" : "task.reopen" },
+      { id: "drop", label: "Drop", action: null },
+    ];
+  }
   if (word === "ready" || (handedIn && (word === "needs_you" || word == null))) {
     // A task that waits on the person's approval reads Accept: the button opens the same
     // accept card, which is where Accept lands it. Other ready rows keep Review.

@@ -479,7 +479,7 @@ export function review(task: TaskDto | null | undefined): ReviewDto | null {
 export interface RowAct {
   id: "review" | "start" | "retry" | "stop" | "drop" | "accept_anyway" | "reopen";
   label: string;
-  action: "task.start" | "task.retry" | "task.stop" | "task.accept" | null;
+  action: "task.start" | "task.retry" | "task.reopen" | "task.stop" | "task.accept" | null;
 }
 
 /** The word on a review button, on a row and in the thread head alike (the desktop's `rowVerb`). */
@@ -518,6 +518,14 @@ export function rowActions(task: TaskDto | null | undefined): RowAct[] {
   const handedIn = status === "passed" || status === "reported";
   // Review only where the row reads Ready, or needs the person about a hand-in:
   // a task the engine is landing (merging) or still gating has nothing to review.
+  // A Ready row whose Accept is withheld says why in its line and offers what works
+  // instead: Reopen (a send-back for a failed task) and Drop, never a button that is refused.
+  if (word === "ready" && typeof task.accept_blocked === "string" && task.accept_blocked !== "") {
+    return [
+      { id: "reopen", label: "Reopen", action: status === "failed" ? "task.retry" : "task.reopen" },
+      { id: "drop", label: "Drop", action: null },
+    ];
+  }
   if (word === "ready" || (handedIn && word === "needs_you")) {
     return [{ id: "review", label: rowVerb(task), action: null }, ...(word === "needs_you" ? drop : [])];
   }
