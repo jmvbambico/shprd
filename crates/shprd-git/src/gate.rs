@@ -199,6 +199,51 @@ fn digest(text: &str, stop: Option<Stop>) -> String {
     out
 }
 
+/// The package name a `Cargo.toml` declares in its `[package]` table, when it
+/// has one (a workspace-only manifest has none).
+fn package_name(manifest: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+        } else if in_package
+            && let Some(rest) = line.strip_prefix("name")
+            && let Some(value) = rest.trim_start().strip_prefix('=')
+        {
+            let name = value.trim().trim_matches('"');
+            return (!name.is_empty()).then(|| name.to_string());
+        }
+    }
+    None
+}
+
+/// The `cargo test -p <crate>` commands for the crates `paths` (repo-relative
+/// changed files) belong to, found by walking each path up to its nearest
+/// `Cargo.toml` with a `[package]` inside `worktree`. Sorted and without
+/// repeats; empty for a repository with no Cargo packages.
+pub fn changed_crate_tests(worktree: &Path, paths: &[String]) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for path in paths {
+        let mut dir = Path::new(path).parent();
+        while let Some(current) = dir {
+            let manifest = worktree.join(current).join("Cargo.toml");
+            if let Some(name) = std::fs::read_to_string(&manifest)
+                .ok()
+                .and_then(|text| package_name(&text))
+            {
+                names.insert(name);
+                break;
+            }
+            dir = current.parent();
+        }
+    }
+    names
+        .into_iter()
+        .map(|name| format!("cargo test -p {name}"))
+        .collect()
+}
+
 /// What running a gate's commands produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateRun {
@@ -531,6 +576,37 @@ mod tests {
             Ok(dir) => dir,
             Err(err) => panic!("temp dir failed: {err}"),
         }
+    }
+
+    #[test]
+    fn changed_files_name_the_crates_to_test() {
+        let dir = worktree();
+        let root = dir.path();
+        let write = |path: &str, text: &str| {
+            let full = root.join(path);
+            if let Some(parent) = full.parent()
+                && let Err(err) = std::fs::create_dir_all(parent)
+            {
+                panic!("mkdir failed: {err}");
+            }
+            if let Err(err) = std::fs::write(full, text) {
+                panic!("write failed: {err}");
+            }
+        };
+        write("Cargo.toml", "[workspace]\nmembers = [\"crates/a\"]\n");
+        write("crates/a/Cargo.toml", "[package]\nname = \"alpha\"\n");
+        write("crates/b/Cargo.toml", "[package]\nname=\"beta\"\n");
+        let paths = commands(&[
+            "crates/a/src/lib.rs",
+            "crates/a/tests/x.rs",
+            "crates/b/src/m.rs",
+            "README.md",
+        ]);
+        assert_eq!(
+            changed_crate_tests(root, &paths),
+            commands(&["cargo test -p alpha", "cargo test -p beta"])
+        );
+        assert!(changed_crate_tests(root, &commands(&["README.md"])).is_empty());
     }
 
     #[test]

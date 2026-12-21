@@ -2503,12 +2503,15 @@ impl Worker {
                     Some(run) => self.build_cache_env(&run.run_id, worktree),
                     None => Vec::new(),
                 };
-                let run = shprd_git::gate::run_gate(
-                    worktree,
-                    &one.config.gates.worker,
-                    one.check_timeout,
-                    &cache_env,
-                );
+                // The gate commands, then the tests of each crate the task
+                // changed: a change that breaks its own crate's tests must not
+                // reach the base on fmt and lint alone.
+                let mut commands = one.config.gates.worker.clone();
+                let changed = shprd_git::changed::changed_paths(worktree, base_ref, "HEAD")
+                    .unwrap_or_default();
+                commands.extend(shprd_git::gate::changed_crate_tests(worktree, &changed));
+                let run =
+                    shprd_git::gate::run_gate(worktree, &commands, one.check_timeout, &cache_env);
                 if run.passed {
                     return Ok(true);
                 }

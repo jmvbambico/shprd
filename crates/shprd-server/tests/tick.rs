@@ -6146,6 +6146,30 @@ fn an_update_whose_checks_fail_sends_the_task_back_with_the_output() {
     );
 }
 
+/// The landing check also runs `cargo test -p <crate>` for each crate the task
+/// changed: here fmt and lint stand-ins pass, but the changed crate's own test
+/// fails, so the task is sent back with that test's output and does not land.
+#[test]
+fn an_update_whose_changed_crate_has_a_failing_test_is_sent_back_with_the_output() {
+    let manifest = "[package]\nname = \"shprd_test_demo\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib]\npath = \"lib.rs\"\n";
+    let fixture = ready_repo(&[("A", "Cargo.toml", manifest)]);
+    main_moves(
+        &fixture,
+        "lib.rs",
+        "#[test]\nfn breaks_in_its_own_crate() {\n    panic!(\"boom-in-crate-test\");\n}\n",
+    );
+    let worker = update_worker(&fixture, &["true"]);
+    let _ = worker.tick();
+    let failed = gate_findings(&fixture, "ci");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0].contains("boom-in-crate-test"), "{failed:?}");
+    assert_ne!(
+        fixture.state().tasks["A"].status,
+        shprd_core::state::TaskStatus::Integrated,
+        "a task that breaks its crate's tests does not land"
+    );
+}
+
 /// `tasks.check_timeout_mins` reaches the landing check's `run_gate`: with the
 /// setting at one minute a check that runs for two is stopped at the minute and
 /// the task is sent back naming the limit. A fixed limit (the default is an
