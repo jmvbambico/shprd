@@ -575,13 +575,65 @@ fn screen_ready(mux: &dyn Host, pane: &PaneId, lines: &[String]) -> Option<Ready
         .then_some(ReadyBy::ReadyLine)
 }
 
+/// The ready lines of a program that starts with its brief already in context.
+///
+/// A reviewer's brief is a system prompt, so the context share in pi's footer
+/// is above zero from the first frame (`2.4%/200k`, never `0.0%/`): waiting for
+/// the zero share never sees the footer, and the kickoff is reported lost while
+/// the reviewer is up. The leading `0.0` becomes the `#` wildcard of
+/// [`shows_line`], which stands for any number.
+pub fn lines_with_brief_in_context(lines: &[String]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| match line.strip_prefix("0.0") {
+            Some(rest) => format!("#{rest}"),
+            None => line.clone(),
+        })
+        .collect()
+}
+
 /// Whether `screen` shows `line` starting at a word boundary: pi's `0.0%/`
 /// is a substring of `10.0%/`, which is a session already in use, not one that
 /// just started (A44).
+///
+/// A `#` in `line` stands for one number (digits and dots), so `#%/` shows any
+/// context share.
 fn shows_line(screen: &str, line: &str) -> bool {
     if line.is_empty() {
         return false;
     }
+    let Some((prefix, suffix)) = line.split_once('#') else {
+        return shows_literal(screen, line);
+    };
+    let mut from = 0;
+    while let Some(offset) = screen[from..].find(suffix) {
+        let at = from + offset;
+        from = at + suffix.len().max(1);
+        let head = &screen[..at];
+        let number = head
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .count();
+        if number == 0 || !head[head.len() - number..].contains(|c: char| c.is_ascii_digit()) {
+            continue;
+        }
+        let Some(before) = head[..head.len() - number].strip_suffix(prefix) else {
+            continue;
+        };
+        if !before
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '.')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// [`shows_line`] for a line with no wildcard.
+fn shows_literal(screen: &str, line: &str) -> bool {
     let mut from = 0;
     while let Some(offset) = screen[from..].find(line) {
         let at = from + offset;
@@ -1699,6 +1751,57 @@ mod tests {
         assert!(!shows_line("x 10.0%/1m", "0.0%/"));
         assert!(shows_line("x 0.0%/1m", "0.0%/"));
         assert!(shows_line("0.0%/1m", "0.0%/"));
+    }
+
+    #[test]
+    fn a_reviewer_whose_footer_shows_a_used_share_is_ready() {
+        // A pi reviewer carries its brief as a system prompt, so its fresh
+        // footer reads `2.4%/200k`, not `0.0%/`: it is ready, not undetected.
+        // The host has not detected the agent (a slow start), so the footer is
+        // the only evidence there is.
+        let (mux, pane) = fixture();
+        mux.set_state(&pane, AgentState::Unknown);
+        mux.set_screen(&pane, "pi\n2.4%/200k (auto)   glm-5");
+        let readiness_lines = |lines: &[String]| {
+            let lines = lines.to_vec();
+            deliver_brief(
+                &mux,
+                &pane,
+                "go",
+                &Readiness {
+                    lines: &lines,
+                    prompts: &[],
+                    own_status: true,
+                },
+                Duration::from_millis(300),
+            )
+        };
+        let plain = vec!["0.0%/".to_string()];
+        assert!(
+            matches!(readiness_lines(&plain), Delivery::NotDelivered(_)),
+            "the zero share never shows"
+        );
+        let delivery = readiness_lines(&lines_with_brief_in_context(&plain));
+        assert!(
+            matches!(delivery, Delivery::Delivered { .. }),
+            "{delivery:?}"
+        );
+    }
+
+    #[test]
+    fn the_number_wildcard_shows_any_context_share() {
+        let lines = lines_with_brief_in_context(&["0.0%/".to_string()]);
+        assert_eq!(lines, vec!["#%/".to_string()]);
+        assert!(shows_line("x 2.4%/200k (auto)", "#%/"));
+        assert!(shows_line("0.0%/1m", "#%/"));
+        assert!(shows_line("12%/1m", "#%/"));
+        assert!(!shows_line("x %/1m", "#%/"));
+        assert!(!shows_line("x a1.0%/1m", "#%/"));
+        assert!(!shows_line("a 100 percent", "#%/"));
+        assert_eq!(
+            lines_with_brief_in_context(&["Ask anything".to_string()]),
+            vec!["Ask anything".to_string()]
+        );
     }
 
     #[test]
