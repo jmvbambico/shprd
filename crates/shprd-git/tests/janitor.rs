@@ -1115,7 +1115,7 @@ fn removes_the_review_copy_of_a_landed_task_but_not_an_in_progress_one() {
     let landed = make("T1-a1");
     let running = make("T2-a1");
 
-    let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state);
+    let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state, false);
     assert!(
         actions.iter().any(
             |a| matches!(a, Action::RemoveReviewCopy { path, bytes, .. } if *path == landed && *bytes >= 512)
