@@ -1175,6 +1175,12 @@ export const WORKFLOW = [
     kind: "switch",
   },
   {
+    key: "tasks.free_build",
+    title: "Free build folders after review",
+    about: "Once a task's review passes, shprd deletes its build output (a Rust target/ folder) from its worktree; code, branch and proof stay, and landing checks rebuild what they need.",
+    kind: "switch",
+  },
+  {
     key: "tasks.min_free_gb",
     title: "Keep free on disk",
     about: "No new worker starts while the disk has less free space than this; Off never holds.",

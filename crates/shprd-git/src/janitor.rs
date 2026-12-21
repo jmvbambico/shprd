@@ -773,10 +773,18 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
 /// `<root>/<repo_name>/<run>/` where `<run>` is not the current run; one with an
 /// uncommitted tracked change is listed as [`Action::KeepDirtyWorktree`] and
 /// never removed. A handed-in task (reported, passed or landed) of the current
-/// run has its `target/` removed once it landed or was dropped; a worktree
-/// whose task was only reported is left alone, because its reviewer or a
-/// reopened worker may still be compiling in it.
-pub fn scan(repo: &Path, layout: &Layout, repo_name: &str, state: &RunState) -> Vec<Action> {
+/// run has its `target/` removed once it landed or was dropped; with
+/// `free_on_pass` it also goes once the task's review passed. A worktree whose
+/// task was only reported is left alone, because its reviewer or a reopened
+/// worker may still be compiling in it. A reopened or sent-back task is no
+/// longer passed, so it builds again as before.
+pub fn scan(
+    repo: &Path,
+    layout: &Layout,
+    repo_name: &str,
+    state: &RunState,
+    free_on_pass: bool,
+) -> Vec<Action> {
     let Some(run) = &state.run else {
         return Vec::new();
     };
@@ -873,7 +881,8 @@ pub fn scan(repo: &Path, layout: &Layout, repo_name: &str, state: &RunState) -> 
         let spent = matches!(
             state.tasks.get(&task).map(|entry| entry.status),
             Some(TaskStatus::Integrated | TaskStatus::Dropped)
-        );
+        ) || (free_on_pass
+            && state.tasks.get(&task).map(|entry| entry.status) == Some(TaskStatus::Passed));
         if !spent {
             continue;
         }

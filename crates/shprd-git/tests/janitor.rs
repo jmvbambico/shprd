@@ -689,7 +689,7 @@ fn removes_a_past_run_worktree_keeps_a_dirty_one_and_never_a_branch() {
 
     let events = integrated_run("cur", "T3", &current.branch, &current.path, 1_000);
     let state = fold(&events);
-    let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state);
+    let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state, false);
     assert!(
         actions.contains(&Action::RemovePastWorktree {
             path: clean.path.clone()
@@ -743,7 +743,7 @@ fn removes_target_of_a_handed_in_task_and_reports_the_size() {
 
     let events = integrated_run("cur", "T1", &created.branch, &created.path, 1_000);
     let state = fold(&events);
-    let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state);
+    let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state, false);
     assert_eq!(actions.len(), 1, "{actions:?}");
     assert!(actions[0].describe().contains("2.0 KB"), "{actions:?}");
 
@@ -751,7 +751,7 @@ fn removes_target_of_a_handed_in_task_and_reports_the_size() {
     assert_eq!(janitor::freed_bytes(&outcomes), 2048);
     assert!(!target.exists());
     assert!(created.path.exists(), "only target/ goes");
-    assert!(janitor::scan(&repo.path, &layout, &repo_name(&repo), &state).is_empty());
+    assert!(janitor::scan(&repo.path, &layout, &repo_name(&repo), &state, false).is_empty());
 }
 
 /// Build output of a task that only reported is left alone: its reviewer, or a
@@ -774,7 +774,7 @@ fn keeps_the_build_output_of_a_task_that_only_reported() {
         state.tasks["T1"].status,
         shprd_core::state::TaskStatus::Passed
     );
-    let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state);
+    let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state, false);
     assert!(
         !actions
             .iter()
@@ -782,6 +782,37 @@ fn keeps_the_build_output_of_a_task_that_only_reported() {
         "{actions:?}"
     );
     assert!(target.exists());
+}
+
+/// With `free_on_pass`, a task whose review passed gives its build output back;
+/// the code stays, and a task that only reported keeps it either way.
+#[test]
+fn frees_the_build_output_of_a_passed_task_when_asked() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let created = create_in(&repo, "cur", "T1");
+    let target = created.path.join("target");
+    std::fs::create_dir_all(&target).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(target.join("CACHEDIR.TAG"), b"").unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(target.join("out"), vec![0u8; 64]).unwrap_or_else(|e| panic!("{e}"));
+
+    let mut events = integrated_run("cur", "T1", &created.branch, &created.path, 1_000);
+    events.retain(|e| !matches!(e.kind, EventKind::Integrated { .. }));
+    let state = fold(&events);
+    assert_eq!(
+        state.tasks["T1"].status,
+        shprd_core::state::TaskStatus::Passed
+    );
+    let name = repo_name(&repo);
+    assert!(janitor::scan(&repo.path, &layout, &name, &state, false).is_empty());
+
+    let actions = janitor::scan(&repo.path, &layout, &name, &state, true);
+    assert_eq!(actions.len(), 1, "{actions:?}");
+    for outcome in janitor::execute(&repo.path, &layout, &actions) {
+        assert!(outcome.result.is_ok(), "{outcome:?}");
+    }
+    assert!(!target.exists());
+    assert!(created.path.exists(), "only target/ goes");
 }
 
 #[test]
@@ -804,7 +835,7 @@ fn removes_a_worktree_directly_under_the_repo_root_and_finds_unrecorded_target()
     let mut events = integrated_run("cur", "T3", &current.branch, &current.path, 1_000);
     events.retain(|e| !matches!(e.kind, EventKind::Resource { .. }));
     let state = fold(&events);
-    let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state);
+    let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state, false);
     assert!(
         actions.contains(&Action::RemovePastWorktree { path: flat.clone() }),
         "{actions:?}"
@@ -895,7 +926,7 @@ fn a_build_folder_without_a_cache_tag_is_not_build_output() {
     std::fs::write(target.join("source.rs"), "fn main() {}").unwrap_or_else(|e| panic!("{e}"));
     let events = integrated_run("cur", "T1", &created.branch, &created.path, 1_000);
     let state = fold(&events);
-    assert!(janitor::scan(&repo.path, &layout, &repo_name(&repo), &state).is_empty());
+    assert!(janitor::scan(&repo.path, &layout, &repo_name(&repo), &state, false).is_empty());
 }
 
 /// A worktree whose `.git` git cannot use, with untracked work inside.
@@ -1077,7 +1108,7 @@ fn a_past_runs_shared_build_cache_goes_and_the_open_runs_stays() {
 
     let events = integrated_run("cur", "T1", &current.branch, &current.path, 1_000);
     let state = fold(&events);
-    let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state);
+    let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state, false);
     let removed: Vec<&str> = actions
         .iter()
         .filter_map(|a| match a {
@@ -1176,7 +1207,7 @@ fn removes_the_review_copy_of_a_landed_task_but_not_an_in_progress_one() {
     let landed = make("T1-a1");
     let running = make("T2-a1");
 
-    let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state);
+    let actions = janitor::scan(&repo.path, &layout, &repo_name(&repo), &state, false);
     assert!(
         actions.iter().any(
             |a| matches!(a, Action::RemoveReviewCopy { path, bytes, .. } if *path == landed && *bytes >= 512)
