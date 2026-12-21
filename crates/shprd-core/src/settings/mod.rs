@@ -573,7 +573,7 @@ pub const DEFAULT_MIN_FREE_GB: u32 = 15;
 pub const DEFAULT_CHECK_TIMEOUT_MINS: u32 = 60;
 
 /// Every `tasks.*` key, in the order a settings UI lists them.
-pub const TASK_KEYS: [TaskKey; 26] = [
+pub const TASK_KEYS: [TaskKey; 27] = [
     TaskKey::Merge,
     TaskKey::ReviewRounds,
     TaskKey::MustFix,
