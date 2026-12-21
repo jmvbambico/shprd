@@ -36,6 +36,8 @@ Modes:
     doc-race  answer normally, but the first `doc.get` of `herdr-app` is
               preceded by a newer `doc` event, so its reply is older than the
               event (the late-reply case)
+    fold-lag  answer normally, but hold a terminal t4f2 the fold never hears of
+              (a worker just started, its event not yet delivered)
     status-later
               answer normally; after a `terminal.get` for t20, report it `blocked`
               through the event stream, so a test sees a change arrive after the
@@ -280,6 +282,11 @@ class Fake:
             "seq": 301, "terminal": "t20", "type": "status",
             "data": {"state": "working", "app": "shprd-probe", "progress": 10,
                      "reported": True, "records": {}}})
+        if self.mode == "fold-lag":
+            # A terminal the core holds that the fold was never told about: it
+            # started after the snapshot and its event has not arrived.
+            self.terminals["t4f2"] = terminal(
+                "t4f2", {"shprd.role": "worker", "shprd.task.space": SPACE})
         if self.mode == "missed":
             # A fresh set replacing the map, exactly as `missed` carries it.
             self.terminals["t23"] = terminal(

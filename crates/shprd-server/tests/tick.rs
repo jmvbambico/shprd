@@ -2842,6 +2842,55 @@ fn a_reviewers_findings_file_is_decided_once_by_the_pass() {
     assert_eq!(gates, 1, "one verdict, not one per pass");
 }
 
+/// SHP-83: a reviewer that wrote a valid `findings.json` and then sat open at
+/// its prompt (pi does) is decided by the pass once the file settles, and its
+/// still-open tab is closed by the verdict; the pass never waits for the pane to
+/// exit.
+#[test]
+fn a_reviewer_that_wrote_findings_and_stays_open_is_decided_and_closed() {
+    let fixture = handed_in_and_reviewed();
+    // The file the reviewer wrote after the request, at its real mtime: the pass
+    // must wait out the settle window and then decide, not wait for an exit.
+    let path = shprd_core::review::findings_path(&fixture.reviews(), "r1", "A", 1);
+    std::fs::create_dir_all(path.parent().expect("a packet folder")).expect("mkdir the packet");
+    std::thread::sleep(Duration::from_millis(50));
+    std::fs::write(&path, "[]").expect("write the findings");
+    std::thread::sleep(shprd_core::review::FINDINGS_SETTLE + Duration::from_millis(200));
+
+    // The reviewer's tab: open until the pass closes it. Nothing here ever makes
+    // it exit by itself.
+    let open = Arc::new(Mutex::new(true));
+    let tab = Arc::clone(&open);
+    let mut worker = reviewing(
+        &fixture,
+        Arc::new(|_repo: &Path, task: &str| Ok(format!("started a reviewer on {task}"))),
+    );
+    worker.close_reviewer = Some(Arc::new(move |_repo: &Path, task: &str, attempt: u32| {
+        assert_eq!((task, attempt), ("A", 1));
+        *tab.lock().expect("the tab lock") = false;
+        Ok(())
+    }));
+
+    let report = worker.tick().expect("the pass ran");
+    assert!(
+        report
+            .steps
+            .iter()
+            .any(|step| step.action == "verdict" && step.ok),
+        "{:?}",
+        report.steps
+    );
+    let state = fixture.state();
+    assert_eq!(
+        state.tasks.get("A").expect("the task").status,
+        shprd_core::state::TaskStatus::Passed
+    );
+    assert!(
+        !*open.lock().expect("the tab lock"),
+        "the verdict closed the reviewer's open tab"
+    );
+}
+
 #[test]
 fn a_blocking_finding_fails_the_review_and_sends_the_task_back() {
     let fixture = handed_in_and_reviewed();
@@ -6094,6 +6143,37 @@ fn an_update_whose_checks_fail_sends_the_task_back_with_the_output() {
     assert!(
         state.asks.values().all(|ask| ask.task != "A"),
         "no card for the person"
+    );
+}
+
+/// `tasks.check_timeout_mins` reaches the landing check's `run_gate`: with the
+/// setting at one minute a check that runs for two is stopped at the minute and
+/// the task is sent back naming the limit. A fixed limit (the default is an
+/// hour) would let the check finish and the task land. It takes the minute.
+#[test]
+fn the_check_timeout_setting_is_the_limit_of_the_landing_check() {
+    let fixture = ready_repo(&[("A", "a.txt", "a\n")]);
+    main_moves(&fixture, "other.txt", "landed meanwhile\n");
+    fixture.settings("version = 1\n\n[tasks]\ncheck_timeout_mins = 1\n");
+    let worker = update_worker(&fixture, &["sleep 120"]);
+    let started = std::time::Instant::now();
+    let _ = worker.tick();
+    let took = started.elapsed();
+    let failed = gate_findings(&fixture, "ci");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(
+        failed[0].contains("time limit of 60 seconds"),
+        "the check was stopped at the setting's limit: {failed:?}"
+    );
+    assert!(failed[0].contains("tasks.check_timeout_mins"), "{failed:?}");
+    assert!(
+        took < std::time::Duration::from_secs(110),
+        "stopped at the minute, not run to the end: {took:?}"
+    );
+    assert_ne!(
+        fixture.state().tasks["A"].status,
+        shprd_core::state::TaskStatus::Integrated,
+        "a timed-out check does not land"
     );
 }
 
