@@ -2157,25 +2157,27 @@ test("Reply is reachable by keyboard on a row past 600: Tab through the rows, En
       rendering = false;
     }
   };
-  // The window's Tab key: focus moves to the next control that tracks a handle.
-  const tab = () => {
-    const stops = drawStops();
+  // The window's Tab key: focus moves to the next control after the one holding it.
+  const tabFrom = (stops) => {
     const at = stops.findIndex((n) => focused.has(n.focus));
     const next = stops[at + 1];
     assert.ok(next, "Tab finds a next stop");
     focused.clear();
     focused.add(next.focus);
   };
-  // Start on the first row past row 600 (message 600), then Tab forward to message 650's Reply.
+  // Start a few rows before message 650 (all past row 600), then Tab forward to its Reply.
+  // Each Tab draws the 700-row view once; starting at row 600 made ~100 full draws, which
+  // outran the test runner's 5 s limit.
   drawStops();
   const key650 = view.shownRows.filter((r) => r.kind === "message")[650].key;
-  focused.add(view.handles.get(600, 0));
+  focused.add(view.handles.get(647, 0));
   let reply = null;
-  for (let step = 0; step < 200 && reply === null; step++) {
-    const on = drawStops().find((n) => focused.has(n.focus));
+  for (let step = 0; step < 60 && reply === null; step++) {
+    const stops = drawStops();
+    const on = stops.find((n) => focused.has(n.focus));
     assert.ok(on, "a stop holds focus");
     if (on.idv === `chat-reply-${key650}`) reply = on;
-    else tab();
+    else tabFrom(stops);
   }
   assert.ok(reply, "Tab reaches the Reply of the row at 650");
   assert.ok(reply.kids.includes("↩ Reply") && reply.keydown, "that Reply is shown and handles keys");
