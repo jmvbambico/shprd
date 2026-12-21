@@ -2273,7 +2273,9 @@ fn check_review_repinned(
     check_not_dropped(state, task, provenance)?;
     let found = task_in(state, task)?;
     expect_current_attempt(task, found, attempt)?;
-    if found.status != TaskStatus::Passed {
+    // A task whose failure a person accepted (an override) lands at the commit
+    // that was judged too, so a base-only update moves that commit as well.
+    if found.status != TaskStatus::Passed && !accepted_after_failure(found) {
         return Err(RuleError::WrongStatus {
             task: task.to_string(),
             expected: "Passed",
@@ -6227,6 +6229,57 @@ mod tests {
                 .is_ok()
         );
         log.push(repin(8));
+        let state = folded(&log);
+        let task = state.tasks.get("a").expect("task a");
+        assert_eq!(reviewed_head(task), Some("newcommit"));
+        assert!(may_land(task, "newcommit").is_ok());
+    }
+
+    /// SHP-76 (SHP-73's case): a task that passed review, failed its landing
+    /// check and was given an override has a verdict too, so a base-only update
+    /// moves its reviewed commit like a passed task's.
+    #[test]
+    fn a_repin_moves_the_reviewed_head_of_a_task_whose_failure_was_accepted() {
+        let mut log = reviewable();
+        log.push(passed_review(6, "a", 1, 5));
+        log.push(ev(
+            7,
+            EventKind::GateFailed {
+                task: "a".to_string(),
+                attempt: 1,
+                gate: CI_FAILED_GATE.to_string(),
+                findings: Vec::new(),
+                source: None,
+            },
+        ));
+        let repin = EventKind::ReviewRepinned {
+            task: "a".to_string(),
+            attempt: 1,
+            from: "old".to_string(),
+            head: "newcommit".to_string(),
+        };
+        assert!(
+            folded(&log)
+                .check_as(&Actor::Engine, &repin, 9_000)
+                .is_err(),
+            "a failure nobody accepted has no verdict to carry"
+        );
+        log.push(by(
+            8,
+            Actor::Human,
+            EventKind::Override {
+                task: "a".to_string(),
+                rule: INTEGRATE_AFTER_FAILED_GATE.to_string(),
+                reason: "flaky".to_string(),
+                attempt: None,
+                gate: None,
+            },
+        ));
+        assert!(
+            folded(&log).check_as(&Actor::Engine, &repin, 9_000).is_ok(),
+            "an accepted failure may be re-pinned"
+        );
+        log.push(ev(9, repin));
         let state = folded(&log);
         let task = state.tasks.get("a").expect("task a");
         assert_eq!(reviewed_head(task), Some("newcommit"));

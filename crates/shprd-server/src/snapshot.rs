@@ -472,10 +472,19 @@ pub(crate) fn apply_landing(snapshot: &mut SnapshotDto, waits: &LandWaits) {
         }
         if let Some(reason) = waits.held.get(&task.id) {
             // The person's to act on (send it back or drop it), with no Accept
-            // to press: the reason says why.
+            // to press: the reason says why, on the row as well as the card.
             task.derived.for_you = true;
             task.awaits_accept = false;
             task.accept_blocked = Some(reason.clone());
+            task.derived.reason = Some(reason.clone());
+            continue;
+        }
+        // A Ready row whose Accept the rules refuse (a landing check that
+        // failed, a review that does not count) has no Accept to press either.
+        if let Some(reason) = task.accept_blocked.clone() {
+            task.derived.for_you = true;
+            task.awaits_accept = false;
+            task.derived.reason = Some(reason);
             continue;
         }
         if waits.engine.contains(&task.id) {
@@ -2767,6 +2776,40 @@ mod tests {
             Some("Waiting: the disk is too full")
         );
         assert_eq!(snap.tasks[0].landing_place, Some(1));
+    }
+
+    /// SHP-76: a Ready row whose Accept is withheld says why on the row itself.
+    #[test]
+    fn a_ready_row_with_accept_withheld_says_why_and_has_no_accept() {
+        let held = |reason: &str| {
+            let mut snap = snapshot(&run_with_a_task(), NOW);
+            snap.tasks[0].derived.status = DerivedStatusDto::Ready;
+            snap.tasks[0].derived.for_you = false;
+            snap.tasks[0].awaits_accept = true;
+            let mut waits = LandWaits::default();
+            waits
+                .held
+                .insert(snap.tasks[0].id.clone(), reason.to_string());
+            crate::snapshot::apply_landing(&mut snap, &waits);
+            snap
+        };
+        let snap = held("its branch has commits after its review");
+        assert_eq!(
+            snap.tasks[0].derived.reason.as_deref(),
+            Some("its branch has commits after its review")
+        );
+        assert!(snap.tasks[0].derived.for_you && !snap.tasks[0].awaits_accept);
+        assert!(snap.tasks[0].accept_blocked.is_some());
+        // The rules' own refusal (no hold) reads the same way.
+        let mut snap = snapshot(&run_with_a_task(), NOW);
+        snap.tasks[0].derived.status = DerivedStatusDto::Ready;
+        snap.tasks[0].accept_blocked = Some("a gate failed".to_string());
+        crate::snapshot::apply_landing(&mut snap, &LandWaits::default());
+        assert_eq!(
+            snap.tasks[0].derived.reason.as_deref(),
+            Some("a gate failed")
+        );
+        assert!(!snap.tasks[0].awaits_accept);
     }
 
     #[test]
