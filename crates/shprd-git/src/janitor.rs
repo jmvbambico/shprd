@@ -125,6 +125,19 @@ pub enum Action {
         /// The worktree.
         path: PathBuf,
     },
+    /// Remove a reviewer's disposable copy of the code, `<packet>/worktree`, of a
+    /// task that landed or was dropped.
+    ///
+    /// Only the copy goes: the packet's findings, contract and proof stay for
+    /// the run's pull request and the review gate until the run ends.
+    RemoveReviewCopy {
+        /// The task.
+        task: TaskId,
+        /// The copy, `<reviews>/<run>/<task>-a<N>/worktree`.
+        path: PathBuf,
+        /// Its size in bytes when it was planned.
+        bytes: u64,
+    },
     /// Remove the `target/` build output of a task whose attempt has handed in.
     RemoveBuildOutput {
         /// The task.
@@ -172,6 +185,13 @@ impl Action {
                 format!(
                     "keep past-run worktree (uncommitted change): {}",
                     path.display()
+                )
+            }
+            Self::RemoveReviewCopy { task, path, bytes } => {
+                format!(
+                    "remove review copy {task}: {} ({})",
+                    path.display(),
+                    human_size(*bytes)
                 )
             }
             Self::RemoveBuildOutput { task, path, bytes } => {
@@ -255,6 +275,7 @@ impl Action {
             // are found on disk, and a cleanup they leave no record of is fine.
             Self::RemovePastWorktree { .. }
             | Self::KeepDirtyWorktree { .. }
+            | Self::RemoveReviewCopy { .. }
             | Self::RemoveBuildOutput { .. }
             | Self::RemoveBuildCache { .. } => Vec::new(),
         }
@@ -270,6 +291,7 @@ impl Action {
             | Self::RemoveWorktree { task, .. }
             | Self::DeleteBranch { task, .. }
             | Self::ExpireArchive { task, .. }
+            | Self::RemoveReviewCopy { task, .. }
             | Self::RemoveBuildOutput { task, .. } => Some(task),
             Self::DeleteRemoteBranch { .. }
             | Self::ArchiveReviewPackets { .. }
@@ -710,6 +732,13 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
             Action::RemoveBuildCache { path, .. } => crate::build_cache::remove_dir(layout, path)
                 .map(|_| Vec::new())
                 .map_err(|err| format!("{}: could not be removed: {err}", path.display())),
+                remove_review_copy(repo, path);
+                if std::fs::symlink_metadata(path).is_ok() {
+                    Err(format!("{}: could not be removed", path.display()))
+                } else {
+                    Ok(action.events())
+                }
+            }
             Action::ExpireArchive { ref_name, .. } => archive::expire(repo, ref_name)
                 .map(|()| action.events())
                 .map_err(|err| err.to_string()),
@@ -719,7 +748,7 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
             // succeeds with no event; a folder this step removed records that
             // removal, which is the audit trail the ledger keeps.
             Action::ArchiveReviewPackets { run, dir } => {
-                match archive_review_packets(layout, run, dir) {
+                match archive_review_packets(repo, layout, run, dir) {
                     Ok(true) => Ok(action.events()),
                     Ok(false) => Ok(Vec::new()),
                     Err(err) => Err(err),
@@ -804,6 +833,28 @@ pub fn scan(repo: &Path, layout: &Layout, repo_name: &str, state: &RunState) -> 
             }
         }
     }
+    // A landed or dropped task's reviews are over, so the disposable copies its
+    // reviewers left (each with a full build) go; the packets stay. A review
+    // still in progress belongs to a task that is neither, and is never listed.
+    if let Some(dir) = review_packets_dir(layout, &run.run_id) {
+        for packet in review_packet_folders(&dir) {
+            let name = packet.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let Some(task) = packet_task(name) else {
+                continue;
+            };
+            let spent = state.tasks.get(task).is_some_and(|entry| {
+                matches!(entry.status, TaskStatus::Integrated | TaskStatus::Dropped)
+            });
+            let copy = packet.join(REVIEW_COPY_DIR);
+            if spent && std::fs::symlink_metadata(&copy).is_ok_and(|meta| meta.is_dir()) {
+                actions.push(Action::RemoveReviewCopy {
+                    task: task.to_string(),
+                    bytes: dir_size(&copy),
+                    path: copy,
+                });
+            }
+        }
+    }
     for (task, path) in current {
         let handed_in = state.tasks.get(&task).is_some_and(|entry| {
             matches!(
@@ -868,13 +919,15 @@ pub fn plan_build_cache(
         .collect()
 }
 
-/// Total bytes freed by the build output removals in `outcomes` that succeeded.
+/// Total bytes freed by the build output, review-copy and build cache removals in `outcomes` that succeeded.
 pub fn freed_bytes(outcomes: &[Outcome]) -> u64 {
     outcomes
         .iter()
         .filter(|outcome| outcome.result.is_ok())
         .filter_map(|outcome| match &outcome.action {
-            Action::RemoveBuildOutput { bytes, .. } | Action::RemoveBuildCache { bytes, .. } => {
+            Action::RemoveBuildOutput { bytes, .. }
+            | Action::RemoveReviewCopy { bytes, .. }
+            | Action::RemoveBuildCache { bytes, .. } => {
                 Some(*bytes)
             }
             _ => None,
@@ -1038,7 +1091,12 @@ fn integration_worktree(state: &RunState, layout: &Layout, run_id: &str) -> Opti
 /// records nothing. The path is `<home>/.shprd/reviews/<run>` with a validated
 /// run id, so it is always shprd's own folder — which is why a run that finished
 /// before any earlier record existed still has its folder cleaned.
-fn archive_review_packets(layout: &Layout, run: &str, dir: &Path) -> Result<bool, String> {
+fn archive_review_packets(
+    repo: &Path,
+    layout: &Layout,
+    run: &str,
+    dir: &Path,
+) -> Result<bool, String> {
     // `symlink_metadata` rather than `is_dir`: a link is never followed out of
     // shprd's own folder, so a replacement link is reported, not archived.
     let meta = match std::fs::symlink_metadata(dir) {
@@ -1054,10 +1112,62 @@ fn archive_review_packets(layout: &Layout, run: &str, dir: &Path) -> Result<bool
     }
     let archived = review_archive_dir(layout, run)
         .ok_or_else(|| format!("{run}: not a usable run id for an archive path"))?;
+    // A reviewer's disposable copy of the code (with its build output) is not
+    // part of the packet: it is dropped, never archived.
+    for packet in review_packet_folders(dir) {
+        remove_review_copy(repo, &packet.join(REVIEW_COPY_DIR));
+    }
     archive::archive_dir(dir, &archived).map_err(|err| err.to_string())?;
     std::fs::remove_dir_all(dir)
         .map_err(|err| format!("{}: could not be removed: {err}", dir.display()))?;
     Ok(true)
+}
+
+/// The folder name of a reviewer's disposable copy inside its packet.
+const REVIEW_COPY_DIR: &str = "worktree";
+
+/// The packet folders (`<task>-a<N>`) directly inside a run's review folder,
+/// paired by [`packet_task`] with the task they belong to.
+fn review_packet_folders(run_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(run_dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .and_then(packet_task)
+                .is_some()
+                && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The task a packet folder name (`<task>-a<N>`) belongs to.
+fn packet_task(name: &str) -> Option<&str> {
+    let (task, attempt) = name.rsplit_once("-a")?;
+    (!task.is_empty() && !attempt.is_empty() && attempt.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(task)
+}
+
+/// Removes one reviewer copy: a git worktree first, then whatever is left.
+///
+/// A link is never followed, and a path that is not a folder is left alone.
+fn remove_review_copy(repo: &Path, copy: &Path) {
+    if !std::fs::symlink_metadata(copy).is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
+    if let Some(path) = copy.to_str() {
+        let _ = Git::new(repo).run(&["worktree", "remove", "--force", path]);
+    }
+    if std::fs::symlink_metadata(copy).is_ok() {
+        let _ = std::fs::remove_dir_all(copy);
+    }
+    let _ = Git::new(repo).run(&["worktree", "prune"]);
 }
 
 /// True when a run's review packet folder is spent: the run has finished.
@@ -1258,6 +1368,27 @@ mod tests {
         assert!(
             !archive_of(&layout, "r1").exists(),
             "a plan archives nothing"
+        );
+    }
+
+    #[test]
+    fn archiving_a_finished_runs_packets_leaves_the_review_copies_out() {
+        let (_home, layout, dir) = home_with_packets();
+        let copy = dir.join("T1-a1").join(REVIEW_COPY_DIR);
+        fs::create_dir_all(copy.join("target")).unwrap_or_else(|e| panic!("{e}"));
+        fs::write(copy.join("target/big"), "x").unwrap_or_else(|e| panic!("{e}"));
+        let state = a_run(true, false);
+
+        let actions = plan(&state, &[] as &[Event], &layout, 1_000, DAYS);
+        for outcome in execute(&layout.root, &layout, &actions) {
+            assert!(outcome.result.is_ok(), "{outcome:?}");
+        }
+        assert!(!dir.exists());
+        let archived = archive_of(&layout, "r1");
+        assert!(archived.join("T1-a1/findings.json").is_file());
+        assert!(
+            !archived.join("T1-a1").join(REVIEW_COPY_DIR).exists(),
+            "the copy and its build output are not archived"
         );
     }
 
