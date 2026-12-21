@@ -3113,6 +3113,29 @@ fn switch_exhausted_in(
                 } else if let Some(ended) = reviewer_ended(env, &task, attempt, &reviewer, false) {
                     out.extend(recover_ended(ctx, home, ended));
                 }
+            } else if agent_state == shprd_mux::AgentState::Unknown
+                && let Some(program) = env
+                    .spawn
+                    .programs
+                    .iter()
+                    .find(|program| program.spec.id == reviewer)
+                && let Some(text) = last_reviewer_text(
+                    env,
+                    &program.spec,
+                    &packet_dir(&env.reviews_dir, &env.spawn.run, &task, attempt),
+                    &task,
+                    attempt,
+                    false,
+                )
+            {
+                // The host cannot tell what an open pane is doing (it cannot read
+                // pi's), so the pane never reports `Idle`. The reviewer's own
+                // record is the signal then: its last message, untouched past
+                // the settle window, is a clean verdict, so it is its final word
+                // and is collected without waiting for the pane to exit. Only a
+                // whole verdict counts here (`settled_host` false): a verdict
+                // followed by words may be an interim message.
+                collect_verdict(env, &task, attempt, &text, false);
             }
             continue;
         };
@@ -6631,6 +6654,36 @@ project_dirs = []
         let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
         assert!(packet.join("findings.json").exists());
         assert!(packet.join("findings.collected").exists());
+    }
+
+    /// SHP-83: a pi pane the host cannot read the state of (`Unknown`) that sits
+    /// open after saying its whole verdict is collected from its record, with no
+    /// stuck card and no pane exit.
+    #[test]
+    fn an_open_reviewer_pane_of_unknown_state_that_said_its_verdict_is_collected() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        pi_review_waiting(&scratch, &ctx, false);
+        let mut env = pi_env(&scratch, &ctx);
+        pi_record_for(&scratch, &mut env, FENCED_CLEAN);
+        let mux = FakeMux::default().with_starter_tab();
+        let space = mux
+            .create_space(
+                &spawn::repo_space_name(&scratch.repo_name()),
+                scratch.root(),
+            )
+            .unwrap();
+        let tab = mux.list_tabs(&space.id).unwrap().remove(0);
+        mux.set_state(&tab.root_pane, shprd_mux::AgentState::Unknown);
+        let record = tab_record_path(&env.spawn.briefs_dir, &env.spawn.run, "T1", 1);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, tab.id.as_str()).unwrap();
+        let state = ctx.state().unwrap();
+        assert!(!shprd_core::review::stuck_card_open(&state, "T1"));
+        let waiting = vec![("T1".to_string(), 1, "pi".to_string())];
+        switch_exhausted_in(&mux, &ctx, scratch.home.path(), &env, &state, waiting, 0);
+        let packet = packet_dir(&env.reviews_dir, "t1", "T1", 1);
+        assert!(packet.join("findings.json").exists());
     }
 
     #[test]
