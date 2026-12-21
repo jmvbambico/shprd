@@ -6384,3 +6384,64 @@ fn an_update_waits_while_the_disk_is_below_the_floor_and_runs_when_space_returns
         "the re-check ran by itself once space was back"
     );
 }
+
+/// A task added at `seq` that waits on `dep`.
+fn added_after(seq: u64, id: &str, dep: &str) -> Event {
+    let mut event = added(seq, id);
+    if let EventKind::TaskAdded { deps, .. } = &mut event.kind {
+        deps.push(dep.to_string());
+    }
+    event
+}
+
+#[test]
+fn a_pass_starts_the_tasks_whose_dep_landed_and_the_ones_added_since() {
+    // SHP-69: after a task landed, its dependents and a task added while the
+    // service runs start on the service's next pass, with a slot free.
+    let mut log = vec![started()];
+    log.extend(ready_task(2, "A", "abc", "/wt/A", "shprd/r1/A", 1));
+    log.push(ev(
+        8,
+        EventKind::Integrated {
+            task: String::from("A"),
+            commits: Vec::new(),
+        },
+    ));
+    log.push(added_after(9, "B", "A"));
+    log.push(added_after(10, "C", "A"));
+    let fixture = Fixture::new(log);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let worker = fixture.worker(
+        Arc::new(MuxFacts {
+            mux: Arc::new(shprd_mux::fake::FakeMux::default()),
+            prs: BTreeMap::new(),
+        }),
+        Arc::new(SharedFake::new(vec![])),
+        config(shprd_core::config::MergePolicy::Auto),
+        recording_start(Arc::clone(&calls)),
+    );
+    worker.tick().expect("the pass ran");
+    let started_now = calls.lock().expect("lock").clone();
+    assert_eq!(started_now, vec!["B", "C"], "dependents start");
+
+    // A task added while the service runs starts on the pass after.
+    append(
+        &fixture,
+        Actor::Engine,
+        EventKind::TaskAdded {
+            task: String::from("D"),
+            title: String::from("task D"),
+            scope: Vec::new(),
+            acceptance: vec![String::from("it works")],
+            tags: Vec::new(),
+            skills: Vec::new(),
+            deps: Vec::new(),
+        },
+    );
+    worker.tick().expect("the second pass ran");
+    assert!(
+        calls.lock().expect("lock").contains(&String::from("D")),
+        "{:?}",
+        calls.lock().expect("lock")
+    );
+}
