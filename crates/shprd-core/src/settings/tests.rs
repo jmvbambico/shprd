@@ -521,6 +521,7 @@ fn a_repo_committed_file_may_not_widen_a_guard() {
         ("[tasks]\nmerge = \"auto\"\n", "tasks.merge"),
         ("[tasks]\nmax_running = 10\n", "tasks.max_running"),
         ("[tasks]\ngh_user = \"someone\"\n", "tasks.gh_user"),
+        ("[tasks]\nbuild_cache = \"GOCACHE\"\n", "tasks.build_cache"),
         (
             "[tasks]\nworktree_files = \".env\"\n",
             "tasks.worktree_files",
@@ -1424,6 +1425,39 @@ fn the_gh_account_is_pinned_per_repo_and_empty_by_default() {
     assert_eq!(ask("another"), "");
     let key = Key::parse("land.gh_user").expect("the alias parses");
     assert_eq!(key.kind(), Kind::Text);
+}
+
+#[test]
+fn the_shared_build_cache_is_auto_by_default_and_a_persons_choice() {
+    let file = File::parse(
+        r#"
+        [repos.mine.tasks]
+        build_cache = " off "
+        [repos.blank.tasks]
+        build_cache = "  "
+        "#,
+    )
+    .expect("the file parses");
+    let ask = |repo: &str| {
+        resolve(
+            &file,
+            &Request {
+                repo: Some(repo),
+                repo_file: None,
+                task: None,
+            },
+        )
+        .tasks()
+        .build_cache
+    };
+    assert_eq!(ask("another"), "auto");
+    assert_eq!(ask("mine"), "off");
+    // An empty box is the default, not a switch-off.
+    assert_eq!(ask("blank"), "auto");
+    assert_eq!(
+        Key::parse("tasks.build_cache").expect("parses").kind(),
+        Kind::Text
+    );
 }
 
 #[test]

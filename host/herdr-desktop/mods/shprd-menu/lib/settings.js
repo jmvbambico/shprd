@@ -1195,6 +1195,12 @@ export const WORKFLOW = [
     kind: "text",
   },
   {
+    key: "tasks.build_cache",
+    title: "Shared build cache",
+    about: "The tasks of a run build into one shared folder, so each starts from what earlier ones compiled: auto finds the build tool from the project's files, off shares nothing, or name the variables your tools read their cache folder from (for example GOCACHE). The run's cache is deleted when it closes.",
+    kind: "text",
+  },
+  {
     key: "review.cross_vendor",
     title: "Cross-vendor review",
     about: "A reviewer never shares the worker's vendor, so the review is independent.",

@@ -1392,6 +1392,31 @@ impl Worker {
         ))
     }
 
+    /// The environment that points a build in `worktree` at the run's shared
+    /// build cache (`tasks.build_cache`); empty when nothing is shared.
+    pub(crate) fn build_cache_env(
+        &self,
+        run: &str,
+        worktree: &std::path::Path,
+    ) -> Vec<(String, Option<String>)> {
+        use shprd_core::settings::Loaded;
+
+        let Ok(loaded) = Loaded::read(&self.home, Some(&self.repo)) else {
+            return Vec::new();
+        };
+        let Some(repo_name) = self.repo.file_name().map(|n| n.to_string_lossy()) else {
+            return Vec::new();
+        };
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        shprd_git::build_cache::env(
+            &loaded.resolve(None).tasks().build_cache,
+            worktree,
+            &layout,
+            &repo_name,
+            run,
+        )
+    }
+
     /// The janitor's disk cleanup, for a start that found the disk below its
     /// floor: past runs' worktrees and handed-in tasks' build output.
     fn clean_for_space(&self, layout: &Layout) {
@@ -1411,7 +1436,14 @@ impl Worker {
         let Ok(Some(lock)) = integrate::try_lock_run_in(layout, &name, &run.run_id) else {
             return;
         };
-        let actions = shprd_git::janitor::scan(&self.repo, layout, &name, &state);
+        let mut actions = shprd_git::janitor::scan(&self.repo, layout, &name, &state);
+        // Below the floor the open run's shared build cache goes too, unless a
+        // task is building in it; the next build fills it again.
+        let wanted: Vec<_> = shprd_git::janitor::plan_build_cache(layout, &name, &state, true)
+            .into_iter()
+            .filter(|action| !actions.contains(action))
+            .collect();
+        actions.extend(wanted);
         for outcome in shprd_git::janitor::execute(&self.repo, layout, &actions) {
             match outcome.result {
                 // One action's events (an archive ref and the branch it
@@ -2422,11 +2454,15 @@ impl Worker {
                         "Bringing the base in changed this task's own lines.",
                     );
                 }
+                let cache_env = match one.state.run.as_ref() {
+                    Some(run) => self.build_cache_env(&run.run_id, worktree),
+                    None => Vec::new(),
+                };
                 let run = shprd_git::gate::run_gate(
                     worktree,
                     &one.config.gates.worker,
                     Duration::from_secs(600),
-                    &[],
+                    &cache_env,
                 );
                 if run.passed {
                     return Ok(true);
