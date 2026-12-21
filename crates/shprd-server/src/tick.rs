@@ -2618,11 +2618,9 @@ impl Worker {
     /// anything was recorded.
     fn repin_unchanged(&self, state: &RunState) -> bool {
         let mut any = false;
-        for task in state
-            .tasks
-            .values()
-            .filter(|task| task.status == TaskStatus::Passed)
-        {
+        for task in state.tasks.values().filter(|task| {
+            task.status == TaskStatus::Passed || shprd_core::rules::accepted_after_failure(task)
+        }) {
             let Some(kind) = repin_event(&self.repo, self.local, state, task) else {
                 continue;
             };
