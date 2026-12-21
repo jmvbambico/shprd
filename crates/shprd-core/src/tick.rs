@@ -918,11 +918,12 @@ fn already_told(state: &RunState, task: &str, marker: &str) -> bool {
 }
 
 /// How many tasks count as running: one per task an agent is live on, or whose
-/// derived status is working or merging.
+/// task status is working (see `is_running`).
 ///
-/// A task that reported and waits on its landing is not running an agent any
-/// more, so it frees its slot; its worktree is still held, which is a different
-/// limit shprd does not need yet.
+/// A task that reported and waits on its review, its merge or the landing queue
+/// is not running an agent any more, so it frees its slot even though the board
+/// reads it as Working; its worktree is still held, which is a different limit
+/// shprd does not need yet.
 fn running_count(state: &RunState, facts: &Facts, phases: &BTreeMap<String, Phase>) -> u32 {
     state
         .tasks
