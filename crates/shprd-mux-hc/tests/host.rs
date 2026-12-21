@@ -851,3 +851,15 @@ fn an_agent_handle_finds_its_live_pane_and_a_gone_one_finds_nothing() {
         .expect("not a term handle");
     assert_eq!(other, None);
 }
+
+/// SHP-81: a worker just started (after a reopen or a hand-off) is live in the
+/// core before the host's fold has heard of it; its handle still finds its pane.
+#[test]
+fn an_agent_the_fold_has_not_heard_of_yet_is_still_found() {
+    use shprd_mux::TabId;
+    let (_fake, host) = host("fold-lag");
+    let found = host
+        .agent_pane(&TabId::new("term:t4f2"))
+        .expect("the core answers");
+    assert_eq!(found, Some(PaneId::new("t4f2")));
+}

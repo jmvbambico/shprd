@@ -1512,10 +1512,21 @@ impl Host for HcHost {
                 "herdr-core has not sent its terminals yet",
             ));
         }
-        Ok(state
-            .terminal(address)
-            .filter(|terminal| !is_foreign_agent(terminal))
-            .map(|terminal| PaneId::new(terminal.bare_address().to_string())))
+        if let Some(terminal) = state.terminal(address) {
+            return Ok((!is_foreign_agent(terminal))
+                .then(|| PaneId::new(terminal.bare_address().to_string())));
+        }
+        drop(state);
+        // The fold follows the core's event stream and can trail a terminal that
+        // was just started (a reopen, a hand-off): the terminal is live, but the
+        // fold has not heard of it yet. Ask the core itself before saying it is
+        // gone.
+        match self.terminal(&PaneId::new(address)) {
+            Ok(terminal) if is_foreign_agent(&terminal) => Ok(None),
+            Ok(terminal) => Ok(Some(PaneId::new(terminal.bare_address().to_string()))),
+            Err(MuxError::NotFound { .. }) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// Every headless agent, from the core's own fold by label.
