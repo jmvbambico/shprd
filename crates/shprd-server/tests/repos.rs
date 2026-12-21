@@ -1129,14 +1129,35 @@ async fn an_answer_goes_to_the_repository_it_names_and_each_refusal_is_plain() {
     assert_eq!(logged(&first), 0, "the first log is untouched");
 }
 
-/// A factory whose `root_of` is slow (as git is) and counts its calls.
+/// A gate a test closes to hold `root_of` calls (as a slow git would) until it opens it.
+#[derive(Debug, Default)]
+struct Gate {
+    closed: std::sync::Mutex<bool>,
+    opened: std::sync::Condvar,
+}
+
+impl Gate {
+    fn set_closed(&self, closed: bool) {
+        *self.closed.lock().unwrap() = closed;
+        self.opened.notify_all();
+    }
+
+    fn wait_open(&self) {
+        let mut closed = self.closed.lock().unwrap();
+        while *closed {
+            closed = self.opened.wait(closed).unwrap();
+        }
+    }
+}
+
+/// A factory whose `root_of` counts its calls and waits while its gate is closed.
 #[derive(Debug)]
-struct Slow(Arc<std::sync::atomic::AtomicUsize>);
+struct Slow(Arc<std::sync::atomic::AtomicUsize>, Arc<Gate>);
 
 impl RepoFactory for Slow {
     fn root_of(&self, folder: &Path) -> PathBuf {
         self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        std::thread::sleep(std::time::Duration::from_millis(40));
+        self.1.wait_open();
         folder
             .ancestors()
             .find(|dir| dir.join(".git").exists())
@@ -1163,10 +1184,17 @@ fn repo_folder(name: &str) -> (tempfile::TempDir, String) {
 }
 
 async fn slow_service(calls: &Arc<std::sync::atomic::AtomicUsize>) -> (tempfile::TempDir, Service) {
+    gated_service(calls, &Arc::new(Gate::default())).await
+}
+
+async fn gated_service(
+    calls: &Arc<std::sync::atomic::AtomicUsize>,
+    gate: &Arc<Gate>,
+) -> (tempfile::TempDir, Service) {
     let state = tempfile::tempdir().unwrap();
     let service = Service::start(Config::service(
         state.path().join("shprd"),
-        Arc::new(Slow(Arc::clone(calls))),
+        Arc::new(Slow(Arc::clone(calls), Arc::clone(gate))),
     ))
     .await
     .expect("the service starts");
@@ -1182,9 +1210,7 @@ async fn a_repeat_register_is_a_map_read_with_no_git_call() {
     let registry = service.registry();
     let first = registry.register_folder(Path::new(&shop), false).unwrap();
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    let start = std::time::Instant::now();
     let again = registry.register_folder(Path::new(&shop), false).unwrap();
-    assert!(start.elapsed() < std::time::Duration::from_millis(5));
     assert_eq!(again, first);
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
@@ -1192,11 +1218,22 @@ async fn a_repeat_register_is_a_map_read_with_no_git_call() {
 #[tokio::test]
 async fn eight_parallel_repeat_registers_do_not_queue() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (_state, service) = slow_service(&calls).await;
+    let gate = Arc::new(Gate::default());
+    let (_state, service) = gated_service(&calls, &gate).await;
     let (_dir, shop) = repo_folder("shop");
+    let (_other_dir, other) = repo_folder("other");
     let registry = service.registry().clone();
     registry.register_folder(Path::new(&shop), false).unwrap();
-    let start = std::time::Instant::now();
+    // A first register of another folder is stuck in the factory's git call.
+    gate.set_closed(true);
+    let stuck = {
+        let registry = registry.clone();
+        std::thread::spawn(move || registry.register_folder(Path::new(&other), false).unwrap())
+    };
+    while calls.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+        std::thread::yield_now();
+    }
+    // Repeat registers of the known folder still finish while it is stuck.
     let handles: Vec<_> = (0..8)
         .map(|_| {
             let registry = registry.clone();
@@ -1207,8 +1244,9 @@ async fn eight_parallel_repeat_registers_do_not_queue() {
     for handle in handles {
         handle.join().unwrap();
     }
-    assert!(start.elapsed() < std::time::Duration::from_millis(30));
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    gate.set_closed(false);
+    stuck.join().unwrap();
 }
 
 #[tokio::test]
