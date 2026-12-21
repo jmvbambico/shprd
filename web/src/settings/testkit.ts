@@ -94,6 +94,7 @@ export function settings(overrides: SettingsValueDto[] = [], extra: Partial<Sett
     row("tasks.start_notes", "Be kind."),
     row("tasks.protected_paths", ""),
     row("tasks.min_free_gb", 3),
+    row("tasks.check_timeout_mins", 60),
     row("tasks.tick_secs", 15),
     row("tasks.news_settle_secs", 5),
     row("review.cross_vendor", true),
