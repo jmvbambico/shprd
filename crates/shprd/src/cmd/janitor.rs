@@ -227,6 +227,33 @@ pub fn sweep_closed_run(ctx: &Ctx, home: Option<&Path>, state: &RunState) {
     }
 }
 
+/// Deletes the shared build cache (`tasks.build_cache`) of the run that just
+/// ended, however it ended: it holds no work, only compiler output. Best
+/// effort: a failure is printed, never returned.
+pub fn remove_run_build_cache(ctx: &Ctx, home: Option<&Path>, state: &RunState) {
+    let Some(run) = state.run.as_ref() else {
+        return;
+    };
+    let Ok(layout) = resolve_layout(home, &ctx.root) else {
+        return;
+    };
+    let Ok(repo_name) = crate::cmd::land::repo_name(ctx) else {
+        return;
+    };
+    match shprd_git::build_cache::remove_run(&layout, &repo_name, &run.run_id) {
+        Ok(0) => {}
+        Ok(bytes) => {
+            if !ctx.json {
+                println!(
+                    "removed the run's shared build cache ({})",
+                    shprd_git::janitor::human_size(bytes)
+                );
+            }
+        }
+        Err(err) => eprintln!("could not remove the run's shared build cache: {err}"),
+    }
+}
+
 /// `shprd janitor --closed-runs`: plan, or with `--apply` carry out, the sweep
 /// of what landed in runs that are over.
 fn closed_runs_verb(

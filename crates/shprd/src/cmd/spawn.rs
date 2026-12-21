@@ -1131,6 +1131,15 @@ pub(crate) fn open_agent(
             data: env.data_dir.env_value().map(Path::to_path_buf),
         },
     ));
+    // The run's tasks share one build cache, so this worker's first build
+    // reuses what earlier tasks compiled (`tasks.build_cache`).
+    pairs.extend(shprd_git::build_cache::env(
+        &env.settings.resolve(None).tasks().build_cache,
+        &worktree.path,
+        &env.layout,
+        &env.repo_name,
+        &env.run,
+    ));
     // An older coordinator launch left an edit-deny rule in its shell; a worker
     // started from that shell must not inherit it.
     if env
@@ -7625,6 +7634,46 @@ project_dirs = []
             writes(&mux),
             vec![(launched.root_pane.as_str().to_string(), "hello".to_string())],
             "the run's own pane is used, not the service's record"
+        );
+    }
+
+    /// A worker starts with its build tools pointed at the run's shared cache,
+    /// and not at all when the setting is `off`.
+    #[test]
+    fn spawn_points_the_workers_build_cache_at_the_runs_shared_folder() {
+        let started_with = |setting: &str| {
+            let scratch = Scratch::new();
+            let ctx = scratch.ctx();
+            let env =
+                scratch.spawn_env_with(&ctx, &format!("[tasks]\nbuild_cache = \"{setting}\"\n"));
+            let mux = FakeMux::default().with_ready_agent();
+            spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+            let pairs = mux
+                .calls()
+                .into_iter()
+                .find_map(|call| match call {
+                    Call::Spawn(_, _, _, pairs, _) => Some(pairs),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("the CLI was not started"));
+            let shared = env
+                .layout
+                .root
+                .join(&env.repo_name)
+                .join(".build-cache")
+                .join("t1")
+                .join("gocache");
+            (pairs, shared)
+        };
+        let (pairs, shared) = started_with("GOCACHE");
+        assert!(
+            pairs.contains(&("GOCACHE".to_string(), Some(shared.display().to_string()))),
+            "{pairs:?}"
+        );
+        let (pairs, _) = started_with("off");
+        assert!(
+            !pairs.iter().any(|(name, _)| name == "GOCACHE"),
+            "{pairs:?}"
         );
     }
 

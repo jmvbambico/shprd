@@ -147,6 +147,15 @@ pub enum Action {
         /// Its size in bytes when it was planned.
         bytes: u64,
     },
+    /// Remove a run's shared build cache (`tasks.build_cache`).
+    RemoveBuildCache {
+        /// The run the cache belongs to.
+        run: String,
+        /// Its folder under the worktree root.
+        path: PathBuf,
+        /// Its size in bytes when it was planned.
+        bytes: u64,
+    },
 }
 
 impl Action {
@@ -188,6 +197,13 @@ impl Action {
             Self::RemoveBuildOutput { task, path, bytes } => {
                 format!(
                     "remove build output {task}: {} ({})",
+                    path.display(),
+                    human_size(*bytes)
+                )
+            }
+            Self::RemoveBuildCache { run, path, bytes } => {
+                format!(
+                    "remove shared build cache of run {run}: {} ({})",
                     path.display(),
                     human_size(*bytes)
                 )
@@ -260,7 +276,8 @@ impl Action {
             Self::RemovePastWorktree { .. }
             | Self::KeepDirtyWorktree { .. }
             | Self::RemoveReviewCopy { .. }
-            | Self::RemoveBuildOutput { .. } => Vec::new(),
+            | Self::RemoveBuildOutput { .. }
+            | Self::RemoveBuildCache { .. } => Vec::new(),
         }
     }
 
@@ -279,7 +296,8 @@ impl Action {
             Self::DeleteRemoteBranch { .. }
             | Self::ArchiveReviewPackets { .. }
             | Self::RemovePastWorktree { .. }
-            | Self::KeepDirtyWorktree { .. } => None,
+            | Self::KeepDirtyWorktree { .. }
+            | Self::RemoveBuildCache { .. } => None,
         }
     }
 }
@@ -711,6 +729,9 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
                     }
                 }
             }
+            Action::RemoveBuildCache { path, .. } => crate::build_cache::remove_dir(layout, path)
+                .map(|_| Vec::new())
+                .map_err(|err| format!("{}: could not be removed: {err}", path.display())),
             Action::RemoveReviewCopy { path, .. } => {
                 remove_review_copy(repo, path);
                 if std::fs::symlink_metadata(path).is_ok() {
@@ -878,18 +899,45 @@ pub fn scan(
             });
         }
     }
+    actions.extend(plan_build_cache(layout, repo_name, state, false));
     actions
 }
 
-/// Total bytes freed by the build output and review-copy removals in `outcomes` that succeeded.
+/// The shared build caches (`tasks.build_cache`) that can go: every past run's,
+/// and with `include_current` the open run's too, which only a start held by the
+/// disk floor asks for. The open run's cache is kept while any task is `Working`,
+/// because removing a build folder under a running build fails that build.
+pub fn plan_build_cache(
+    layout: &Layout,
+    repo_name: &str,
+    state: &RunState,
+    include_current: bool,
+) -> Vec<Action> {
+    let current = state.run.as_ref().map(|run| run.run_id.as_str());
+    let building = state
+        .tasks
+        .values()
+        .any(|entry| entry.status == TaskStatus::Working);
+    crate::build_cache::runs(layout, repo_name)
+        .into_iter()
+        .filter(|(run, _)| Some(run.as_str()) != current || (include_current && !building))
+        .map(|(run, path)| Action::RemoveBuildCache {
+            bytes: dir_size(&path),
+            run,
+            path,
+        })
+        .collect()
+}
+
+/// Total bytes freed by the build output, review-copy and build cache removals in `outcomes` that succeeded.
 pub fn freed_bytes(outcomes: &[Outcome]) -> u64 {
     outcomes
         .iter()
         .filter(|outcome| outcome.result.is_ok())
         .filter_map(|outcome| match &outcome.action {
-            Action::RemoveBuildOutput { bytes, .. } | Action::RemoveReviewCopy { bytes, .. } => {
-                Some(*bytes)
-            }
+            Action::RemoveBuildOutput { bytes, .. }
+            | Action::RemoveReviewCopy { bytes, .. }
+            | Action::RemoveBuildCache { bytes, .. } => Some(*bytes),
             _ => None,
         })
         .sum()

@@ -4,6 +4,7 @@
 //! never a shell, so a branch name or a path can never turn into a command.
 
 pub mod archive;
+pub mod build_cache;
 pub mod changed;
 pub mod forge;
 pub mod forge_cache;

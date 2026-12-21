@@ -557,7 +557,13 @@ pub enum TaskKey {
     GhUser,
     /// The three-letter prefix of auto-assigned task ids; empty derives it from the repository's name.
     IdPrefix,
+    /// What one run's tasks share to build once: `auto`, `off`, or the build tools' folder variables.
+    BuildCache,
 }
+
+/// What `tasks.build_cache` holds when nothing sets it: the build tool is found
+/// from the files in the worktree.
+pub const DEFAULT_BUILD_CACHE: &str = "auto";
 
 /// The free gigabytes `tasks.min_free_gb` keeps when nothing sets it.
 pub const DEFAULT_MIN_FREE_GB: u32 = 15;
@@ -567,7 +573,7 @@ pub const DEFAULT_MIN_FREE_GB: u32 = 15;
 pub const DEFAULT_CHECK_TIMEOUT_MINS: u32 = 60;
 
 /// Every `tasks.*` key, in the order a settings UI lists them.
-pub const TASK_KEYS: [TaskKey; 26] = [
+pub const TASK_KEYS: [TaskKey; 27] = [
     TaskKey::Merge,
     TaskKey::ReviewRounds,
     TaskKey::MustFix,
@@ -594,6 +600,7 @@ pub const TASK_KEYS: [TaskKey; 26] = [
     TaskKey::CheckTimeoutMins,
     TaskKey::GhUser,
     TaskKey::IdPrefix,
+    TaskKey::BuildCache,
 ];
 
 impl TaskKey {
@@ -626,6 +633,7 @@ impl TaskKey {
             Self::CheckTimeoutMins => "check_timeout_mins",
             Self::GhUser => "gh_user",
             Self::IdPrefix => "id_prefix",
+            Self::BuildCache => "build_cache",
         }
     }
 
@@ -1727,6 +1735,10 @@ pub fn builtin() -> Layer {
     layer.set(Key::Task(TaskKey::GhUser), Value::Text(String::new()));
     layer.set(Key::Task(TaskKey::IdPrefix), Value::Text(String::new()));
     layer.set(
+        Key::Task(TaskKey::BuildCache),
+        Value::Text(DEFAULT_BUILD_CACHE.to_owned()),
+    );
+    layer.set(
         Key::Task(TaskKey::Branch),
         Value::Text(DEFAULT_BRANCH.to_owned()),
     );
@@ -2289,6 +2301,9 @@ pub struct Tasks {
     pub gh_user: String,
     /// The prefix of auto-assigned task ids (e.g. `SHP`); empty derives it from the repository's name.
     pub id_prefix: String,
+    /// What one run's tasks share to build once: `auto`, `off`, or a list of
+    /// environment variable names a build tool reads its cache folder from.
+    pub build_cache: String,
     /// The pattern new tasks' branches are named after.
     pub branch: String,
     /// Words put into a task's brief when it starts.
@@ -2536,6 +2551,12 @@ impl Resolved {
                 .text(TaskKey::IdPrefix)
                 .unwrap_or_default()
                 .trim()
+                .to_owned(),
+            build_cache: self
+                .text(TaskKey::BuildCache)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .unwrap_or(DEFAULT_BUILD_CACHE)
                 .to_owned(),
             branch: self
                 .text(TaskKey::Branch)
