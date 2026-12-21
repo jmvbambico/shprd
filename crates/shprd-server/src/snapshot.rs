@@ -2739,6 +2739,9 @@ mod tests {
     fn a_ready_task_the_engine_lands_reads_landing_and_not_for_you() {
         let mut snap = snapshot(&run_with_a_task(), NOW);
         snap.tasks[0].derived.status = DerivedStatusDto::Ready;
+        // A row the rules let land: a bare fixture has no review, so its Accept
+        // reads as refused unless cleared here.
+        snap.tasks[0].accept_blocked = None;
         let mut waits = LandWaits::default();
         // Waiting on the person (protected, or the policy asks): Ready, For you,
         // and it carries the Accept.
@@ -2763,6 +2766,7 @@ mod tests {
     fn queued_tasks_show_their_place_and_the_disk_wait_on_the_head() {
         let mut snap = snapshot(&run_with_a_task(), NOW);
         snap.tasks[0].derived.status = DerivedStatusDto::Ready;
+        snap.tasks[0].accept_blocked = None;
         let mut waits = LandWaits::default();
         waits.engine.insert("T1".to_string());
         waits.queue = vec!["T0".into(), "T1".into(), "T2".into()];
@@ -2778,6 +2782,7 @@ mod tests {
         // The head waiting on the free-disk floor says so on its own row.
         let mut snap = snapshot(&run_with_a_task(), NOW);
         snap.tasks[0].derived.status = DerivedStatusDto::Ready;
+        snap.tasks[0].accept_blocked = None;
         waits.queue = vec!["T1".into(), "T2".into()];
         waits.hold = Some((
             "T1".to_string(),
@@ -2864,6 +2869,7 @@ mod tests {
         };
         // Ready and the engine lands it: Review.
         snap.tasks[0].derived.status = DerivedStatusDto::Ready;
+        snap.tasks[0].accept_blocked = None;
         snap.tasks[0].derived.for_you = false;
         assert_eq!(words(&mut snap), crate::dto::RowActionDto::Review);
         // Ready and it waits for the person's Accept.
@@ -2962,6 +2968,13 @@ mod tests {
         std::sync::Arc::make_mut(&mut state.asks)
             .insert(("T7".to_string(), "ask-1".to_string()), ask);
         let mut snap = snapshot(&state, NOW);
+        // T5 and T6 are land-ready: bare fixtures have no review, so clear the
+        // refusal the rules would otherwise read on them.
+        for task in &mut snap.tasks {
+            if matches!(task.id.as_str(), "T5" | "T6") {
+                task.accept_blocked = None;
+            }
+        }
         let mut landing = LandWaits::default();
         landing.engine.insert("T6".to_string());
         landing.person.insert("T5".to_string());
