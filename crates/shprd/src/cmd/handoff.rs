@@ -647,6 +647,23 @@ pub fn handoff(
             )));
         }
     };
+    // The record must name an address the host can find: one it cannot would
+    // make every later prompt say "no open tab" for a task that has a worker.
+    if host_has(mux, &tab_id) == Some(false) {
+        spawn::close_tab(mux, &tab_id);
+        escalate(
+            env,
+            &task.id,
+            &format!(
+                "hand-off to {} started, but the host cannot find its tab {tab_id}",
+                to.agent
+            ),
+            "retry the hand-off",
+        );
+        return Err(CliError::other(anyhow!(
+            "the host cannot find the tab {tab_id} the new agent started in; hand-off aborted"
+        )));
+    }
     // The record follows the tab: a later prompt must reach the newcomer, not
     // the tab this hand-off just closed.
     let record = spawn::tab_path(&env.briefs_dir, &env.run, &task.id, attempt.n);
@@ -744,11 +761,33 @@ fn close_old_tab(
     }
     let tab = TabId::new(id);
     match mux.close_tab(&tab) {
-        Ok(()) | Err(MuxError::NotFound { .. }) => Ok(OldTab::Stopped),
-        Err(err) => Err(CliError::other(anyhow!(
-            "the outgoing agent's tab {tab} is still open: {err}"
-        ))),
+        Ok(()) | Err(MuxError::NotFound { .. }) => {}
+        Err(err) => {
+            return Err(CliError::other(anyhow!(
+                "the outgoing agent's tab {tab} is still open: {err}"
+            )));
+        }
     }
+    // A host that answers "no such tab" (or "closed") can still be running the
+    // worker under that address, drawn into a tab it no longer lists by handle.
+    // Launching the newcomer then would put two agents in one worktree and
+    // leave the record pointing at the wrong one, so say so instead.
+    if host_has(mux, &tab) == Some(true) {
+        return Err(CliError::other(anyhow!(
+            "the outgoing agent at {tab} is still running after its tab was closed"
+        )));
+    }
+    Ok(OldTab::Stopped)
+}
+
+/// Whether the host has a tab or agent at `tab`: `Some(false)` only when the
+/// host answered and does not, `None` when it could not be asked.
+fn host_has(mux: &dyn Host, tab: &TabId) -> Option<bool> {
+    let handles = spawn::all_handles(mux).ok()?;
+    if handles.iter().any(|found| &found.id == tab) {
+        return Some(true);
+    }
+    Some(mux.agent_pane(tab).ok()?.is_some())
 }
 
 /// Records something a human has to decide, warning when the log refuses it.
@@ -1139,6 +1178,60 @@ project_dirs = []
             .unwrap_or_else(|| panic!("no tab was created by the hand-off"));
         assert_eq!(created, worktree, "the newcomer sits elsewhere");
         assert_eq!(report.tab, "pi·T1");
+    }
+
+    /// The whole path: a hand-off, then the prompt the board sends, reaches
+    /// the newcomer's pane and not the closed one.
+    #[test]
+    fn a_prompt_after_a_hand_off_reaches_the_new_worker() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        handoff(&mux, &env, &request(None)).unwrap_or_else(|err| panic!("{err}"));
+
+        spawn::prompt_in(&mux, scratch.home.path(), &ctx, "T1", "keep going")
+            .unwrap_or_else(|err| panic!("{err}"));
+
+        let tabs = spawn::all_handles(&mux).unwrap_or_default();
+        assert_eq!(tabs.len(), 1, "{tabs:?}");
+        let wrote = mux.calls().iter().any(|call| {
+            matches!(call, Call::Write(pane, text, _)
+                if pane == &tabs[0].root_pane && text == "keep going")
+        });
+        assert!(wrote, "the prompt did not reach {:?}", tabs[0].root_pane);
+    }
+
+    /// A host that forgets the old tab while its worker still runs must not
+    /// get a second worker and a record that points at the wrong one.
+    #[test]
+    fn a_hand_off_that_finds_the_old_worker_still_live_says_so() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        let record = spawn::tab_path(&env.briefs_dir, &env.run, "T1", 1);
+        let old = std::fs::read_to_string(&record).unwrap_or_default();
+        let mut mux = mux;
+        mux.forgetting_tab_closes(None);
+        let opened = tabs_created(&mux);
+
+        let err = match handoff(&mux, &env, &request(None)) {
+            Ok(report) => panic!("handed off to {} anyway", report.to),
+            Err(err) => err,
+        };
+
+        assert!(err.to_string().contains("still running"), "{err}");
+        assert_eq!(tabs_created(&mux), opened, "a second agent was launched");
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap_or_default(),
+            old,
+            "the record moved"
+        );
+        spawn::prompt_in(&mux, scratch.home.path(), &ctx, "T1", "hello")
+            .unwrap_or_else(|err| panic!("the live worker is unreachable: {err}"));
     }
 
     #[test]

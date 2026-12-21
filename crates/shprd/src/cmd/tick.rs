@@ -205,24 +205,7 @@ pub(crate) fn worker_with_hub(
     let close_reviewer_host = std::sync::Arc::clone(&host);
     let close_reviewer: Option<shprd_server::ReviewCloser> = (!record_only()).then(|| {
         std::sync::Arc::new(move |repo: &Path, task: &str, attempt: u32| {
-            let (run, briefs) = run_and_briefs(repo, &close_home)?;
-            let closed = crate::cmd::review::close_reviewer(
-                &*close_reviewer_host,
-                &briefs,
-                &run,
-                task,
-                attempt,
-            )
-            .map_err(|err| err.to_string());
-            // The verdict is recorded, so the reviewer's disposable copy of the
-            // code (and its build output) goes with its tab, as the verb does.
-            if let Ok(layout) = crate::ctx::resolve_layout(Some(&close_home), repo) {
-                crate::cmd::review::discard_copy(
-                    repo,
-                    &crate::cmd::review::packet_dir(&layout.reviews_root(), &run, task, attempt),
-                );
-            }
-            closed
+            close_reviewer_and_copy(&*close_reviewer_host, repo, &close_home, task, attempt)
         }) as shprd_server::ReviewCloser
     });
     // A reviewer whose account is spent hands its review to the next reviewer in
@@ -399,6 +382,30 @@ fn run_and_briefs(repo: &Path, home: &Path) -> Result<(String, PathBuf), String>
     Ok((run, layout.briefs_dir()))
 }
 
+/// Closes the reviewer's tab for one attempt and throws its review copy away.
+///
+/// The verdict is recorded, so the reviewer's disposable copy of the code (and
+/// its build output) goes with its tab, as the verb does. A copy that is gone
+/// already is fine; a close the host refuses comes back as the reason.
+fn close_reviewer_and_copy(
+    host: &dyn Host,
+    repo: &Path,
+    home: &Path,
+    task: &str,
+    attempt: u32,
+) -> Result<(), String> {
+    let (run, briefs) = run_and_briefs(repo, home)?;
+    let closed = crate::cmd::review::close_reviewer(host, &briefs, &run, task, attempt)
+        .map_err(|err| err.to_string());
+    if let Ok(layout) = crate::ctx::resolve_layout(Some(home), repo) {
+        crate::cmd::review::discard_copy(
+            repo,
+            &crate::cmd::review::packet_dir(&layout.reviews_root(), &run, task, attempt),
+        );
+    }
+    closed
+}
+
 /// How long a change must hold before the coordinator is told, ms.
 ///
 /// It is the settings model's `tasks.news_settle_secs`, whose built-in value is
@@ -556,5 +563,69 @@ fn print_report(ctx: &Ctx, args: &TickArgs, report: &TickReport) {
             ),
             None => println!("{mark} {} {}: {}", step.action, step.task, step.detail),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shprd_core::event::EventKind;
+    use shprd_mux::fake::FakeMux;
+    use std::process::Command;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "shprd test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "shprd test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap_or_else(|err| panic!("git {args:?}: {err}"));
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
+
+    /// The close-reviewer closure's verdict-time cleanup: the review copy, with
+    /// the build output the reviewer left in it, is gone once the close ran.
+    #[test]
+    fn closing_a_reviewer_removes_its_review_copy_and_build_output() {
+        let repo = tempfile::TempDir::new().unwrap_or_else(|err| panic!("{err}"));
+        let home = tempfile::TempDir::new().unwrap_or_else(|err| panic!("{err}"));
+        let root = repo.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("README.md"), "shprd test\n").unwrap_or_default();
+        git(root, &["add", "."]);
+        git(root, &["commit", "-q", "-m", "first"]);
+        let ctx = Ctx::new(root.to_path_buf(), Actor::Human, false, true);
+        ctx.commit(EventKind::RunStarted {
+            run_id: "t1".to_string(),
+            repo: root.display().to_string(),
+            base_branch: "main".to_string(),
+            integration_branch: "main".to_string(),
+        })
+        .unwrap_or_else(|err| panic!("{err}"));
+
+        let layout = crate::ctx::resolve_layout(Some(home.path()), root)
+            .unwrap_or_else(|err| panic!("{err}"));
+        let packet = crate::cmd::review::packet_dir(&layout.reviews_root(), "t1", "T1", 1);
+        std::fs::create_dir_all(&packet).unwrap_or_default();
+        let copy = crate::cmd::review::make_copy(root, &packet, "HEAD")
+            .unwrap_or_else(|err| panic!("{err}"));
+        // What a reviewer's build leaves behind.
+        let build = copy.join("target").join("debug");
+        std::fs::create_dir_all(&build).unwrap_or_default();
+        std::fs::write(build.join("artifact"), "built").unwrap_or_default();
+        assert!(build.join("artifact").is_file());
+
+        close_reviewer_and_copy(&FakeMux::default(), root, home.path(), "T1", 1)
+            .unwrap_or_else(|err| panic!("{err}"));
+
+        assert!(!build.exists(), "the build output is deleted");
+        assert!(!copy.exists(), "the review copy is deleted");
+        let listed = shprd_git::git::Git::new(root)
+            .run(&["worktree", "list"])
+            .unwrap_or_default();
+        assert!(!listed.contains("worktree"), "{listed}");
     }
 }
