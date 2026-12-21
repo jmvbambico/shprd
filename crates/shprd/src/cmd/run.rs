@@ -503,6 +503,8 @@ pub fn finish(mux: &dyn Host, ctx: &Ctx, home: Option<&Path>, end: EndRun) -> Re
     let event = ctx.commit(kind)?;
     print_abandoned(&state, &event);
     emit(ctx, &event)?;
+    // The run is over: what its tasks shared to build goes, closed or abandoned.
+    crate::cmd::janitor::remove_run_build_cache(ctx, home, &state);
     if let Some(id) = archive_as {
         let dest = archive_log(ctx, &id)?;
         if !ctx.json {
@@ -1160,6 +1162,38 @@ mod tests {
             .any(|call| matches!(call, Call::CloseTab(closed) if closed == tab.id));
         assert!(closed, "the recorded tab is closed: {:?}", mux.calls());
         assert!(ctx.state().map_err(failed)?.finished, "the run ended");
+        Ok(())
+    }
+
+    /// Ending a run deletes the shared build cache it made (and only its own).
+    #[test]
+    fn finish_removes_the_runs_shared_build_cache() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let ctx = fixture.ctx()?;
+        let layout = shprd_git::worktree::Layout::from_settings(fixture.home.path(), &ctx.root);
+        let name = crate::cmd::land::repo_name(&ctx).map_err(failed)?;
+        let run = ctx
+            .state()
+            .map_err(failed)?
+            .run
+            .map(|run| run.run_id)
+            .ok_or_else(|| anyhow!("the fixture has no run"))?;
+        for id in [run.as_str(), "another-run"] {
+            let dir = shprd_git::build_cache::run_dir(&layout, &name, id).join("cargo_target_dir");
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("out"), b"x")?;
+        }
+
+        finish(
+            &FakeMux::default(),
+            &ctx,
+            Some(fixture.home.path()),
+            EndRun::plain(),
+        )
+        .map_err(failed)?;
+
+        assert!(!shprd_git::build_cache::run_dir(&layout, &name, &run).exists());
+        assert!(shprd_git::build_cache::run_dir(&layout, &name, "another-run").exists());
         Ok(())
     }
 

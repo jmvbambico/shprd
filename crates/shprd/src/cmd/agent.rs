@@ -872,6 +872,8 @@ fn run_engine_checks(
             args.task
         )));
     };
+    // The checks build in the run's shared cache, as the worker's own builds do.
+    let cache_env = build_cache_env(ctx, home, &worktree);
     let run_all = || -> Vec<CheckReport> {
         commands
             .iter()
@@ -880,7 +882,7 @@ fn run_engine_checks(
                     &worktree,
                     std::slice::from_ref(command),
                     std::time::Duration::from_secs(CHECK_STEP_SECS),
-                    &[],
+                    &cache_env,
                 );
                 let step = run.steps.into_iter().next();
                 CheckReport {
@@ -942,6 +944,37 @@ fn run_engine_checks(
         progress: None,
     });
     Err(CliError::Invalid(anyhow!(text)))
+}
+
+/// The environment that points a check's build tools at the run's shared cache
+/// (`tasks.build_cache`); empty when nothing is shared or the run is unknown.
+fn build_cache_env(
+    ctx: &Ctx,
+    home: Option<&Path>,
+    worktree: &Path,
+) -> Vec<(String, Option<String>)> {
+    use shprd_core::settings::Loaded;
+
+    let Ok(home) = crate::ctx::resolve_home(home) else {
+        return Vec::new();
+    };
+    let Ok(loaded) = Loaded::read(&home, Some(&ctx.root)) else {
+        return Vec::new();
+    };
+    let Ok(state) = ctx.state() else {
+        return Vec::new();
+    };
+    let (Some(run), Ok(repo_name)) = (state.run.as_ref(), crate::cmd::land::repo_name(ctx)) else {
+        return Vec::new();
+    };
+    let layout = shprd_git::worktree::Layout::from_settings(&home, &ctx.root);
+    shprd_git::build_cache::env(
+        &loaded.resolve(None).tasks().build_cache,
+        worktree,
+        &layout,
+        &repo_name,
+        &run.run_id,
+    )
 }
 
 /// How many times checks that ran out of disk are run again.
