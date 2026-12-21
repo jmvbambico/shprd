@@ -194,7 +194,9 @@ impl Worker {
             bin: shprd_agents::env::service_bin(),
             data: None,
         };
-        launch_env(&base, Role::Worker, &ctx).as_pairs()
+        let mut pairs = launch_env(&base, Role::Worker, &ctx).as_pairs();
+        pairs.extend(self.build_cache_env(run, worktree));
+        pairs
     }
 
     /// Pushes the integration branch and opens the pull request into `target`,
