@@ -2508,8 +2508,10 @@ impl Worker {
                 // reach the base on fmt and lint alone.
                 let mut commands = one.config.gates.worker.clone();
                 let changed = shprd_git::changed::changed_paths(worktree, base_ref, "HEAD")
-                    .unwrap_or_default();
-                commands.extend(shprd_git::gate::changed_crate_tests(worktree, &changed));
+                    .map_err(|err| format!("could not list the changed files: {err}"))?;
+                commands.extend(shprd_git::gate::changed_crate_tests(
+                    worktree, base_ref, &changed,
+                ));
                 let run =
                     shprd_git::gate::run_gate(worktree, &commands, one.check_timeout, &cache_env);
                 if run.passed {
