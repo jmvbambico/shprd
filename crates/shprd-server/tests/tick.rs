@@ -6146,6 +6146,37 @@ fn an_update_whose_checks_fail_sends_the_task_back_with_the_output() {
     );
 }
 
+/// `tasks.check_timeout_mins` reaches the landing check's `run_gate`: with the
+/// setting at one minute a check that runs for two is stopped at the minute and
+/// the task is sent back naming the limit. A fixed limit (the default is an
+/// hour) would let the check finish and the task land. It takes the minute.
+#[test]
+fn the_check_timeout_setting_is_the_limit_of_the_landing_check() {
+    let fixture = ready_repo(&[("A", "a.txt", "a\n")]);
+    main_moves(&fixture, "other.txt", "landed meanwhile\n");
+    fixture.settings("version = 1\n\n[tasks]\ncheck_timeout_mins = 1\n");
+    let worker = update_worker(&fixture, &["sleep 120"]);
+    let started = std::time::Instant::now();
+    let _ = worker.tick();
+    let took = started.elapsed();
+    let failed = gate_findings(&fixture, "ci");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(
+        failed[0].contains("time limit of 60 seconds"),
+        "the check was stopped at the setting's limit: {failed:?}"
+    );
+    assert!(failed[0].contains("tasks.check_timeout_mins"), "{failed:?}");
+    assert!(
+        took < std::time::Duration::from_secs(110),
+        "stopped at the minute, not run to the end: {took:?}"
+    );
+    assert_ne!(
+        fixture.state().tasks["A"].status,
+        shprd_core::state::TaskStatus::Integrated,
+        "a timed-out check does not land"
+    );
+}
+
 #[test]
 fn an_update_that_clashes_is_sent_back_with_the_files_and_what_landed() {
     let fixture = ready_repo(&[("A", "shared.txt", "mine\n")]);
