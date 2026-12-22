@@ -360,14 +360,15 @@ export function restartable(tab, panes) {
 }
 
 /**
- * The Tasks panel's two popups: *Group by* (For you, Space, Status) and *More*
- * (the status chips that do not fit in the filter row).
+ * The Tasks panel's popups: the header's ⋯ (*Group by*: For you, Space, Status,
+ * on the Tasks list only, then a *Run* section with "End run…" when the run
+ * offers it) and *More* (the status chips that do not fit in the filter row).
  *
  * A row's `pick` is what the menu mod hands back to the panel, through the
  * shared `tasks.choice`, because the popup is its own window and cannot call the
  * panel. `current` marks the row in force with a tick.
  */
-export function tasksMenu({ menu = "group", items = [], current = null } = {}) {
+export function tasksMenu({ menu = "group", items = [], current = null, group = true, end = false } = {}) {
   const row = (key, label, count) => ({
     id: `pick-${key}`,
     label,
@@ -375,7 +376,10 @@ export function tasksMenu({ menu = "group", items = [], current = null } = {}) {
     pick: { menu, key },
   });
   if (menu === "more") return items.map((item) => row(item.key, item.word, item.count));
-  return [{ heading: "Group by" }, ...items.map((item) => row(item.key, item.label, 0))];
+  return [
+    ...(group ? [{ heading: "Group by" }, ...items.map((item) => row(item.key, item.label, 0))] : []),
+    ...(end ? [{ heading: "Run" }, { id: "run-end", label: "End run…", hint: null, pick: { menu: "run", key: "end" } }] : []),
+  ];
 }
 
 /**
