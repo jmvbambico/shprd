@@ -618,6 +618,39 @@ mod tests {
         assert!(note.contains("type a model id"), "{note}");
     }
 
+    /// A service built by hand (no `$PATH`) never starts a program to list its
+    /// models, Claude Code included: a stand-in `claude` that records every run
+    /// is not started and no cache is written under the temp home.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_lists_its_own_models_is_not_run_by_a_hand_built_service() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bin = tempfile::TempDir::new().expect("a temp dir");
+        let marker = bin.path().join("ran");
+        let script = bin.path().join("claude");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho run >> '{}'\necho 1.0.0\n",
+                marker.display()
+            ),
+        )
+        .expect("a stand-in claude");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+        let home = tempfile::TempDir::new().expect("a temp home");
+        let roster = read(Some(&shipped()), None, Some(home.path()));
+        let claude = program_of(&roster, "claude");
+        assert_eq!(claude.models_source, ModelsSourceDto::Static);
+        assert!(!marker.exists(), "no claude was started");
+        assert_eq!(
+            std::fs::read_dir(home.path()).expect("the home").count(),
+            0,
+            "nothing was cached under the home"
+        );
+    }
+
     /// Codex's own catalog is read even when it is bigger than a pipe buffer: the
     /// real `codex debug models` prints about 260 KB, which a probe that does not
     /// drain its pipe reads as a timeout, so the picker had no Codex models.

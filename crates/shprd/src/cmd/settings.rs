@@ -62,8 +62,8 @@ pub fn run(
     let data = crate::ctx::resolve_data_dir();
     let checker = Checker::load(Some(&data));
     match command {
-        SettingsCommand::Show(args) => show(&loaded, root, args, json, &checker),
-        SettingsCommand::Get(args) => get(&loaded, root, args, json, &checker),
+        SettingsCommand::Show(args) => show(&loaded, &home, root, args, json, &checker),
+        SettingsCommand::Get(args) => get(&loaded, &home, root, args, json, &checker),
         SettingsCommand::Set(args) => set(
             &loaded,
             &home,
@@ -143,6 +143,7 @@ fn task_layer(root: Option<&Path>, task: Option<&str>) -> Result<Option<Layer>, 
 /// Runs `settings show`.
 fn show(
     loaded: &Loaded,
+    home: &Path,
     root: Option<&Path>,
     args: &SettingsShowArgs,
     json: bool,
@@ -150,7 +151,7 @@ fn show(
 ) -> Result<(), CliError> {
     let task = task_layer(root, args.task.as_deref())?;
     let resolved = loaded.resolve(task.as_ref());
-    let checker = with_catalogs(checker.clone(), &resolved);
+    let checker = with_catalogs(checker.clone(), &resolved, home);
     let checked = check(&resolved, &checker);
     let skipped = skipped_note(&checked, &resolved);
     if json {
@@ -187,6 +188,7 @@ fn show(
 /// Runs `settings get`.
 fn get(
     loaded: &Loaded,
+    home: &Path,
     root: Option<&Path>,
     args: &SettingsGetArgs,
     json: bool,
@@ -196,7 +198,7 @@ fn get(
     let task = task_layer(root, args.task.as_deref())?;
     let resolved = loaded.resolve(task.as_ref());
     let row = row_of(&resolved, &key);
-    let checker = with_catalogs(checker.clone(), &resolved);
+    let checker = with_catalogs(checker.clone(), &resolved, home);
     let checked = check(&resolved, &checker);
     let skipped = skipped_note(&checked, &resolved);
     if json {
@@ -379,7 +381,7 @@ fn check(resolved: &Resolved, checker: &Checker) -> Checked {
 /// Only those are read: a program no role gives an effort is never asked, so a
 /// read of the settings stays a read. A listing that cannot be read is skipped —
 /// the effort check then says nothing rather than guessing.
-fn with_catalogs(checker: Checker, resolved: &Resolved) -> Checker {
+fn with_catalogs(checker: Checker, resolved: &Resolved, home: &Path) -> Checker {
     let roles = resolved.roles();
     let programs: Vec<&str> = roles
         .iter()
@@ -394,7 +396,6 @@ fn with_catalogs(checker: Checker, resolved: &Resolved) -> Checker {
     };
     let data = crate::ctx::resolve_data_dir();
     let path_env = std::env::var("PATH").unwrap_or_default();
-    let home = crate::ctx::resolve_home(None).ok();
     let mut catalogs = BTreeMap::new();
     for program in programs {
         if catalogs.contains_key(program) {
@@ -403,7 +404,7 @@ fn with_catalogs(checker: Checker, resolved: &Resolved) -> Checker {
         let Some(spec) = specs.iter().find(|spec| spec.id == program) else {
             continue;
         };
-        if let Some(catalog) = data.catalog(spec, &path_env, home.as_deref(), CATALOG_TIMEOUT) {
+        if let Some(catalog) = data.catalog(spec, &path_env, Some(home), CATALOG_TIMEOUT) {
             catalogs.insert(program.to_owned(), catalog);
         }
     }

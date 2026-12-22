@@ -306,7 +306,7 @@ pub fn unjudged_lines(
 /// Whether the reviewer (`program:model`, or a bare model) reads images: the
 /// program's catalog column first, the name table after (NA24), the same rule
 /// the review used to decide what to withhold.
-fn reviewer_reads_images(reviewer: &str) -> Option<bool> {
+fn reviewer_reads_images(reviewer: &str, home: &Path) -> Option<bool> {
     let (program, model) = reviewer.split_once(':').unwrap_or(("", reviewer));
     let data = crate::ctx::resolve_data_dir();
     let catalog = data
@@ -315,11 +315,10 @@ fn reviewer_reads_images(reviewer: &str) -> Option<bool> {
         .and_then(|specs| specs.into_iter().find(|spec| spec.id == program))
         .and_then(|spec| {
             let path_env = std::env::var("PATH").unwrap_or_default();
-            let home = crate::ctx::resolve_home(None).ok();
             data.catalog(
                 &spec,
                 &path_env,
-                home.as_deref(),
+                Some(home),
                 std::time::Duration::from_secs(5),
             )
         });
@@ -347,7 +346,7 @@ fn note_unjudged_images(
     let reads = if images.is_empty() {
         None
     } else {
-        reviewer_reads_images(reviewer)
+        reviewer_reads_images(reviewer, home)
     };
     let lines = unjudged_lines(&task.acceptance, &images, reads);
     if lines.is_empty() {
