@@ -2857,7 +2857,9 @@ pub fn abandonable_tasks(state: &RunState) -> Vec<TaskId> {
             state
                 .tasks
                 .iter()
-                .filter(|(_, task)| task.status == TaskStatus::Integrated && !landed_on_its_own(task))
+                .filter(|(_, task)| {
+                    task.status == TaskStatus::Integrated && !landed_on_its_own(task)
+                })
                 .map(|(id, _)| id.clone()),
         );
     }

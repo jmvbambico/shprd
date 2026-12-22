@@ -102,7 +102,9 @@ pub(crate) fn run_end(state: &RunState) -> Option<shprd_api::dto::RunEndDto> {
         .map(|id| {
             let task = state.tasks.get(&id);
             shprd_api::dto::LeftTaskDto {
-                status: task.map_or("unknown", |task| status_word(task.status)).to_string(),
+                status: task
+                    .map_or("unknown", |task| status_word(task.status))
+                    .to_string(),
                 branch: task
                     .and_then(|task| task.latest_attempt())
                     .map(|attempt| attempt.branch.clone()),
@@ -750,12 +752,12 @@ pub(crate) fn open_asks(state: &RunState, now_ms: u64) -> Vec<AskDto> {
         .filter(|ask| {
             shprd_core::ask::is_close_proposal(&ask.id)
                 || state.tasks.get(&ask.task).is_none_or(|task| {
-                !matches!(
-                    task.status,
-                    shprd_core::state::TaskStatus::Integrated
-                        | shprd_core::state::TaskStatus::Dropped
-                )
-            })
+                    !matches!(
+                        task.status,
+                        shprd_core::state::TaskStatus::Integrated
+                            | shprd_core::state::TaskStatus::Dropped
+                    )
+                })
         })
         // A new attempt retires what the old one left open.
         .filter(|ask| {

@@ -2659,3 +2659,132 @@ async fn an_agent_cannot_start_a_run_over_the_token() {
     assert_ne!(reply.status, StatusCode::OK, "{:?}", reply.body);
     assert!(calls(&seen).is_empty(), "no run was started");
 }
+
+// -- run.close and run.end: the board's ends of a run ---------------------------
+
+/// A service whose run has one queued task `T1`, and whose binary-side verb
+/// records the line it was given.
+fn a_run_with_one_unfinished_task() -> (Fixture, Calls) {
+    let fixture = with_a_working_task();
+    let seen: Calls = Arc::default();
+    let recorder = Arc::clone(&seen);
+    let run: shprd_server::RunVerb = Arc::new(move |repo: &Path, verb: &str| {
+        recorder
+            .lock()
+            .expect("the lock")
+            .push((repo.display().to_string(), verb.to_string()));
+        Ok(())
+    });
+    let engine = Engine::new(Arc::new(|_, _| Ok(String::new()))).with_run_verb(run);
+    let fixture = Fixture {
+        app: fixture.app.with_engine(engine),
+        ..fixture
+    };
+    (fixture, seen)
+}
+
+#[tokio::test]
+async fn the_board_offers_end_run_naming_the_tasks_it_leaves_and_not_close() {
+    let (fixture, _) = a_run_with_one_unfinished_task();
+    let board = fixture.send(Method::GET, "/api/state", None).await;
+    let end = &board.json()["run_end"];
+    assert_eq!(end["can_close"], json!(false), "{end}");
+    let leaves = end["leaves"].as_array().expect("the leaves");
+    assert_eq!(leaves.len(), 1, "{end}");
+    assert_eq!(leaves[0]["task"], json!("T1"));
+    assert_eq!(leaves[0]["status"], json!("working"));
+    assert!(
+        leaves[0]["branch"].is_string(),
+        "its branch is named: {end}"
+    );
+}
+
+#[tokio::test]
+async fn end_run_runs_the_persons_verb_only_when_the_confirm_names_what_is_left() {
+    let (fixture, seen) = a_run_with_one_unfinished_task();
+    // A confirm that names something else, or nothing, ends nothing.
+    for tasks in [json!([]), json!(["T9"]), json!(["T1", "T9"])] {
+        let reply = fixture
+            .act(json!({"kind": "run.end", "tasks": tasks}))
+            .await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{:?}", reply.body);
+        assert!(reply.message().contains("changed"), "{}", reply.message());
+    }
+    assert!(calls(&seen).is_empty(), "no verb ran for a stale confirm");
+
+    let reply = fixture
+        .act(json!({"kind": "run.end", "tasks": ["T1"]}))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    assert_eq!(
+        calls(&seen),
+        vec![(
+            fixture.repo.path().display().to_string(),
+            "run end --confirmed".to_string()
+        )],
+        "the board's confirm replaces the terminal prompt, as the person's verb"
+    );
+}
+
+#[tokio::test]
+async fn close_run_runs_the_persons_close() {
+    let (fixture, seen) = a_run_with_one_unfinished_task();
+    assert!(calls(&seen).is_empty(), "nothing ran yet");
+
+    let reply = fixture.act(json!({"kind": "run.close"})).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    assert_eq!(
+        calls(&seen),
+        vec![(
+            fixture.repo.path().display().to_string(),
+            "run close".to_string()
+        )]
+    );
+}
+
+#[tokio::test]
+async fn the_board_offers_close_run_with_its_reason_once_every_task_landed_through_its_own_pr() {
+    let repo = TempDir::new().expect("repo dir");
+    start_run(repo.path());
+    let fixture = Fixture::prepared(repo);
+    append(
+        &fixture,
+        EventKind::TaskAdded {
+            task: "T1".to_string(),
+            title: "a landed task".to_string(),
+            scope: vec!["kept.txt".to_string()],
+            acceptance: vec!["it works".to_string()],
+            tags: Vec::new(),
+            skills: Vec::new(),
+            deps: Vec::new(),
+        },
+    );
+    append(
+        &fixture,
+        EventKind::TaskPrOpened {
+            task: "T1".to_string(),
+            number: 5,
+            url: "https://example.invalid/pr/5".to_string(),
+            head: "shprd/r1/T1".to_string(),
+        },
+    );
+    append(
+        &fixture,
+        EventKind::TaskLanded {
+            task: "T1".to_string(),
+            base: "main".to_string(),
+            head: "abc1234".to_string(),
+            number: Some(5),
+            outcome: shprd_core::event::LandOutcome::Merged,
+        },
+    );
+    let board = fixture.send(Method::GET, "/api/state", None).await;
+    let end = &board.json()["run_end"];
+    assert_eq!(end["can_close"], json!(true), "{end}");
+    assert_eq!(end["leaves"], json!([]), "nothing to keep: {end}");
+    let note = end["close_note"].as_str().expect("it says why it is safe");
+    assert!(
+        note.contains("main") && note.contains("integration/m10"),
+        "{note}"
+    );
+}

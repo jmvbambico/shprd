@@ -1101,6 +1101,21 @@ mod tests {
     }
 
     #[test]
+    fn a_proposal_to_close_the_run_survives_the_landed_task_it_hangs_on() {
+        // The run's work is done exactly when its last task has landed, so a
+        // close proposal on a landed or dropped task is the run's, and shown.
+        for status in [TaskStatus::Integrated, TaskStatus::Dropped] {
+            let (mut state, mut escalation) = spent_run(None);
+            state.task_mut("T1").expect("the task").status = status;
+            escalation.body = format!(
+                "T1: {}\nreason: every task landed",
+                shprd_core::ask::CLOSE_PROPOSAL_QUESTION
+            );
+            assert!(card(&state, &escalation).is_some(), "{status:?}");
+        }
+    }
+
+    #[test]
     fn a_run_wide_card_is_always_kept() {
         let mut state = RunState::default();
         let escalation = Escalation {

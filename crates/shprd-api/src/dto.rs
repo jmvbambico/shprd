@@ -2825,6 +2825,8 @@ pub fn exports(cfg: &ts_rs::Config) -> Result<Vec<(String, String)>, ts_rs::Expo
         one::<ReportStatusDto>(cfg)?,
         one::<SeverityDto>(cfg)?,
         one::<RunDto>(cfg)?,
+        one::<RunEndDto>(cfg)?,
+        one::<LeftTaskDto>(cfg)?,
         one::<FailedStepDto>(cfg)?,
         one::<LastTickDto>(cfg)?,
         one::<TaskDto>(cfg)?,
