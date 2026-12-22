@@ -5233,3 +5233,132 @@ textarea.input {
   color: var(--h-muted);
   font-size: 12px;
 }
+
+/* The run strip: a dot, the run id, one state word and one action, 28 px under the header. */
+.run-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  flex: none;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--h-border);
+  font-size: var(--text-label);
+}
+
+.run-dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--h-dim);
+}
+
+.run-dot[data-tone="sky"] {
+  background: var(--h-sky);
+}
+
+.run-dot[data-tone="amber"] {
+  background: var(--h-amber);
+}
+
+.run-dot[data-tone="green"] {
+  background: var(--h-green);
+}
+
+.run-id {
+  color: var(--h-foreground);
+}
+
+.run-state {
+  color: var(--h-muted);
+}
+
+.run-button {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--h-border);
+  border-radius: var(--radius-control);
+  background: var(--h-background);
+  color: var(--h-foreground);
+  font-size: var(--text-label);
+  cursor: pointer;
+}
+
+.run-button:hover:not(:disabled) {
+  background: var(--h-hover);
+}
+
+.run-button.solid {
+  border-color: var(--h-accent);
+  background: var(--h-accent);
+  color: var(--h-accent-foreground);
+}
+
+.run-button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.run-note {
+  margin: 0;
+  padding: 6px 12px;
+  color: var(--h-muted);
+  font-size: var(--text-label);
+}
+
+.run-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  font-size: var(--text-label);
+  color: var(--h-muted);
+  border-bottom: 1px solid var(--h-border);
+}
+
+.run-confirm p,
+.run-confirm ul {
+  margin: 0;
+}
+
+.run-confirm-lead {
+  color: var(--h-foreground);
+}
+
+.run-confirm-list {
+  padding-left: 18px;
+}
+
+.run-confirm-buttons {
+  display: flex;
+  gap: 8px;
+}
+
+.run-none {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 10px 12px;
+}
+
+.run-none p {
+  margin: 0;
+}
+
+.run-none-lead {
+  font-size: var(--text-body);
+  color: var(--h-foreground);
+}
+
+.run-none-text {
+  font-size: var(--text-label);
+  color: var(--h-muted);
+}
+
+.run-none-start {
+  min-height: 24px;
+}

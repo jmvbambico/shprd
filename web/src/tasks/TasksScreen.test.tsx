@@ -38,6 +38,9 @@ describe("TasksScreen pause", () => {
       <TasksScreen client={api} board={board(snapshot([], { paused: true }), { reload })} onOpen={vi.fn()} onReview={vi.fn()} />,
     );
     expect(screen.getByText("Paused")).toBeDefined();
+    expect(screen.getByTestId("run-note").textContent).toBe(
+      "Paused. No new tasks start and nothing merges. Agents already working keep going.",
+    );
     fireEvent.click(screen.getByRole("button", { name: "Resume" }));
     await waitFor(() => expect(action).toHaveBeenCalledWith({ kind: "run.resume" }));
   });
@@ -61,7 +64,7 @@ describe("TasksScreen end of run", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close run" }));
     expect(screen.getByTestId("end-run").textContent).toContain("every task landed straight into main");
     expect(action).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Confirm close run" }));
+    fireEvent.click(within(screen.getByTestId("end-run")).getByRole("button", { name: "Close run" }));
     await waitFor(() => expect(action).toHaveBeenCalledWith({ kind: "run.close" }));
     await waitFor(() => expect(reload).toHaveBeenCalled());
   });
@@ -74,9 +77,9 @@ describe("TasksScreen end of run", () => {
     );
     expect(screen.queryByRole("button", { name: "Close run" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /End run/ }));
-    expect(screen.getByTestId("end-run").textContent).toContain("T1 (working, branch shprd/r1/T1)");
+    expect(screen.getByTestId("end-run").textContent).toContain("T1, working");
     expect(action).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Confirm end run" }));
+    fireEvent.click(within(screen.getByTestId("end-run")).getByRole("button", { name: "End run" }));
     await waitFor(() => expect(action).toHaveBeenCalledWith({ kind: "run.end", tasks: ["T1"] }));
   });
 
@@ -120,7 +123,8 @@ describe("TasksScreen states", () => {
     render(<TasksScreen client={api} board={board(state, { reload })} onOpen={vi.fn()} onReview={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "Start run" }));
     expect(calls).toHaveLength(0);
-    fireEvent.click(screen.getByRole("button", { name: "Confirm start run" }));
+    expect(screen.getByText("Start a new run?")).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
     await waitFor(() => expect(reload).toHaveBeenCalled());
     const body = calls[0]?.body as { kind: string; run_id: string };
     expect(body.kind).toBe("run.start");
