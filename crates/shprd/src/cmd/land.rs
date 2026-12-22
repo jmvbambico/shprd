@@ -88,6 +88,30 @@ pub fn land_verb(ctx: &Ctx, args: &LandArgs, home: Option<&Path>) -> Result<(), 
             "no task is integrated: land a task with `shprd agent integrate` first"
         )));
     }
+    // The forge may have merged the run's pull request without shprd: then
+    // there is nothing to sync, gate or open, whatever the base looks like.
+    match reconcile_merged(ctx, home)? {
+        Reconciled::Open => {}
+        Reconciled::Merged { number, url } => {
+            if !ctx.json {
+                println!(
+                    "the run's pull request #{number} is merged ({url}): nothing left to land; \
+                     end the run with `shprd run close`"
+                );
+            }
+            return Ok(());
+        }
+        Reconciled::InBase => {
+            if !ctx.json {
+                println!(
+                    "the integration branch is already in {}: nothing left to land; end the \
+                     run with `shprd run close`",
+                    pr_base(&resolve_home(home)?, &ctx.root, &base_branch)
+                );
+            }
+            return Ok(());
+        }
+    }
     let home = resolve_home(home)?;
     let layout = resolve_layout(Some(&home), &ctx.root)?;
     let repo_name = repo_name(ctx)?;
@@ -115,6 +139,146 @@ pub fn land_verb(ctx: &Ctx, args: &LandArgs, home: Option<&Path>) -> Result<(), 
         return merge(ctx, &config, &home, &worktree, &head);
     }
     open(ctx, &home, &state, &events, &worktree, &integrated)
+}
+
+/// Where the run's work stands against the forge and the release target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Reconciled {
+    /// The work is not in the base: landing goes on.
+    Open,
+    /// The forge merged the run's pull request, now recorded as merged.
+    Merged {
+        /// The forge's number for it.
+        number: u64,
+        /// Where a human reads it.
+        url: String,
+    },
+    /// The integration tip is already in the release target and no pull
+    /// request is on record to carry it; a stand-in merge is now recorded.
+    InBase,
+}
+
+/// Finds out whether the run's work already reached the base without shprd
+/// noticing, and records the pull request as merged when it did.
+///
+/// The recorded pull request is asked first, then any pull request whose head
+/// is the integration branch (a merge, squash or rebase at the forge all leave
+/// it `MERGED`). Failing both, the work is in the base when the integration
+/// tip is an ancestor of the release target. A forge that cannot be asked is a
+/// warning, not a failure: the ancestry check still answers.
+pub(crate) fn reconcile_merged(ctx: &Ctx, home: Option<&Path>) -> Result<Reconciled, CliError> {
+    let state = ctx.state()?;
+    let Some(run) = state.run.as_ref() else {
+        return Ok(Reconciled::Open);
+    };
+    if state.finished || integrated_tasks(&state).is_empty() {
+        return Ok(Reconciled::Open);
+    }
+    // A merge already on record stays the answer: a second `land` must stop
+    // here too, not look for an open pull request and open a new one.
+    if let Some(pr) = state.pr.as_ref().filter(|pr| pr.merged) {
+        return Ok(Reconciled::Merged {
+            number: pr.number,
+            url: pr.url.clone(),
+        });
+    }
+    let home = resolve_home(home)?;
+    // A run that integrates on its base lands from its own `<run>/int` branch.
+    let branch = if run.base_branch == run.integration_branch {
+        resolve_layout(Some(&home), &ctx.root)?.branch_name(&run.run_id, "int")
+    } else {
+        run.integration_branch.clone()
+    };
+    let git = Git::new(&ctx.root);
+    let tip = git.rev_parse(&branch).ok();
+    let mut found: Option<shprd_git::forge::Pr> = None;
+    match forge(&ctx.root, &gh_user(&home, &ctx.root)) {
+        Ok(forge) => {
+            let ask = || -> Result<Option<shprd_git::forge::Pr>, shprd_git::forge::ForgeError> {
+                if let Some(pr) = state.pr.as_ref() {
+                    // A merge counts only at the commit the integration branch
+                    // is at now: one at an older head leaves commits the pull
+                    // request never held.
+                    let status = forge.status(pr.number)?;
+                    if status.merged && tip.as_deref() == Some(status.head_sha.as_str()) {
+                        return Ok(Some(shprd_git::forge::Pr {
+                            number: pr.number,
+                            url: pr.url.clone(),
+                            head: branch.clone(),
+                        }));
+                    }
+                }
+                forge.find_merged(&branch)
+            };
+            match ask() {
+                Ok(pr) => found = pr,
+                Err(err) => eprintln!(
+                    "warning: could not ask the forge about the run's pull request: {err}"
+                ),
+            }
+        }
+        Err(err) => eprintln!("warning: no forge to ask about the run's pull request: {err}"),
+    }
+    if found.is_none()
+        && let Some(tip) = tip.as_deref()
+    {
+        let target = pr_base(&home, &ctx.root, &run.base_branch);
+        if sync::tip_in_base(&git, &target, tip) {
+            // The work is in the base, merged by some route the forge does not
+            // call a merge: the recorded pull request, if any, is its carrier.
+            match state.pr.as_ref() {
+                Some(pr) => {
+                    found = Some(shprd_git::forge::Pr {
+                        number: pr.number,
+                        url: pr.url.clone(),
+                        head: branch.clone(),
+                    });
+                }
+                // No pull request on record: record a stand-in (number 0, no
+                // url) as merged, so the ledger sees the work as landed and
+                // `run close` is not refused for a pull request nobody opened.
+                None => {
+                    ctx.commit(EventKind::PrOpened {
+                        number: 0,
+                        url: String::new(),
+                        head: branch.clone(),
+                    })?;
+                    let event = ctx.commit(EventKind::PrMerged {
+                        number: 0,
+                        head: branch,
+                    })?;
+                    crate::cmd::emit(ctx, &event)?;
+                    return Ok(Reconciled::InBase);
+                }
+            }
+        }
+    }
+    let Some(pr) = found else {
+        return Ok(Reconciled::Open);
+    };
+    // The merge is recorded once. A pull request the log never heard of (the
+    // recorded one was closed, or never recorded) is opened first, since the
+    // rules only accept a merge of the pull request on record.
+    if state
+        .pr
+        .as_ref()
+        .is_none_or(|known| known.number != pr.number)
+    {
+        ctx.commit(EventKind::PrOpened {
+            number: pr.number,
+            url: pr.url.clone(),
+            head: branch.clone(),
+        })?;
+    }
+    let event = ctx.commit(EventKind::PrMerged {
+        number: pr.number,
+        head: branch,
+    })?;
+    crate::cmd::emit(ctx, &event)?;
+    Ok(Reconciled::Merged {
+        number: pr.number,
+        url: pr.url,
+    })
 }
 
 /// Lands one task through its own pull request, as `[land] merge` says.
