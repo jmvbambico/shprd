@@ -660,7 +660,7 @@ fn end_kind(state: &RunState, end: EndRun) -> Result<EventKind, CliError> {
     confirm::require_human(
         &end.actor,
         "abandons a run",
-        &format!("ask the maintainer to run `{}`", end.verb),
+        "abandoning work is a button on the board (End keeping branches, or Close run); say so in one line, or when the work is all landed or dropped raise a Confirm card with `shprd agent propose close <task> --reason \"<why>\"`",
     )?;
     let question = abandon_question(state, abandoned);
     let answer = if end.confirmed {

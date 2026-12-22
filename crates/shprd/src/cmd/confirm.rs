@@ -68,8 +68,9 @@ pub fn require_human(named: &str, act: &str, advice: &str) -> Result<(), CliErro
 pub fn ask_human(verb: &str, question: &str) -> Result<bool, CliError> {
     if !std::io::stdin().is_terminal() {
         return Err(CliError::Invalid(anyhow!(
-            "{verb} asks a human at a terminal, but stdin is not a terminal: \
-             run `{verb}` yourself in yours"
+            "{verb} asks a human at a terminal, but stdin is not a terminal, so an agent cannot answer it. \
+             Use your own verbs instead (`shprd agent propose <verb> <task> --reason \"<why>\"` raises a \
+             Confirm card on the board), or leave it to the person's button on the board"
         )));
     }
     print!("{question}");

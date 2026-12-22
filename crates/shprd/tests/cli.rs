@@ -1788,7 +1788,7 @@ fn abandoning_refuses_without_a_terminal_and_logs_nothing() {
     assert!(message.contains("stdin is not a terminal"), "{message}");
     assert!(
         message.contains("shprd run finish --abandon"),
-        "the refusal names the command to run: {message}"
+        "the refusal names the verb it refused: {message}"
     );
     assert_eq!(last_event(root), before, "nothing was logged");
     assert!(!state(root)["finished"].as_bool().unwrap_or(false));
@@ -2554,6 +2554,20 @@ fn every_human_verb_reads_the_actor_the_same_way() {
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         assert_eq!(output.status.code(), Some(2), "{verb}: {stderr}");
         assert!(stderr.contains("only a human"), "{verb}: {stderr}");
+        // SHP-15: a refusal names what the agent does next, never a command
+        // for the person to run.
+        for banned in [
+            "ask the maintainer",
+            "ask the person",
+            "the maintainer runs",
+            "own terminal",
+            "yourself in yours",
+        ] {
+            assert!(
+                !stderr.contains(banned),
+                "{verb}: the refusal hands the person a command ({banned:?}): {stderr}"
+            );
+        }
         assert_eq!(last_event(root), before, "{verb}: nothing was logged");
 
         // And the environment alone says the same thing.
