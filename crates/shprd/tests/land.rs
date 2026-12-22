@@ -31,6 +31,9 @@ const ACTOR_ENV: &str = "SHPRD_ACTOR";
 /// The branch the run pushes.
 const INT_BRANCH: &str = "shprd/r1/int";
 
+/// The integration branch a run with its own branch pushes.
+const SEPARATE_BRANCH: &str = "integration/r1";
+
 /// A repository, a bare `origin`, a home, and the temp directory holding them.
 struct Fixture {
     /// Keeps the temp directory alive.
@@ -236,6 +239,22 @@ merge = \"{merge}\"
             "main",
             "--integration",
             "main",
+        ]);
+    }
+
+    /// Starts run `r1` cut from `main`, integrating on its own branch.
+    fn start_separate(&self) {
+        self.git(&["push", "origin", "main"]);
+        self.git(&["switch", "--detach"]);
+        self.ok(&[
+            "run",
+            "start",
+            "--run-id",
+            "r1",
+            "--base",
+            "main",
+            "--integration",
+            SEPARATE_BRANCH,
         ]);
     }
 
@@ -1225,7 +1244,7 @@ fn a_merge_done_on_the_forge_is_recorded_once() {
     fixture.script_forge(&merged_script(&head));
     let printed = fixture.ok(&["land", "--merge"]);
     assert!(
-        printed.contains("merged https://example.invalid/pull/1"),
+        printed.contains("pull request #1 is merged (https://example.invalid/pull/1)"),
         "{printed}"
     );
     assert_eq!(
@@ -1781,4 +1800,155 @@ fn a_run_with_its_own_integration_branch_lands_from_a_detached_int_worktree() {
         created[0].starts_with("create main integration/r1 "),
         "{calls:?}"
     );
+}
+
+/// A run with its own integration branch, one landed task and its pull request
+/// open on the forge, as `shprd land` leaves it.
+fn landed_separate() -> Fixture {
+    let fixture = Fixture::new();
+    fixture.start_separate();
+    fixture.land_a_task("T1");
+    fixture.script_forge("{}");
+    fixture.ok(&["land"]);
+    fixture
+}
+
+/// A forge script whose recorded pull request #1 is merged at `head` (a merge
+/// commit or a squash: the forge says MERGED either way).
+fn squash_merged_script(head: &str) -> String {
+    serde_json::json!({
+        "status": [{
+            "number": 1,
+            "url": "https://example.invalid/pull/1",
+            "head": SEPARATE_BRANCH,
+            "approved": true,
+            "checks_passed": true,
+            "merged": true,
+            "head_sha": head,
+        }],
+    })
+    .to_string()
+}
+
+#[test]
+fn run_close_ends_a_run_whose_pull_request_was_merged_on_the_forge() {
+    let fixture = landed_separate();
+    let before = fixture.refused(&["run", "close"]);
+    assert!(before.contains("has not merged"), "{before}");
+    fixture.script_forge(&squash_merged_script(&fixture.integration_head()));
+    fixture.ok(&["run", "close"]);
+    assert!(
+        fixture.root.join(".shprd/runs/r1.jsonl").is_file(),
+        "the run ended and its log is archived, with no abandon"
+    );
+}
+
+#[test]
+fn run_close_finds_a_merged_pull_request_by_its_head_when_none_is_recorded() {
+    let fixture = landed_separate();
+    // The forge's merged pull request is another number than the recorded one.
+    fixture.script_forge(
+        &serde_json::json!({
+            "merged_prs": [{
+                "number": 9,
+                "url": "https://example.invalid/pull/9",
+                "head": SEPARATE_BRANCH,
+            }],
+        })
+        .to_string(),
+    );
+    fixture.ok(&["run", "close"]);
+    let log =
+        std::fs::read_to_string(fixture.root.join(".shprd/runs/r1.jsonl")).unwrap_or_default();
+    assert!(
+        log.contains("\"pr_merged\"") && log.contains("\"number\":9"),
+        "the merge of #9 is in the archived log"
+    );
+}
+
+#[test]
+fn run_close_ends_a_run_whose_work_is_already_in_the_release_target() {
+    let fixture = landed_separate();
+    let head = fixture.integration_head();
+    // The work reached `main` some other way: no merged pull request at all.
+    fixture.git(&["push", "origin", &format!("{head}:refs/heads/main")]);
+    fixture.script_forge("{}");
+    fixture.ok(&["run", "close"]);
+    assert!(fixture.root.join(".shprd/runs/r1.jsonl").is_file());
+}
+
+#[test]
+fn run_close_still_refuses_work_that_is_not_in_the_base() {
+    let fixture = landed_separate();
+    fixture.script_forge("{}");
+    let message = fixture.refused(&["run", "close"]);
+    assert!(message.contains("has not merged"), "{message}");
+}
+
+#[test]
+fn land_after_a_merge_commit_merge_records_it_and_opens_nothing() {
+    let fixture = landed_separate();
+    fixture.script_forge(&squash_merged_script(&fixture.integration_head()));
+    let printed = fixture.ok(&["land"]);
+    assert!(printed.contains("is merged"), "{printed}");
+    assert!(fixture.recorded_merge(1));
+    let calls = fixture.forge_calls();
+    assert!(calls_with(&calls, "create ").is_empty(), "{calls:?}");
+    assert!(calls_with(&calls, "edit_body").is_empty(), "{calls:?}");
+}
+
+#[test]
+fn land_with_the_work_already_in_the_base_records_the_pull_request_and_opens_nothing() {
+    let fixture = landed_separate();
+    let head = fixture.integration_head();
+    fixture.git(&["push", "origin", &format!("{head}:refs/heads/main")]);
+    fixture.script_forge("{}");
+    let printed = fixture.ok(&["land"]);
+    assert!(printed.contains("is merged"), "{printed}");
+    assert!(fixture.recorded_merge(1));
+    let calls = fixture.forge_calls();
+    assert!(calls_with(&calls, "create ").is_empty(), "{calls:?}");
+}
+
+#[test]
+fn land_with_the_work_in_the_base_and_no_pull_request_says_so_and_opens_nothing() {
+    let fixture = Fixture::new();
+    fixture.start_separate();
+    fixture.land_a_task("T1");
+    let head = fixture.integration_head();
+    fixture.git(&["push", "origin", &format!("{head}:refs/heads/main")]);
+    fixture.script_forge("{}");
+    let printed = fixture.ok(&["land"]);
+    assert!(printed.contains("already in main"), "{printed}");
+    let calls = fixture.forge_calls();
+    assert!(calls_with(&calls, "create ").is_empty(), "{calls:?}");
+    assert!(calls_with(&calls, "edit_body").is_empty(), "{calls:?}");
+}
+
+#[test]
+fn a_second_land_after_the_merge_is_recorded_opens_nothing() {
+    let fixture = landed_separate();
+    fixture.script_forge(&squash_merged_script(&fixture.integration_head()));
+    fixture.ok(&["land"]);
+    assert!(fixture.recorded_merge(1));
+    let printed = fixture.ok(&["land"]);
+    assert!(printed.contains("is merged"), "{printed}");
+    let calls = fixture.forge_calls();
+    assert!(calls_with(&calls, "create ").is_empty(), "{calls:?}");
+    assert!(calls_with(&calls, "edit_body").is_empty(), "{calls:?}");
+}
+
+#[test]
+fn run_close_ends_a_run_already_in_the_base_that_never_had_a_pull_request() {
+    let fixture = Fixture::new();
+    fixture.start_separate();
+    fixture.land_a_task("T1");
+    let head = fixture.integration_head();
+    fixture.git(&["push", "origin", &format!("{head}:refs/heads/main")]);
+    fixture.script_forge("{}");
+    let printed = fixture.ok(&["land"]);
+    assert!(printed.contains("already in main"), "{printed}");
+    // The advice it gave works: close ends the run, with no abandon.
+    fixture.ok(&["run", "close"]);
+    assert!(fixture.root.join(".shprd/runs/r1.jsonl").is_file());
 }

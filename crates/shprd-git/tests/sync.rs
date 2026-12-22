@@ -358,3 +358,25 @@ fn a_synced_and_released_worktree_opens_again_on_its_branch() {
         Some(Some("shprd/r1/int".to_string()))
     );
 }
+
+#[test]
+fn tip_in_base_is_true_only_once_the_remote_base_holds_the_tip() {
+    let fixture = Fixture::new();
+    let git = Git::new(&fixture.repo.path);
+    let tip = commit_in(
+        &fixture.repo.path,
+        "src/work.txt",
+        "work\n",
+        "the run's work",
+    );
+    assert!(
+        !sync::tip_in_base(&git, "main", &tip),
+        "the tip is only local so far"
+    );
+    fixture.repo.git(&["push", "origin", "main"]);
+    assert!(
+        sync::tip_in_base(&git, "main", &tip),
+        "origin's base now holds the tip"
+    );
+    assert!(!sync::tip_in_base(&git, "no-such-branch", &tip));
+}
