@@ -123,4 +123,4 @@ agent: string,
 /**
  * Why it can be used again.
  */
-reason: string, } | { "kind": "run.sync", };
+reason: string, } | { "kind": "run.sync", } | { "kind": "run.pause", } | { "kind": "run.resume", };

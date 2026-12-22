@@ -153,6 +153,20 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
     }
   }
 
+  const [pausing, setPausing] = useState(false);
+  async function togglePause(paused: boolean) {
+    setPausing(true);
+    setActionError(null);
+    try {
+      await client.action({ kind: paused ? "run.resume" : "run.pause" });
+      await board.reload();
+    } catch (failure) {
+      setActionError(`${paused ? "Resume" : "Pause"}: ${reason(failure)}`);
+    } finally {
+      setPausing(false);
+    }
+  }
+
   return (
     <section className="card tasks" aria-labelledby="screen-heading">
       <header className="tasks-head">
@@ -169,7 +183,27 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
             {tally.ready}
           </span>
         ) : null}
+        {board.state?.paused ? (
+          <span className="count-badge" data-tone="amber" role="status">
+            Paused
+          </span>
+        ) : null}
         <span className="grow" />
+        {board.state !== null && !board.state.finished ? (
+          <button
+            type="button"
+            className="quiet-text"
+            disabled={pausing}
+            title={
+              board.state.paused
+                ? "Start and land tasks again"
+                : "Stop starting new tasks and landing; running workers keep going"
+            }
+            onClick={() => void togglePause(board.state?.paused === true)}
+          >
+            {board.state.paused ? "Resume" : "Pause"}
+          </button>
+        ) : null}
         {!adding ? (
           <button type="button" className="icon-button" aria-label="Add a task" onClick={() => setAdding(true)}>
             +
