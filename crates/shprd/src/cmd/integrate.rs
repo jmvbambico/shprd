@@ -71,11 +71,12 @@ pub fn verb(
         return Ok(());
     }
     let branch = latest_branch(&task)?;
-    let worktree = integrate::open_integration(
+    let worktree = integrate::open_run_integration(
         &ctx.root,
         &layout,
         &repo_name,
         &run.run_id,
+        &run.integration_branch,
         &run.base_branch,
     )
     .map_err(|err| CliError::other(anyhow!(err).context("opening the integration worktree")))?;

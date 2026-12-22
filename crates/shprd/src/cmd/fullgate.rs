@@ -61,11 +61,12 @@ pub fn gate_verb(ctx: &Ctx, args: &FullGateArgs, home: Option<&Path>) -> Result<
     // Held for the whole gate: a merge or a cherry-pick in flight would change
     // the tree under the commands, and the head the verdict is pinned to.
     let _lock = run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run.run_id)?;
-    let worktree = integrate::open_integration(
+    let worktree = integrate::open_run_integration(
         &ctx.root,
         &layout,
         &repo_name,
         &run.run_id,
+        &run.integration_branch,
         &run.base_branch,
     )
     .map_err(|err| CliError::other(anyhow!(err).context("opening the integration worktree")))?;

@@ -545,3 +545,73 @@ fn open_integration_refuses_a_dirty_detached_worktree() {
         Some(None)
     );
 }
+
+/// The run-level verbs open the run's own integration branch, and take it back
+/// from a worktree the service left detached at its tip; a run whose integration
+/// branch is its base keeps the `<namespace><run>/int` branch.
+#[test]
+fn open_run_integration_reattaches_the_runs_own_branch_and_keeps_the_legacy_one() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    repo.git(&["branch", "integration/m9", "main"]);
+    let int = match integrate::open_run_integration(
+        &repo.path,
+        &layout,
+        "repo",
+        "r1",
+        "integration/m9",
+        "main",
+    ) {
+        Ok(int) => int,
+        Err(err) => panic!("open: {err}"),
+    };
+    assert_eq!(int.branch, "integration/m9");
+    git_in(&int.path, &["switch", "--detach"]);
+    let again = match integrate::open_run_integration(
+        &repo.path,
+        &layout,
+        "repo",
+        "r1",
+        "integration/m9",
+        "main",
+    ) {
+        Ok(int) => int,
+        Err(err) => panic!("reopen: {err}"),
+    };
+    assert!(!again.created);
+    assert_eq!(again.branch, "integration/m9");
+    assert_eq!(
+        shprd_git::git::Git::new(&again.path)
+            .current_branch()
+            .ok()
+            .flatten()
+            .as_deref(),
+        Some("integration/m9")
+    );
+    // Detached somewhere other than the tip is refused, not repaired.
+    git_in(&again.path, &["switch", "--detach", "main"]);
+    git_in(&again.path, &["commit", "--allow-empty", "-m", "stray"]);
+    let err = integrate::open_run_integration(
+        &repo.path,
+        &layout,
+        "repo",
+        "r1",
+        "integration/m9",
+        "main",
+    );
+    assert!(err.is_err(), "a detached head off the tip must be refused");
+
+    let other = Repo::new();
+    let legacy = match integrate::open_run_integration(
+        &other.path,
+        &other.layout(),
+        "repo",
+        "r1",
+        "main",
+        "main",
+    ) {
+        Ok(int) => int,
+        Err(err) => panic!("legacy: {err}"),
+    };
+    assert_eq!(legacy.branch, "shprd/r1/int");
+}

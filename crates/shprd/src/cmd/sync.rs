@@ -40,6 +40,7 @@ pub fn sync_verb(ctx: &Ctx, home: Option<&Path>) -> Result<(), CliError> {
     }
     let run_id = run.run_id.clone();
     let base = run.base_branch.clone();
+    let integration_branch = run.integration_branch.clone();
     // Refused before any git runs: an agent may not move the head the gate and
     // the pull request are pinned to.
     if let Actor::Agent { .. } = &ctx.actor {
@@ -56,8 +57,15 @@ pub fn sync_verb(ctx: &Ctx, home: Option<&Path>) -> Result<(), CliError> {
     // after this returns, so a pick that landed while this waited is merged on
     // top of instead of being dropped.
     let _lock = run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run_id)?;
-    let worktree = integrate::open_integration(&ctx.root, &layout, &repo_name, &run_id, &base)
-        .map_err(|err| CliError::other(anyhow!(err).context("opening the integration worktree")))?;
+    let worktree = integrate::open_run_integration(
+        &ctx.root,
+        &layout,
+        &repo_name,
+        &run_id,
+        &integration_branch,
+        &base,
+    )
+    .map_err(|err| CliError::other(anyhow!(err).context("opening the integration worktree")))?;
     let branch = worktree.branch.clone();
     match sync::sync_base(&worktree, &base) {
         Ok(SyncOutcome::UpToDate { head }) => {

@@ -75,6 +75,7 @@ pub fn land_verb(ctx: &Ctx, args: &LandArgs, home: Option<&Path>) -> Result<(), 
     })?;
     let run_id = run.run_id.clone();
     let base_branch = run.base_branch.clone();
+    let integration_branch = run.integration_branch.clone();
     if state.finished {
         return Err(CliError::Invalid(anyhow!(
             "the run {run_id} has finished: there is nothing left to land"
@@ -94,11 +95,15 @@ pub fn land_verb(ctx: &Ctx, args: &LandArgs, home: Option<&Path>) -> Result<(), 
     // meanwhile would move the head the gate is pinned to, and the branch would
     // leave between the gate check and the push.
     let _lock = run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run_id)?;
-    let worktree =
-        integrate::open_integration(&ctx.root, &layout, &repo_name, &run_id, &base_branch)
-            .map_err(|err| {
-                CliError::other(anyhow!(err).context("opening the integration worktree"))
-            })?;
+    let worktree = integrate::open_run_integration(
+        &ctx.root,
+        &layout,
+        &repo_name,
+        &run_id,
+        &integration_branch,
+        &base_branch,
+    )
+    .map_err(|err| CliError::other(anyhow!(err).context("opening the integration worktree")))?;
     let git = Git::new(&worktree.path);
     let head = git
         .head_sha()

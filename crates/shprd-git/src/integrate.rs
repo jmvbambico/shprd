@@ -270,14 +270,14 @@ pub fn open_integration_branch(
                 // Between lands the worktree is detached so the person's own
                 // checkout may hold the branch; a landing takes it back, and git
                 // refuses (with its own reason) when the person holds it now.
-                None => {
-                    at.run(&["switch", branch])?;
-                }
+                // `reattach_detached` checks the detached head is at the
+                // branch's tip and the tree clean before it switches.
+                None => reattach_detached(&at, &path, branch, None)?,
                 Some(on) => {
                     return Err(IntegrateError::BadState {
                         path,
                         branch: branch.to_string(),
-                        detail: format!("it is on {:?}", Some(on)),
+                        detail: format!("it is on {on:?}, not {branch:?}"),
                     });
                 }
             }
@@ -316,6 +316,35 @@ pub fn open_integration_branch(
             branch: branch.to_string(),
             detail: "the path exists but its branch does not".to_string(),
         }),
+    }
+}
+
+/// Opens the integration worktree for a run's recorded integration branch.
+///
+/// The one entry point every run-level verb (`integrate`, `sync`, `gate`,
+/// `approve`, `land`) uses, so they agree with the service's own landing path
+/// ([`open_integration_branch`]) on which branch `_int` holds: the run's
+/// `integration_branch`, never a second `<namespace><run>/int` branch beside it.
+///
+/// A run whose integration branch is its base branch (the pre-M8.3 run-level
+/// path, which pushes a `<namespace><run>/int` branch of its own and opens its
+/// pull request from that) keeps [`open_integration`].
+///
+/// # Errors
+///
+/// As [`open_integration`] or [`open_integration_branch`].
+pub fn open_run_integration(
+    repo: &Path,
+    layout: &Layout,
+    repo_name: &str,
+    run: &str,
+    integration_branch: &str,
+    base: &str,
+) -> Result<IntegrationWorktree, IntegrateError> {
+    if integration_branch == base {
+        open_integration(repo, layout, repo_name, run, base)
+    } else {
+        open_integration_branch(repo, layout, repo_name, run, integration_branch, base)
     }
 }
 

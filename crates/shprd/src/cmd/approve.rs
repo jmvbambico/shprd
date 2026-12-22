@@ -133,17 +133,22 @@ fn approve_run(ctx: &Ctx, args: &ApproveArgs, home: Option<&Path>) -> Result<(),
     let url = pr.url.clone();
     let run_id = run.run_id.clone();
     let base_branch = run.base_branch.clone();
+    let integration_branch = run.integration_branch.clone();
     let home = resolve_home(home)?;
     let layout = resolve_layout(Some(&home), &ctx.root)?;
     let repo_name = land::repo_name(ctx)?;
     // Held from the head read to the recorded approval: the head is what the
     // approval is about, so it must not move between the two.
     let _lock = run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run_id)?;
-    let worktree =
-        integrate::open_integration(&ctx.root, &layout, &repo_name, &run_id, &base_branch)
-            .map_err(|err| {
-                CliError::other(anyhow!(err).context("opening the integration worktree"))
-            })?;
+    let worktree = integrate::open_run_integration(
+        &ctx.root,
+        &layout,
+        &repo_name,
+        &run_id,
+        &integration_branch,
+        &base_branch,
+    )
+    .map_err(|err| CliError::other(anyhow!(err).context("opening the integration worktree")))?;
     let head = Git::new(&worktree.path)
         .head_sha()
         .map_err(|err| CliError::other(anyhow!(err).context("reading the integration head")))?;
