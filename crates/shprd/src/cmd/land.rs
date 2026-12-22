@@ -154,7 +154,7 @@ pub(crate) enum Reconciled {
         url: String,
     },
     /// The integration tip is already in the release target and no pull
-    /// request is on record to carry it.
+    /// request is on record to carry it; a stand-in merge is now recorded.
     InBase,
 }
 
@@ -171,11 +171,16 @@ pub(crate) fn reconcile_merged(ctx: &Ctx, home: Option<&Path>) -> Result<Reconci
     let Some(run) = state.run.as_ref() else {
         return Ok(Reconciled::Open);
     };
-    if state.finished
-        || integrated_tasks(&state).is_empty()
-        || state.pr.as_ref().is_some_and(|pr| pr.merged)
-    {
+    if state.finished || integrated_tasks(&state).is_empty() {
         return Ok(Reconciled::Open);
+    }
+    // A merge already on record stays the answer: a second `land` must stop
+    // here too, not look for an open pull request and open a new one.
+    if let Some(pr) = state.pr.as_ref().filter(|pr| pr.merged) {
+        return Ok(Reconciled::Merged {
+            number: pr.number,
+            url: pr.url.clone(),
+        });
     }
     let home = resolve_home(home)?;
     // A run that integrates on its base lands from its own `<run>/int` branch.
@@ -229,7 +234,22 @@ pub(crate) fn reconcile_merged(ctx: &Ctx, home: Option<&Path>) -> Result<Reconci
                         head: branch.clone(),
                     });
                 }
-                None => return Ok(Reconciled::InBase),
+                // No pull request on record: record a stand-in (number 0, no
+                // url) as merged, so the ledger sees the work as landed and
+                // `run close` is not refused for a pull request nobody opened.
+                None => {
+                    ctx.commit(EventKind::PrOpened {
+                        number: 0,
+                        url: String::new(),
+                        head: branch.clone(),
+                    })?;
+                    let event = ctx.commit(EventKind::PrMerged {
+                        number: 0,
+                        head: branch,
+                    })?;
+                    crate::cmd::emit(ctx, &event)?;
+                    return Ok(Reconciled::InBase);
+                }
             }
         }
     }

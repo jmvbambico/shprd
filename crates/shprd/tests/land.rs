@@ -1924,3 +1924,31 @@ fn land_with_the_work_in_the_base_and_no_pull_request_says_so_and_opens_nothing(
     assert!(calls_with(&calls, "create ").is_empty(), "{calls:?}");
     assert!(calls_with(&calls, "edit_body").is_empty(), "{calls:?}");
 }
+
+#[test]
+fn a_second_land_after_the_merge_is_recorded_opens_nothing() {
+    let fixture = landed_separate();
+    fixture.script_forge(&squash_merged_script(&fixture.integration_head()));
+    fixture.ok(&["land"]);
+    assert!(fixture.recorded_merge(1));
+    let printed = fixture.ok(&["land"]);
+    assert!(printed.contains("is merged"), "{printed}");
+    let calls = fixture.forge_calls();
+    assert!(calls_with(&calls, "create ").is_empty(), "{calls:?}");
+    assert!(calls_with(&calls, "edit_body").is_empty(), "{calls:?}");
+}
+
+#[test]
+fn run_close_ends_a_run_already_in_the_base_that_never_had_a_pull_request() {
+    let fixture = Fixture::new();
+    fixture.start_separate();
+    fixture.land_a_task("T1");
+    let head = fixture.integration_head();
+    fixture.git(&["push", "origin", &format!("{head}:refs/heads/main")]);
+    fixture.script_forge("{}");
+    let printed = fixture.ok(&["land"]);
+    assert!(printed.contains("already in main"), "{printed}");
+    // The advice it gave works: close ends the run, with no abandon.
+    fixture.ok(&["run", "close"]);
+    assert!(fixture.root.join(".shprd/runs/r1.jsonl").is_file());
+}
