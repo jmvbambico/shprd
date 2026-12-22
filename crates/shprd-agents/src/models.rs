@@ -466,6 +466,95 @@ pub fn static_catalog(spec: &HarnessSpec, data: &DataDir) -> Result<Option<Catal
     Ok(Some(Catalog::from_static(&list, &program_levels(spec))))
 }
 
+/// A program's catalog with its model ids read from the installed program.
+///
+/// When the spec asks for discovery ([`ModelsSpec::discover`]) and `path_env`
+/// finds the binary, the ids come from [`crate::discover::discover_ids`]
+/// (cached per version under `cache_dir`). Names, levels, the default level and
+/// fast come from the static list where it has the model; a model it lacks gets
+/// a readable name from its id ([`readable_name`]) and the program's standard
+/// levels. When nothing can be discovered the static catalog is returned as it
+/// is, and a spec with no discovery gets the static catalog too.
+pub fn discovered_catalog(
+    spec: &HarnessSpec,
+    data: &DataDir,
+    path_env: &str,
+    cache_dir: Option<&Path>,
+) -> Result<Option<Catalog>, ModelError> {
+    let Some(base) = static_catalog(spec, data)? else {
+        return Ok(None);
+    };
+    if spec.models.discover.is_none() {
+        return Ok(Some(base));
+    }
+    let ids = crate::discover::discover_ids(spec, path_env, cache_dir);
+    Ok(Some(merge_discovered(base, &ids)))
+}
+
+/// `base` with its models replaced by `ids`, each carrying the base entry's
+/// details when it has one. An empty `ids` leaves `base` as it was.
+pub fn merge_discovered(base: Catalog, ids: &[String]) -> Catalog {
+    if ids.is_empty() {
+        return base;
+    }
+    let models = ids
+        .iter()
+        .map(|id| match base.model(id) {
+            Some(known) => known.clone(),
+            None => CatalogModel {
+                id: id.clone(),
+                name: readable_name(id),
+                efforts: base.efforts.clone(),
+                default_effort: None,
+                fast: false,
+                images: None,
+            },
+        })
+        .collect();
+    Catalog {
+        models,
+        efforts: base.efforts,
+    }
+}
+
+/// A readable name for a Claude model id: `claude-opus-5-6[1m]` is
+/// `Opus 5.6 · 1M`, `haiku` is `Haiku`. An id of any other shape is its own name.
+pub fn readable_name(id: &str) -> String {
+    let (base, million) = match id.strip_suffix("[1m]") {
+        Some(base) => (base, true),
+        None => (id, false),
+    };
+    let words = base.strip_prefix("claude-").unwrap_or(base);
+    let mut parts = words.split('-');
+    let Some(family) = parts
+        .next()
+        .filter(|family| !family.is_empty() && family.chars().all(|c| c.is_ascii_lowercase()))
+    else {
+        return id.to_owned();
+    };
+    let version: Vec<&str> = parts.collect();
+    if !version
+        .iter()
+        .all(|part| part.chars().all(|c| c.is_ascii_digit()))
+    {
+        return id.to_owned();
+    }
+    let mut family_chars = family.chars();
+    let mut name: String = family_chars
+        .next()
+        .map(|first| first.to_ascii_uppercase().to_string())
+        .unwrap_or_default();
+    name.push_str(family_chars.as_str());
+    if !version.is_empty() {
+        name.push(' ');
+        name.push_str(&version.join("."));
+    }
+    if million {
+        name.push_str(" · 1M");
+    }
+    name
+}
+
 /// The program's own effort levels, from the spec.
 ///
 /// A program that takes no level, or gets them only from its catalog, still
@@ -754,6 +843,8 @@ fn model_names(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
     use std::path::Path;
 
     #[test]
@@ -1306,7 +1397,7 @@ parser = "codex_catalog""#,
             Some(model) => model,
             None => panic!("the catalog should name opus"),
         };
-        assert_eq!(opus.name.as_deref(), Some("Opus 5.5"));
+        assert_eq!(opus.name.as_deref(), Some("Opus 5.6"));
         assert!(opus.efforts.contains(&"xhigh".to_owned()));
         assert!(opus.fast, "fast mode is offered on Opus");
         // Haiku and the one-million-token variants are listed, in the ids the CLI takes.
@@ -1334,7 +1425,7 @@ parser = "codex_catalog""#,
             catalog
                 .model("opus[1m]")
                 .and_then(|model| model.name.as_deref()),
-            Some("Opus 5.5 · 1M")
+            Some("Opus 5.6 · 1M")
         );
     }
 
@@ -1369,7 +1460,7 @@ parser = "codex_catalog""#,
         assert!(catalog.names().contains(&"opus"), "{:?}", catalog.names());
         assert_eq!(catalog.efforts, ["low", "medium", "high", "xhigh", "max"]);
         let opus = named(&catalog, "opus");
-        assert_eq!(opus.name, "Opus 5.5");
+        assert_eq!(opus.name, "Opus 5.6");
         assert!(opus.fast);
         assert_eq!(opus.efforts, ["low", "medium", "high", "xhigh", "max"]);
     }
@@ -1401,5 +1492,142 @@ parser = "codex_catalog""#,
             Err(ModelError::MissingBinary { program }) => assert_eq!(program, "fake-missing"),
             other => panic!("expected MissingBinary, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_readable_name_comes_from_the_id() {
+        assert_eq!(readable_name("claude-opus-5-6"), "Opus 5.6");
+        assert_eq!(readable_name("claude-sonnet-5-6[1m]"), "Sonnet 5.6 · 1M");
+        assert_eq!(readable_name("claude-fable-5"), "Fable 5");
+        assert_eq!(readable_name("haiku"), "Haiku");
+        assert_eq!(readable_name("pi/x y"), "pi/x y");
+    }
+
+    /// A fake `claude` that prints `version` and whose bytes hold `strings`.
+    fn fake_claude(dir: &Path, version: &str, strings: &[&str]) {
+        // The script's own file carries the strings as a comment, as a binary
+        // carries them in its data; the file is what discovery reads.
+        let comment: String = strings.iter().map(|text| format!("# {text}\n")).collect();
+        write_script(
+            dir,
+            "claude",
+            &format!("[ \"$1\" = \"--version\" ] && echo '{version} (Claude Code)'\n{comment}"),
+        );
+    }
+
+    fn claude_spec() -> HarnessSpec {
+        harness_spec(
+            "claude",
+            r#"static_list = "claude.toml"
+discover = "binary_strings"
+
+[models.efforts]
+source = "static"
+levels = ["low", "medium", "high", "xhigh", "max"]"#,
+        )
+    }
+
+    fn ids(catalog: &Catalog) -> Vec<&str> {
+        catalog.names()
+    }
+
+    #[test]
+    fn discovery_reads_the_binary_and_takes_details_from_the_static_list() {
+        let bin = TempDir::new().unwrap();
+        let cache = TempDir::new().unwrap();
+        fake_claude(
+            bin.path(),
+            "9.9.1",
+            &[
+                "opus",
+                "opus[1m]",
+                "sonnet",
+                "claude-opus-5-6",
+                "claude-opus-5-5",
+                "claude-zzz-9",
+            ],
+        );
+        let spec = claude_spec();
+        let path_env = bin.path().display().to_string();
+        let catalog = discovered_catalog(&spec, &shipped(), &path_env, Some(cache.path()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ids(&catalog),
+            [
+                "opus",
+                "opus[1m]",
+                "sonnet",
+                "claude-opus-5-6",
+                "claude-opus-5-5"
+            ]
+        );
+        // From the static list: name, fast.
+        assert!(named(&catalog, "opus").fast);
+        assert_eq!(named(&catalog, "claude-opus-5-6").name, "Opus 5.6");
+        // Not in the static list (a name that would be new): readable + standard efforts.
+        let fresh = merge_discovered(catalog.clone(), &["claude-opus-5-9".to_owned()]);
+        let model = named(&fresh, "claude-opus-5-9");
+        assert_eq!(model.name, "Opus 5.9");
+        assert_eq!(model.efforts, ["low", "medium", "high", "xhigh", "max"]);
+        assert!(!model.fast);
+    }
+
+    #[test]
+    fn the_scan_is_cached_per_version() {
+        let bin = TempDir::new().unwrap();
+        let cache = TempDir::new().unwrap();
+        fake_claude(bin.path(), "1.0.0", &["opus", "claude-opus-5-6"]);
+        let spec = claude_spec();
+        let path_env = bin.path().display().to_string();
+        let first = crate::discover::discover_ids(&spec, &path_env, Some(cache.path()));
+        assert_eq!(first, ["opus", "claude-opus-5-6"]);
+
+        // Same version, different file contents: the cache answers.
+        fake_claude(bin.path(), "1.0.0", &["sonnet"]);
+        let second = crate::discover::discover_ids(&spec, &path_env, Some(cache.path()));
+        assert_eq!(
+            second,
+            ["opus", "claude-opus-5-6"],
+            "the version did not change"
+        );
+
+        // A new version is read again.
+        fake_claude(bin.path(), "1.0.1", &["sonnet"]);
+        let third = crate::discover::discover_ids(&spec, &path_env, Some(cache.path()));
+        assert_eq!(third, ["sonnet"]);
+    }
+
+    #[test]
+    fn an_unreadable_binary_falls_back_to_the_static_list() {
+        let spec = claude_spec();
+        let empty = TempDir::new().unwrap();
+        let cache = TempDir::new().unwrap();
+        let fallback = static_catalog(&spec, &shipped()).unwrap().unwrap();
+
+        // No binary on the path.
+        let path_env = empty.path().display().to_string();
+        let got = discovered_catalog(&spec, &shipped(), &path_env, Some(cache.path()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, fallback);
+
+        // A binary that names no model.
+        let bin = TempDir::new().unwrap();
+        fake_claude(bin.path(), "2.0.0", &["hello"]);
+        let path_env = bin.path().display().to_string();
+        let got = discovered_catalog(&spec, &shipped(), &path_env, Some(cache.path()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, fallback);
+    }
+
+    #[test]
+    fn the_shipped_list_names_opus_and_sonnet_5_6() {
+        let spec = claude_spec();
+        let catalog = static_catalog(&spec, &shipped()).unwrap().unwrap();
+        assert_eq!(named(&catalog, "claude-opus-5-6").name, "Opus 5.6");
+        assert!(named(&catalog, "claude-opus-5-6").fast);
+        assert_eq!(named(&catalog, "claude-sonnet-5-6").name, "Sonnet 5.6");
     }
 }
