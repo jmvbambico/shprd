@@ -762,6 +762,113 @@ mod tests {
     }
 
     #[test]
+    fn a_reviewer_crash_card_is_gone_once_the_restarted_review_passes() {
+        // SHP-87: the crash card names attempt 1, the review restarted and passed.
+        use shprd_core::event::{Actor, CheckReport, Event, EventKind, ReportStatus};
+        let at = |seq, kind| Event {
+            seq,
+            at_ms: seq * 1000,
+            actor: Actor::Engine,
+            kind,
+        };
+        let events = vec![
+            at(
+                1,
+                EventKind::RunStarted {
+                    run_id: "r1".into(),
+                    repo: "/repo".into(),
+                    base_branch: "main".into(),
+                    integration_branch: "integration/m1".into(),
+                },
+            ),
+            at(
+                2,
+                EventKind::TaskAdded {
+                    task: "T1".into(),
+                    title: "a task".into(),
+                    scope: Vec::new(),
+                    acceptance: vec!["it works".into()],
+                    tags: Vec::new(),
+                    skills: Vec::new(),
+                    deps: Vec::new(),
+                },
+            ),
+            at(
+                3,
+                EventKind::Spawned {
+                    task: "T1".into(),
+                    attempt: 1,
+                    agent: "claude".into(),
+                    model: None,
+                    worktree: "/wt".into(),
+                    branch: "b".into(),
+                },
+            ),
+            at(
+                4,
+                EventKind::Reported {
+                    task: "T1".into(),
+                    attempt: 1,
+                    status: ReportStatus::Completed,
+                    summary: "done".into(),
+                    tests: Vec::new(),
+                    checks: vec![CheckReport {
+                        gate: "tests".into(),
+                        command: "cargo test".into(),
+                        exit_code: Some(0),
+                        output_tail: String::new(),
+                        pre_existing: None,
+                    }],
+                    changed_paths: Vec::new(),
+                    commit: None,
+                    skills_used: Vec::new(),
+                    proofs: Vec::new(),
+                },
+            ),
+            at(
+                5,
+                EventKind::Escalated {
+                    task: Some("T1".into()),
+                    body: format!(
+                        "{}T1 attempt 1 (tab t1), retry? Last output:\nboom",
+                        shprd_core::review::REVIEWER_CRASH_PREFIX
+                    ),
+                    default_action: "wait for the person".into(),
+                },
+            ),
+            at(
+                6,
+                EventKind::ReviewRequested {
+                    task: "T1".into(),
+                    attempt: 1,
+                    reviewer: "codex".into(),
+                    degraded: false,
+                    note: None,
+                    head: None,
+                },
+            ),
+        ];
+        let crash_card = |events: &[Event]| {
+            let state = RunState::fold(events).expect("folds");
+            let crash = state.escalations.first().expect("the crash escalation");
+            super::card_at(&state, crash, 0)
+        };
+        assert!(crash_card(&events).is_some(), "still open while reviewing");
+        let mut passed = events;
+        passed.push(at(
+            7,
+            EventKind::GatePassed {
+                task: "T1".into(),
+                attempt: 1,
+                gate: gate::REVIEW_GATE.into(),
+                findings: Vec::new(),
+                source: None,
+            },
+        ));
+        assert!(crash_card(&passed).is_none(), "a passing review retires it");
+    }
+
+    #[test]
     fn a_review_kickoff_card_is_retired_by_the_review_starting_again() {
         // SHPR-83: "review kickoff not delivered" kept T1 at Needs you even after the review
         // was started again and passed, so its Accept never showed.

@@ -364,7 +364,10 @@ fn note_unjudged_images(
 /// The text every crash card for one reviewer tab begins with, so a pass that
 /// sees the card already in the log does not raise it twice.
 pub fn reviewer_crash_marker(task: &str, attempt: u32, tab: &str) -> String {
-    format!("reviewer crashed (exit or signal) on {task} attempt {attempt} (tab {tab}), retry?")
+    format!(
+        "{}{task} attempt {attempt} (tab {tab}), retry?",
+        shprd_core::review::REVIEWER_CRASH_PREFIX
+    )
 }
 
 /// Records that a reviewer ended without writing findings, as a card asking

@@ -34,6 +34,10 @@ pub const STUCK_AFTER_MS: u64 = 30 * 60 * 1000;
 /// What every ask id of a stuck review's card begins with.
 pub const STUCK_ASK_PREFIX: &str = "review-stuck-";
 
+/// What the body of a reviewer-crash card begins with: a verdict that arrives
+/// later answers it, because the restarted review is the retry it asks about.
+pub const REVIEWER_CRASH_PREFIX: &str = "reviewer crashed (exit or signal) on ";
+
 /// What a review's note says when its reviewer's model cannot read images: the
 /// screenshots the worker named were checked by no reviewer. The snapshot turns
 /// it into a flag so Accept can tell the person the screenshots are theirs.
