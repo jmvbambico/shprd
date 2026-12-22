@@ -1707,6 +1707,20 @@ pub enum Action {
     /// the reason.
     #[serde(rename = "run.sync")]
     RunSync {},
+    /// Start a run from the board, as `shprd run start` does at a terminal.
+    ///
+    /// The service cuts `integration/<run>` from the current
+    /// `tasks.release_target` (the checked-out branch when none is set), pushes
+    /// it, and starts the run with its base and integration both on that
+    /// branch. The click is the person's confirm: the run's first event is
+    /// recorded as theirs. Refused while a run is open.
+    #[serde(rename = "run.start")]
+    RunStart {
+        /// The run id to use; left out, the service proposes `r<seconds>`.
+        #[serde(default)]
+        #[cfg_attr(feature = "export-ts", ts(optional))]
+        run_id: Option<String>,
+    },
     /// Pause the run: the engine starts no new task and lands nothing until it
     /// is resumed. Running workers keep their work and reviews in flight may
     /// finish. Recorded as the person's, as `shprd run pause` does.
@@ -1754,6 +1768,8 @@ impl Action {
         "agent_readmit",
         "run.sync",
         "run_sync",
+        "run.start",
+        "run_start",
         "run.pause",
         "run_pause",
         "run.resume",
@@ -1774,6 +1790,7 @@ impl Action {
             self,
             Self::TaskAdd { .. }
                 | Self::RunSync { .. }
+                | Self::RunStart { .. }
                 | Self::TaskDrop { .. }
                 | Self::TaskDropMany { .. }
                 | Self::TaskAccept { .. }
@@ -1806,6 +1823,7 @@ impl Action {
             Self::TaskOverride { .. } => "task.override",
             Self::AgentReadmit { .. } => "agent.readmit",
             Self::RunSync { .. } => "run.sync",
+            Self::RunStart { .. } => "run.start",
             Self::RunPause { .. } => "run.pause",
             Self::RunResume { .. } => "run.resume",
         }
@@ -1835,6 +1853,7 @@ impl Action {
                 "task_override" => Some("task.override"),
                 "agent_readmit" => Some("agent.readmit"),
                 "run_sync" => Some("run.sync"),
+                "run_start" => Some("run.start"),
                 "run_pause" => Some("run.pause"),
                 "run_resume" => Some("run.resume"),
                 _ => None,

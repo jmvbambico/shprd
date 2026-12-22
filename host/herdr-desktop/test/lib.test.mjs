@@ -914,7 +914,7 @@ test("the login password rows ask for what each change needs, and the user key i
     throw new Error("denied");
   });
   assert.equal(await readUserKey(), null, "an unreadable file is no key");
-  assert.ok(needsUserKey("task.accept") && needsUserKey("task.override"));
+  assert.ok(needsUserKey("task.accept") && needsUserKey("task.override") && needsUserKey("run.start"));
   assert.ok(!needsUserKey("task.drop") && !needsUserKey("task.send_back") && !needsUserKey(undefined));
   // The merge mode and a role's permission are the person's own decision too (NS2).
   assert.ok(settingNeedsUserKey("tasks.merge") && settingNeedsUserKey("roles.worker.perm"));

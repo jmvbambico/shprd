@@ -69,6 +69,20 @@ describe("TasksScreen states", () => {
     expect(screen.getByText("No tasks yet.")).toBeDefined();
   });
 
+  it("with no run open it offers Start run, and the person's confirm posts run.start", async () => {
+    const { api, calls } = scripted({ "POST /api/action": json(200, { ok: true, seq: 2 }) });
+    const reload = vi.fn(async () => undefined);
+    const state = { ...snapshot([]), run: null } as never;
+    render(<TasksScreen client={api} board={board(state, { reload })} onOpen={vi.fn()} onReview={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
+    expect(calls).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Confirm start run" }));
+    await waitFor(() => expect(reload).toHaveBeenCalled());
+    const body = calls[0]?.body as { kind: string; run_id: string };
+    expect(body.kind).toBe("run.start");
+    expect(body.run_id).toMatch(/^r\d+$/);
+  });
+
   it("a search that hides every row says no match, not 'No tasks yet'", () => {
     const need = { seq: 1, body: "the self-update failed", default_action: "", kind: "decision", actions: [], key: "k", for_you: true };
     const state = { ...snapshot([]), needs: [need] } as never;
