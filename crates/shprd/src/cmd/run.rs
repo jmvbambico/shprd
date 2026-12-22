@@ -14,7 +14,7 @@ use shprd_core::state::RunState;
 use shprd_git::git::Git;
 use shprd_mux::{Host, PaneId};
 
-use crate::cli::{EndRunArgs, RunStartArgs};
+use crate::cli::{EndKeepingArgs, EndRunArgs, RunStartArgs};
 use crate::cmd::{confirm, emit, spawn};
 use crate::ctx::{CliError, Ctx};
 
@@ -534,11 +534,37 @@ pub fn finish_verb(ctx: &Ctx, args: &EndRunArgs, home: Option<&Path>) -> Result<
 /// request to wait for. Anything else is refused with the tasks named, and the
 /// refusal points at `run finish --abandon` for throwing work away.
 pub fn close_verb(ctx: &Ctx, home: Option<&Path>) -> Result<(), CliError> {
+    let before = ctx.state()?;
     finish(
         &spawn::real_mux(),
         ctx,
         home,
         EndRun::finish(false, false)
+            .archiving()
+            .acting_as(confirm::named_actor()),
+    )?;
+    if !ctx.json
+        && let Some(why) = shprd_core::rules::safe_close_note(&before)
+    {
+        println!("{why}");
+    }
+    Ok(())
+}
+
+/// `shprd run end`: ends the run keeping the branches of what it leaves, and
+/// archives its log.
+///
+/// It is `run finish --abandon` plus the archive `run close` does. A run with
+/// nothing unfinished is a normal close. The question the terminal would ask is
+/// the board's when `--confirmed` says the person already answered it there;
+/// that never lets an agent end a run, because the actor check comes first.
+pub fn end_verb(ctx: &Ctx, args: &EndKeepingArgs, home: Option<&Path>) -> Result<(), CliError> {
+    finish(
+        &spawn::real_mux(),
+        ctx,
+        home,
+        EndRun::finish(true, false)
+            .confirmed_on_board(args.confirmed)
             .archiving()
             .acting_as(confirm::named_actor()),
     )
@@ -631,7 +657,11 @@ fn end_kind(state: &RunState, end: EndRun) -> Result<EventKind, CliError> {
         &format!("ask the maintainer to run `{}`", end.verb),
     )?;
     let question = abandon_question(state, abandoned);
-    let answer = confirm::answered(end.yes, end.verb, &question)?;
+    let answer = if end.confirmed {
+        true
+    } else {
+        confirm::answered(end.yes, end.verb, &question)?
+    };
     decided(state, abandoned, answer)?;
     Ok(kind)
 }
@@ -693,6 +723,9 @@ pub(crate) struct EndRun {
     pub abandon: bool,
     /// Answer the abandon's question for the record: a debug build only.
     pub yes: bool,
+    /// The person answered the abandon's question on the board, naming what it
+    /// leaves: there is no terminal to ask. The actor check still runs first.
+    pub confirmed: bool,
     /// The command a refusal names, e.g. `shprd run finish --abandon`.
     pub verb: &'static str,
     /// Move the finished log to `.shprd/runs/<run-id>.jsonl` once it is closed.
@@ -712,6 +745,7 @@ impl EndRun {
         Self {
             abandon,
             yes,
+            confirmed: false,
             verb: FINISH_VERB,
             archive: false,
             actor: String::new(),
@@ -722,6 +756,13 @@ impl EndRun {
     #[must_use]
     pub const fn archiving(mut self) -> Self {
         self.archive = true;
+        self
+    }
+
+    /// Skip the terminal question: the board already took the person's answer.
+    #[must_use]
+    pub const fn confirmed_on_board(mut self, confirmed: bool) -> Self {
+        self.confirmed = confirmed;
         self
     }
 

@@ -236,7 +236,13 @@ pub fn card_at_indexed(
             &[action::ASK_ASSISTANT, action::DISMISS],
         ));
     };
-    if matches!(task.status, TaskStatus::Integrated | TaskStatus::Dropped) {
+    // A proposal to close the run is the run's decision, not the task's: it
+    // hangs on a landed task exactly when the run's work is done, so the
+    // landed-task rule does not retire it.
+    let proposes_close = escalation
+        .body
+        .contains(shprd_core::ask::CLOSE_PROPOSAL_QUESTION);
+    if matches!(task.status, TaskStatus::Integrated | TaskStatus::Dropped) && !proposes_close {
         return None;
     }
     // A card about an attempt names it, and a newer attempt is the answer to the
