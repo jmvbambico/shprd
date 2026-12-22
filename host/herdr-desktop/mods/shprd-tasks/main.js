@@ -102,6 +102,9 @@ export default class Tasks extends View {
     // "Older": the folded group of stale leftovers, and its one-confirm clear.
     this.olderOpen = this.load("olderopen", false) === true;
     this.clearing = null;
+    // "close" or "end" while the person's confirm to end the run is open.
+    this.endingRun = null;
+    this.endBusy = false;
     this.startProposal = null;
     this.startBusy = false;
     this.clearBusy = false;
@@ -632,6 +635,102 @@ export default class Tasks extends View {
     }
   }
 
+  /**
+   * The person's confirm to end the run: Close run (`run.close`, its work is
+   * done) or End run keeping branches (`run.end`, naming the tasks it leaves, so
+   * the service refuses if they changed since). The press is the confirm a
+   * terminal would have asked.
+   */
+  async submitEndRun() {
+    const mode = this.endingRun;
+    if (this.endBusy || mode === null) return;
+    if (!(this.client || (await ensureClient(this)))) {
+      this.actionError = downNotice();
+      this.cx.notify();
+      return;
+    }
+    const leaves = (this.state?.run_end?.leaves ?? []).map((left) => left.task);
+    this.endBusy = true;
+    this.actionError = null;
+    this.cx.notify();
+    try {
+      await this.client.action(
+        mode === "close" ? { kind: "run.close" } : { kind: "run.end", tasks: leaves },
+      );
+      this.endingRun = null;
+      await this.refresh();
+    } catch (error) {
+      this.actionError = `${mode === "close" ? "Close run" : "End run"}: ${reason(error)}`;
+    } finally {
+      this.endBusy = false;
+      this.cx.notify();
+    }
+  }
+
+  /** The confirm for Close run / End run: what it does, what it leaves, Cancel and Confirm. */
+  endRunForm(t, colors) {
+    const end = this.state?.run_end;
+    const closing = this.endingRun === "close";
+    const lines = closing
+      ? [
+          "Every task landed or was dropped, so nothing is left behind.",
+          ...(end?.close_note ? [`${end.close_note}.`] : []),
+        ]
+      : [
+          "These tasks are left; their branches are kept:",
+          ...(end?.leaves ?? []).map(
+            (left) =>
+              `${left.task} (${left.status}, ${left.branch ? `branch ${left.branch}` : "no branch: it never started"})`,
+          ),
+        ];
+    return v_flex()
+      .mx(12)
+      .my(4)
+      .p(10)
+      .gap(6)
+      .rounded(RADIUS.card)
+      .border_1()
+      .border_color(t.border)
+      .bg(t.raised)
+      .child(
+        div()
+          .text_size(TEXT.label)
+          .font_medium()
+          .text_color(t.foreground)
+          .child(closing ? "Close the run?" : "End the run and keep the branches?"),
+      )
+      .children(lines.map((line) => div().text_size(TEXT.id).text_color(t.dim).child(line)))
+      .child(
+        h_flex()
+          .h(H.xs)
+          .items_center()
+          .gap(8)
+          .child(div().flex_1())
+          .child(this.button(t, "end-cancel", "Cancel", false, () => this.cancelEndRun()))
+          .child(
+            this.button(
+              t,
+              "end-go",
+              this.endBusy ? "Ending…" : closing ? "Close run" : "End run",
+              true,
+              () => void this.submitEndRun(),
+            ),
+          ),
+      );
+  }
+
+  /** Opens the confirm to close the run (`close`) or end it keeping branches (`end`). */
+  beginEndRun(mode) {
+    this.endingRun = mode;
+    this.cx.notify();
+  }
+
+  /** Closes the end-of-run confirm without ending anything. */
+  cancelEndRun() {
+    this.endingRun = null;
+    this.cx.notify();
+  }
+
   /** Opens the "Clear old tasks" confirm for these ids: one reason, one press. */
   beginClear(ids) {
     this.clearing = [...ids];
@@ -903,6 +1002,12 @@ export default class Tasks extends View {
       .when(this.state && !this.state.finished, (el) =>
         el.child(this.button(t, "pause", this.state.paused ? "Resume" : "Pause", false, () => void this.togglePause())),
       )
+      .when(this.state?.run_end?.can_close === true, (el) =>
+        el.child(this.button(t, "close-run", "Close run", false, () => this.beginEndRun("close"))),
+      )
+      .when((this.state?.run_end?.leaves ?? []).length > 0, (el) =>
+        el.child(this.button(t, "end-run", "End run", false, () => this.beginEndRun("end"))),
+      )
       .when(this.view === "tasks", (el) =>
         el.child(this.icon("group", "⋯", t, () => this.popup("group"))),
       )
@@ -918,6 +1023,7 @@ export default class Tasks extends View {
         ...(this.actionError ?? errorLine(this.state) ? [this.wrong(t, this.actionError ?? errorLine(this.state))] : []),
         ...(this.adding ? [this.form(t, colors)] : []),
         ...(this.clearing !== null ? [this.clearForm(t, colors)] : []),
+        ...(this.endingRun ? [this.endRunForm(t, colors)] : []),
         ...(this.failure !== null && !this.state
           ? [note(t, this.failure), note(t, "This fills in when the service answers.")]
           : this.state && this.state.run === null

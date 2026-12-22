@@ -255,6 +255,16 @@ pub struct EndRunArgs {
     pub yes: bool,
 }
 
+/// Arguments for `run end`, the verb behind the board's End run.
+#[derive(Debug, Args)]
+pub struct EndKeepingArgs {
+    /// The person already confirmed on the board, naming the tasks it leaves:
+    /// skip the terminal question. Still refused unless `SHPRD_ACTOR` is unset
+    /// or `human`, so an agent's pane cannot end a run with it.
+    #[arg(long, hide = true)]
+    pub confirmed: bool,
+}
+
 /// Arguments for `land`.
 #[derive(Debug, Args)]
 pub struct LandArgs {
@@ -754,6 +764,10 @@ pub enum RunCommand {
     /// branch has no pull request). It throws nothing away; `run finish
     /// --abandon` is the verb for that.
     Close,
+    /// End the run keeping the branches of its unfinished tasks, and archive
+    /// its log: `run finish --abandon` for a run the board ends. It asks a
+    /// human at a terminal first, naming the tasks it leaves.
+    End(EndKeepingArgs),
     /// Pause the run: the engine starts no new task and lands nothing until
     /// `run resume`. Workers already running keep their work, and reviews in
     /// flight may finish.
