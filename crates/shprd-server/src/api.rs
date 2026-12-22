@@ -1795,9 +1795,14 @@ async fn agent_attach(
 /// the `PATH` the binary passed in ([`AppState::path_env`]), and its answer is
 /// served again for [`roster_api::ROSTER_TTL`] ([`roster_api::cached`]).
 async fn roster(State(state): State<AppState>) -> Result<Json<RosterDto>, ApiReject> {
-    let answer =
-        blocking(move || roster_api::cached(state.data.as_ref(), state.path_env.as_deref()))
-            .await?;
+    let answer = blocking(move || {
+        roster_api::cached(
+            state.data.as_ref(),
+            state.path_env.as_deref(),
+            state.home.as_deref(),
+        )
+    })
+    .await?;
     Ok(Json(answer))
 }
 

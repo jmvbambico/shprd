@@ -394,6 +394,7 @@ fn with_catalogs(checker: Checker, resolved: &Resolved) -> Checker {
     };
     let data = crate::ctx::resolve_data_dir();
     let path_env = std::env::var("PATH").unwrap_or_default();
+    let home = crate::ctx::resolve_home(None).ok();
     let mut catalogs = BTreeMap::new();
     for program in programs {
         if catalogs.contains_key(program) {
@@ -402,7 +403,7 @@ fn with_catalogs(checker: Checker, resolved: &Resolved) -> Checker {
         let Some(spec) = specs.iter().find(|spec| spec.id == program) else {
             continue;
         };
-        if let Some(catalog) = data.catalog(spec, &path_env, CATALOG_TIMEOUT) {
+        if let Some(catalog) = data.catalog(spec, &path_env, home.as_deref(), CATALOG_TIMEOUT) {
             catalogs.insert(program.to_owned(), catalog);
         }
     }

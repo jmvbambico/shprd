@@ -841,7 +841,9 @@ pub(crate) fn catalog_for(env: &SpawnEnv<'_>, program: &str) -> Option<Catalog> 
         .find(|candidate| candidate.spec.id == program)
         .map(|candidate| &candidate.spec)?;
     let path_env = std::env::var("PATH").unwrap_or_default();
-    env.data_dir.catalog(spec, &path_env, CATALOG_TIMEOUT)
+    let home = crate::ctx::resolve_home(None).ok();
+    env.data_dir
+        .catalog(spec, &path_env, home.as_deref(), CATALOG_TIMEOUT)
 }
 
 /// The name of the space a repository's coordinator tabs live in.
@@ -5556,7 +5558,7 @@ project_dirs = []
             .unwrap_or_else(|| panic!("no claude program"));
         assert!(
             env.data_dir
-                .catalog(&claude.spec, "", Duration::ZERO)
+                .catalog(&claude.spec, "", None, Duration::ZERO)
                 .is_some(),
             "claude's static catalog should come from the binary"
         );

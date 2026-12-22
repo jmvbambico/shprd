@@ -364,9 +364,10 @@ impl DataDir {
         &self,
         spec: &HarnessSpec,
         path_env: &str,
+        home: Option<&Path>,
         timeout: Duration,
     ) -> Option<Catalog> {
-        adapter::catalog(spec, self, path_env, timeout)
+        adapter::catalog(spec, self, path_env, home, timeout)
     }
 }
 

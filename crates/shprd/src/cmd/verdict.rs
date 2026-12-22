@@ -315,7 +315,13 @@ fn reviewer_reads_images(reviewer: &str) -> Option<bool> {
         .and_then(|specs| specs.into_iter().find(|spec| spec.id == program))
         .and_then(|spec| {
             let path_env = std::env::var("PATH").unwrap_or_default();
-            data.catalog(&spec, &path_env, std::time::Duration::from_secs(5))
+            let home = crate::ctx::resolve_home(None).ok();
+            data.catalog(
+                &spec,
+                &path_env,
+                home.as_deref(),
+                std::time::Duration::from_secs(5),
+            )
         });
     review::reviewer_reads_images(catalog.as_ref(), model)
 }

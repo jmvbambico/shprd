@@ -131,14 +131,13 @@ struct Cached {
     ids: Vec<String>,
 }
 
-/// Where the discovery cache lives: `$SHPRD_HOME/cache`, else `~/.shprd/cache`.
-pub fn cache_dir() -> Option<PathBuf> {
-    let base = match std::env::var_os("SHPRD_HOME").filter(|value| !value.is_empty()) {
-        Some(home) => PathBuf::from(home),
-        None => PathBuf::from(std::env::var_os("HOME").filter(|value| !value.is_empty())?)
-            .join(".shprd"),
-    };
-    Some(base.join("cache"))
+/// Where the discovery cache lives: `<home>/.shprd/cache`, under the home the
+/// service or the CLI already resolved (`--home`, `$SHPRD_HOME`, else `$HOME`).
+///
+/// This reads no environment variable, so a test that passes a temp home can
+/// never write under the person's real one.
+pub fn cache_dir(home: &Path) -> PathBuf {
+    home.join(".shprd").join("cache")
 }
 
 /// The ids found in `spec`'s installed binary, or an empty list when it cannot
@@ -257,6 +256,12 @@ mod tests {
         data.extend_from_slice(b"claude-opus-5-6\0");
         let ids = scan_ids(data.as_slice()).unwrap();
         assert_eq!(ids, ["claude-opus-5-6"]);
+    }
+
+    #[test]
+    fn the_cache_lives_under_the_home_given() {
+        let home = Path::new("/private/tmp/shprd-test-2099");
+        assert_eq!(cache_dir(home), home.join(".shprd").join("cache"));
     }
 
     /// By hand, against the Claude Code on this machine's `PATH`.
