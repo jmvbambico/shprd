@@ -4066,7 +4066,7 @@ pub(crate) fn ensure_coordinator(
         &env.base_env,
         EnvRole::Orchestrator,
         &EnvContext {
-            actor: format!("agent:{}", pick.agent),
+            actor: "orchestrator".to_string(),
             task: None,
             run: None,
             repo: env.ctx.root.clone(),
@@ -7346,6 +7346,29 @@ project_dirs = []
                 _ => None,
             })
             .unwrap_or_default()
+    }
+
+    /// A coordinator session acts as the orchestrator, so its `shprd land`
+    /// needs no `--as`; a worker stays an agent.
+    #[test]
+    fn a_coordinator_acts_as_the_orchestrator() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let home = tempfile::TempDir::new().unwrap_or_else(|err| panic!("{err}"));
+        let mut env = scratch.spawn_env_with(&ctx, COORDINATOR_ON_CLAUDE);
+        private_env(&mut env, home.path());
+        env.programs = vec![Program {
+            spec: claude_spec(),
+            installed: true,
+        }];
+        env.workers = Vec::new();
+        let mux = FakeMux::default().with_ready_agent();
+        started(&mux, &env, &scratch).unwrap_or_else(|err| panic!("{err}"));
+        let pairs = coordinator_env(&mux);
+        assert!(
+            pairs.contains(&("SHPRD_ACTOR".to_string(), Some("orchestrator".to_string()))),
+            "{pairs:?}"
+        );
     }
 
     /// A claude coordinator is launched with no tool denied and in a

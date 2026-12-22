@@ -1952,3 +1952,63 @@ fn run_close_ends_a_run_already_in_the_base_that_never_had_a_pull_request() {
     fixture.ok(&["run", "close"]);
     assert!(fixture.root.join(".shprd/runs/r1.jsonl").is_file());
 }
+
+#[test]
+fn a_coordinator_lands_a_task_as_the_orchestrator_with_no_as_flag() {
+    let (fixture, head) = landing_task_fixture("auto");
+    fixture.script_forge(&task_script("shprd/r1/T1", &head, Some(true), false));
+    let output = match fixture
+        .command(&["land", "T1"])
+        .env("SHPRD_ACTOR", "orchestrator")
+        .output()
+    {
+        Ok(output) => output,
+        Err(err) => panic!("running {BIN}: {err}"),
+    };
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        printed.contains("merged https://example.invalid/pull/1"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn an_agent_land_is_refused_before_anything_is_pushed_or_checked() {
+    let (fixture, head) = landing_task_fixture("auto");
+    fixture.script_forge(&task_script("shprd/r1/T1", &head, Some(true), false));
+    let before = fixture.events().len();
+    for args in [&["land", "T1"][..], &["land"][..]] {
+        let output = match fixture
+            .command(args)
+            .env("SHPRD_ACTOR", "agent:claude")
+            .output()
+        {
+            Ok(output) => output,
+            Err(err) => panic!("running {BIN}: {err}"),
+        };
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let message = String::from_utf8_lossy(&output.stderr).to_string();
+        assert!(message.contains("Ask the coordinator"), "{message}");
+        assert!(
+            message.contains("Nothing was checked or pushed"),
+            "{message}"
+        );
+    }
+    assert!(
+        fixture.forge_calls().is_empty(),
+        "the forge was not touched"
+    );
+    assert!(
+        fixture
+            .git(&["ls-remote", "origin", "refs/heads/shprd/r1/T1"])
+            .trim()
+            .is_empty(),
+        "nothing was pushed"
+    );
+    assert_eq!(fixture.events().len(), before, "nothing was logged");
+}
