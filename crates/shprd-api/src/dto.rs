@@ -1703,6 +1703,20 @@ pub enum Action {
     /// the reason.
     #[serde(rename = "run.sync")]
     RunSync {},
+    /// Start a run from the board, as `shprd run start` does at a terminal.
+    ///
+    /// The service cuts `integration/<run>` from the current
+    /// `tasks.release_target` (the checked-out branch when none is set), pushes
+    /// it, and starts the run with its base and integration both on that
+    /// branch. The click is the person's confirm: the run's first event is
+    /// recorded as theirs. Refused while a run is open.
+    #[serde(rename = "run.start")]
+    RunStart {
+        /// The run id to use; left out, the service proposes `r<seconds>`.
+        #[serde(default)]
+        #[cfg_attr(feature = "export-ts", ts(optional))]
+        run_id: Option<String>,
+    },
 }
 
 impl Action {
@@ -1742,6 +1756,8 @@ impl Action {
         "agent_readmit",
         "run.sync",
         "run_sync",
+        "run.start",
+        "run_start",
     ];
 
     /// Whether this action undoes something a person cannot get back, or lands
@@ -1758,6 +1774,7 @@ impl Action {
             self,
             Self::TaskAdd { .. }
                 | Self::RunSync { .. }
+                | Self::RunStart { .. }
                 | Self::TaskDrop { .. }
                 | Self::TaskDropMany { .. }
                 | Self::TaskAccept { .. }
@@ -1790,6 +1807,7 @@ impl Action {
             Self::TaskOverride { .. } => "task.override",
             Self::AgentReadmit { .. } => "agent.readmit",
             Self::RunSync { .. } => "run.sync",
+            Self::RunStart { .. } => "run.start",
         }
     }
 
@@ -1817,6 +1835,7 @@ impl Action {
                 "task_override" => Some("task.override"),
                 "agent_readmit" => Some("agent.readmit"),
                 "run_sync" => Some("run.sync"),
+                "run_start" => Some("run.start"),
                 _ => None,
             };
             if let (Some(canonical), Some(object)) = (canonical, value.as_object_mut()) {

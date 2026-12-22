@@ -768,6 +768,11 @@ pub struct RunStartArgs {
     /// Branch landed work is integrated on.
     #[arg(long, value_name = "BRANCH")]
     pub integration: String,
+    /// Cut the integration branch from this branch (pushed when there is a
+    /// remote) instead of from `--base`; the board's Start run passes the
+    /// release target here, with `--base` the integration branch itself.
+    #[arg(long, value_name = "BRANCH")]
+    pub from: Option<String>,
     /// Archive a finished log without asking, in a debug build only: a release
     /// binary ignores it and still asks at a terminal.
     #[arg(long, hide = !cfg!(debug_assertions))]

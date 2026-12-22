@@ -43,7 +43,8 @@ pub fn start(ctx: &Ctx, args: &RunStartArgs) -> Result<(), CliError> {
     // before the branch is made.
     ctx.check(&kind)?;
     refuse_a_held_branch(&ctx.root, &args.run_id, &args.integration)?;
-    let made = ensure_branch(&ctx.root, &args.base, &args.integration)?;
+    let cut_from = args.from.as_deref().unwrap_or(&args.base);
+    let made = ensure_branch(&ctx.root, cut_from, &args.integration)?;
     let event = ctx.commit(kind)?;
     if let Err(err) = record_baselines(ctx, &args.base) {
         eprintln!("warning: no gate baseline recorded: {err:#}");
@@ -1688,6 +1689,7 @@ mod tests {
             run_id: "r9".to_string(),
             base: "main".to_string(),
             integration: integration.to_string(),
+            from: None,
             yes: true,
         }
     }

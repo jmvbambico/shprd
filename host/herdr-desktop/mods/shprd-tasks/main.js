@@ -102,6 +102,8 @@ export default class Tasks extends View {
     // "Older": the folded group of stale leftovers, and its one-confirm clear.
     this.olderOpen = this.load("olderopen", false) === true;
     this.clearing = null;
+    this.startProposal = null;
+    this.startBusy = false;
     this.clearBusy = false;
     this.clearError = null;
     this.clearReason = null;
@@ -547,6 +549,61 @@ export default class Tasks extends View {
     this.cx.notify();
   }
 
+  /**
+   * Start run: proposes a run id and, on the person's confirm, asks the service
+   * to cut `integration/<run>` from the release target, push it and start the
+   * run (`run.start`, sent with the user key: the click is the person's).
+   */
+  async startRun() {
+    if (this.startBusy || this.startProposal === null) return;
+    if (!(this.client || (await ensureClient(this)))) {
+      this.actionError = downNotice();
+      this.cx.notify();
+      return;
+    }
+    const runId = this.startProposal;
+    this.startBusy = true;
+    this.actionError = null;
+    this.cx.notify();
+    const sent = await this.client.action({ kind: "run.start", run_id: runId });
+    this.startBusy = false;
+    if (!sent.ok) this.actionError = sent.error;
+    else {
+      this.startProposal = null;
+      await this.refresh();
+    }
+    this.cx.notify();
+  }
+
+  /** The no-run block: Start run, then its id and the one confirm that starts it. */
+  startBlock(t) {
+    if (this.startProposal === null) {
+      return [
+        note(t, "No run is open."),
+        div().mx(12).child(
+          this.button(t, "start-run", "Start run", true, () => {
+            this.startProposal = `r${Math.floor(Date.now() / 1000)}`;
+            this.cx.notify();
+          }),
+        ),
+      ];
+    }
+    const id = this.startProposal;
+    return [
+      note(t, `Start run ${id}? It cuts integration/${id} from the release target, pushes it and starts the run on it.`),
+      h_flex()
+        .mx(12)
+        .gap(8)
+        .child(
+          this.button(t, "start-run-cancel", "Cancel", false, () => {
+            this.startProposal = null;
+            this.cx.notify();
+          }),
+        )
+        .child(this.button(t, "start-run-go", this.startBusy ? "Starting…" : "Confirm start run", true, () => this.startRun())),
+    ];
+  }
+
   /** Opens the "Clear old tasks" confirm for these ids: one reason, one press. */
   beginClear(ids) {
     this.clearing = [...ids];
@@ -829,6 +886,8 @@ export default class Tasks extends View {
         ...(this.clearing !== null ? [this.clearForm(t, colors)] : []),
         ...(this.failure !== null && !this.state
           ? [note(t, this.failure), note(t, "This fills in when the service answers.")]
+          : this.state && this.state.run === null
+            ? this.startBlock(t)
           : pane !== "list"
             ? pane === "loading"
               ? [note(t, "Loading tasks…")]

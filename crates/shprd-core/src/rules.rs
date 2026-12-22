@@ -898,6 +898,11 @@ fn check_with(
         // An unsafe run id is refused however the event is checked: a run id
         // names folders, so it is never read back as history either.
         check_id("run", run_id)?;
+        // Starting a run is the person's (or the coordinator's) act: a worker
+        // agent never opens a run by itself.
+        if provenance == Provenance::Required {
+            check_trusted_actor(actor, "a run start")?;
+        }
         return match state.run {
             None => Ok(()),
             Some(_) => Err(RuleError::RunAlreadyStarted),
@@ -3466,6 +3471,25 @@ mod tests {
             state.check_as(&Actor::Human, &bad, 1),
             Err(RuleError::BadId { .. })
         ));
+    }
+
+    #[test]
+    fn a_worker_agent_cannot_start_a_run_but_the_person_can() {
+        let state = RunState::default();
+        let start = EventKind::RunStarted {
+            run_id: "r2099".to_string(),
+            repo: "/repo".to_string(),
+            base_branch: "integration/r2099".to_string(),
+            integration_branch: "integration/r2099".to_string(),
+        };
+        let worker = Actor::Agent {
+            id: "claude".to_string(),
+        };
+        assert!(matches!(
+            state.check_as(&worker, &start, 1),
+            Err(RuleError::ActorNotAllowed { .. })
+        ));
+        assert!(state.check_as(&Actor::Human, &start, 1).is_ok());
     }
 
     #[test]

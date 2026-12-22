@@ -32,7 +32,7 @@ export function userKeyFile(dir = home()) {
 
 /** The verbs that are the person's own decision, and so carry the user key. */
 export function needsUserKey(kind) {
-  return kind === "task.accept" || kind === "task.override";
+  return kind === "task.accept" || kind === "task.override" || kind === "run.start";
 }
 
 /**
