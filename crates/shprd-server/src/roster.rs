@@ -26,6 +26,7 @@
 //! test never starts a program on this machine.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -67,14 +68,25 @@ type Cache = HashMap<(String, String), (Instant, RosterDto)>;
 /// the shipped files alone, which is cheap, and a test's answer never leaks into
 /// another test's. Requests that arrive while a listing runs wait for it instead
 /// of starting their own.
-pub(crate) fn cached(data: Option<&DataDir>, path_env: Option<&str>) -> RosterDto {
+pub(crate) fn cached(
+    data: Option<&DataDir>,
+    path_env: Option<&str>,
+    home: Option<&Path>,
+) -> RosterDto {
     static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
     let (Some(dir), Some(env)) = (data, path_env) else {
-        return read(data, path_env);
+        return read(data, path_env, home);
     };
-    let key = (dir.label(), env.to_owned());
+    let key = (
+        dir.label(),
+        format!(
+            "{env}\0{}",
+            home.map(|path| path.display().to_string())
+                .unwrap_or_default()
+        ),
+    );
     let Ok(mut slot) = CACHE.lock() else {
-        return read(data, path_env);
+        return read(data, path_env, home);
     };
     let map = slot.get_or_insert_with(HashMap::new);
     if let Some((at, roster)) = map.get(&key)
@@ -82,7 +94,7 @@ pub(crate) fn cached(data: Option<&DataDir>, path_env: Option<&str>) -> RosterDt
     {
         return roster.clone();
     }
-    let roster = read(data, path_env);
+    let roster = read(data, path_env, home);
     // Answers past their time are dropped, so the map stays as small as the
     // distinct looks of the last minute.
     map.retain(|_, (at, _)| at.elapsed() < ROSTER_TTL);
@@ -99,7 +111,11 @@ pub(crate) fn cached(data: Option<&DataDir>, path_env: Option<&str>) -> RosterDt
 /// `None` for a service that was built by hand (a test, for one), and then a
 /// program's own list command is not run at all: only the shipped catalogs are
 /// read.
-pub(crate) fn read(data: Option<&DataDir>, path_env: Option<&str>) -> RosterDto {
+pub(crate) fn read(
+    data: Option<&DataDir>,
+    path_env: Option<&str>,
+    home: Option<&Path>,
+) -> RosterDto {
     let Some(data) = data else {
         return RosterDto {
             programs: Vec::new(),
@@ -123,7 +139,7 @@ pub(crate) fn read(data: Option<&DataDir>, path_env: Option<&str>) -> RosterDto 
     // row would make a picker wait four times over. They are started together
     // and read in the table's order, so the answer takes the slowest listing's
     // time rather than their sum.
-    let catalogs = listings(&specs, data, path_env);
+    let catalogs = listings(&specs, data, path_env, home);
     let families = data.families().unwrap_or_default();
     RosterDto {
         programs: specs
@@ -150,7 +166,12 @@ fn installed(spec: &HarnessSpec, path_env: Option<&str>) -> bool {
 /// The static ones are read here (a file each); the ones a program lists itself
 /// run together, each under [`LIST_TIMEOUT`]. `None` is "no list": a program
 /// with no catalog, or one whose list failed.
-fn listings(specs: &[HarnessSpec], data: &DataDir, path_env: Option<&str>) -> Vec<Option<Catalog>> {
+fn listings(
+    specs: &[HarnessSpec],
+    data: &DataDir,
+    path_env: Option<&str>,
+    home: Option<&Path>,
+) -> Vec<Option<Catalog>> {
     std::thread::scope(|scope| {
         let running: Vec<_> = specs
             .iter()
@@ -163,14 +184,16 @@ fn listings(specs: &[HarnessSpec], data: &DataDir, path_env: Option<&str>) -> Ve
                         spec,
                         data,
                         env,
-                        shprd_agents::discover::cache_dir().as_deref(),
+                        home.map(shprd_agents::discover::cache_dir).as_deref(),
                     )
                     .ok()
                     .flatten(),
                     (CatalogSource::Static, None) => {
                         models::static_catalog(spec, data).ok().flatten()
                     }
-                    (CatalogSource::Command, Some(env)) => data.catalog(spec, env, LIST_TIMEOUT),
+                    (CatalogSource::Command, Some(env)) => {
+                        data.catalog(spec, env, home, LIST_TIMEOUT)
+                    }
                     (CatalogSource::Command, None) | (CatalogSource::None, _) => None,
                 })
             })
@@ -303,6 +326,46 @@ mod tests {
         DataDir::resolve(Some(&path), None)
     }
 
+    /// A stand-in `claude` in `dir` that prints a version and carries two model
+    /// ids, so no test reads a real Claude Code off the machine's `PATH`.
+    #[cfg(unix)]
+    fn fake_claude(dir: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("claude");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncase \"$1\" in\n  --version) echo '2099.0.0 (Claude Code)' ;;\n  *) echo 'opus sonnet claude-opus-5-6' ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Discovery runs the stand-in `claude` and writes its cache under the home
+    /// the caller passed, never under `$SHPRD_HOME` or the real `$HOME`.
+    #[cfg(unix)]
+    #[test]
+    fn claude_discovery_caches_under_the_home_it_is_given() {
+        let bin = tempfile::tempdir().unwrap();
+        fake_claude(bin.path());
+        let home = tempfile::tempdir().unwrap();
+        let env = bin.path().display().to_string();
+        let roster = read(Some(&shipped()), Some(&env), Some(home.path()));
+        assert_eq!(
+            program_of(&roster, "claude").models_source,
+            ModelsSourceDto::Static
+        );
+        let cache = shprd_agents::discover::cache_dir(home.path());
+        assert!(cache.starts_with(home.path()));
+        assert!(
+            std::fs::read_dir(&cache).is_ok_and(|mut entries| entries.next().is_some()),
+            "the version's ids are cached under the given home: {cache:?}"
+        );
+
+        // No home: discovery still runs but nothing is written anywhere.
+        let none = read(Some(&shipped()), Some(&env), None);
+        assert!(!program_of(&none, "claude").models.is_empty());
+    }
+
     /// A program that lists its own models is asked once per [`ROSTER_TTL`], not
     /// once per request (D45): a stand-in `opencode` counts its starts.
     #[cfg(unix)]
@@ -322,9 +385,10 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let env = bin.path().display().to_string();
+        let home = tempfile::tempdir().unwrap();
         let data = shipped();
-        let first = cached(Some(&data), Some(&env));
-        let again = cached(Some(&data), Some(&env));
+        let first = cached(Some(&data), Some(&env), Some(home.path()));
+        let again = cached(Some(&data), Some(&env), Some(home.path()));
         assert_eq!(first, again);
         let starts = std::fs::read_to_string(&count).unwrap_or_default();
         assert_eq!(starts.lines().count(), 1, "one listing for two looks");
@@ -368,6 +432,7 @@ mod tests {
             let env = bin.path().display().to_string();
             (bin, env, count)
         };
+        let home = tempfile::tempdir().unwrap();
         let (_bin_a, env_a, count_a) = bin_with_count("shprd-test/model-a-2099");
         let (_bin_b, env_b, count_b) = bin_with_count("shprd-test/model-b-2099");
         let starts = |count: &Path| {
@@ -379,20 +444,26 @@ mod tests {
 
         // One cache slot shared by all keys would re-run `env_a` when `data_b`
         // replaces `data_a`, and `env_b` when it replaces `env_a`.
-        let first = cached(Some(&data_a), Some(&env_a));
+        let first = cached(Some(&data_a), Some(&env_a), Some(home.path()));
         assert_eq!(starts(&count_a), 1);
-        let _other_data = cached(Some(&data_b), Some(&env_a));
+        let _other_data = cached(Some(&data_b), Some(&env_a), Some(home.path()));
         assert_eq!(starts(&count_a), 2, "a new data directory lists once");
-        assert_eq!(cached(Some(&data_a), Some(&env_a)), first);
+        assert_eq!(
+            cached(Some(&data_a), Some(&env_a), Some(home.path())),
+            first
+        );
         assert_eq!(starts(&count_a), 2, "data_a's answer is still cached");
 
-        let other_path = cached(Some(&data_a), Some(&env_b));
+        let other_path = cached(Some(&data_a), Some(&env_b), Some(home.path()));
         assert_eq!(starts(&count_b), 1);
-        let _again_a = cached(Some(&data_a), Some(&env_a));
+        let _again_a = cached(Some(&data_a), Some(&env_a), Some(home.path()));
         assert_eq!(starts(&count_a), 2, "env_a's answer is still cached");
-        assert_eq!(cached(Some(&data_a), Some(&env_b)), other_path);
+        assert_eq!(
+            cached(Some(&data_a), Some(&env_b), Some(home.path())),
+            other_path
+        );
         assert_eq!(starts(&count_b), 1, "env_b's answer is still cached");
-        let _again_b_data = cached(Some(&data_b), Some(&env_a));
+        let _again_b_data = cached(Some(&data_b), Some(&env_a), Some(home.path()));
         assert_eq!(starts(&count_a), 2, "data_b's answer is still cached");
     }
 
@@ -412,7 +483,8 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let env = bin.path().display().to_string();
-        let roster = cached(Some(&shipped()), Some(&env));
+        let home = tempfile::tempdir().unwrap();
+        let roster = cached(Some(&shipped()), Some(&env), Some(home.path()));
         let agy = program_of(&roster, "antigravity");
         assert!(agy.installed);
         assert_eq!(agy.name, "Antigravity");
@@ -448,7 +520,7 @@ mod tests {
 
     #[test]
     fn every_program_in_the_harness_table_is_offered() {
-        let roster = read(Some(&shipped()), None);
+        let roster = read(Some(&shipped()), None, None);
         let ids: Vec<&str> = roster
             .programs
             .iter()
@@ -466,7 +538,7 @@ mod tests {
         // No `$PATH`: the service was prepared by hand, so no program may be
         // started. Claude Code's models are in the shipped data, so it still
         // has a full picker.
-        let roster = read(Some(&shipped()), None);
+        let roster = read(Some(&shipped()), None, None);
         let claude = program_of(&roster, "claude");
         assert_eq!(claude.models_source, ModelsSourceDto::Static);
         let ids: Vec<&str> = claude
@@ -536,7 +608,7 @@ mod tests {
     fn a_program_that_lists_its_models_is_not_asked_without_a_path() {
         // pi lists its models itself; with no `$PATH` passed in it is offered
         // with a note and no models, never with a list this machine might have.
-        let roster = read(Some(&shipped()), None);
+        let roster = read(Some(&shipped()), None, None);
         let pi = program_of(&roster, "pi");
         assert_eq!(pi.models_source, ModelsSourceDto::Command);
         assert!(pi.models.is_empty());
@@ -544,6 +616,39 @@ mod tests {
         let note = pi.models_note.unwrap_or_default();
         assert!(note.contains("--list-models"), "{note}");
         assert!(note.contains("type a model id"), "{note}");
+    }
+
+    /// A service built by hand (no `$PATH`) never starts a program to list its
+    /// models, Claude Code included: a stand-in `claude` that records every run
+    /// is not started and no cache is written under the temp home.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_lists_its_own_models_is_not_run_by_a_hand_built_service() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bin = tempfile::TempDir::new().expect("a temp dir");
+        let marker = bin.path().join("ran");
+        let script = bin.path().join("claude");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho run >> '{}'\necho 1.0.0\n",
+                marker.display()
+            ),
+        )
+        .expect("a stand-in claude");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("executable");
+        let home = tempfile::TempDir::new().expect("a temp home");
+        let roster = read(Some(&shipped()), None, Some(home.path()));
+        let claude = program_of(&roster, "claude");
+        assert_eq!(claude.models_source, ModelsSourceDto::Static);
+        assert!(!marker.exists(), "no claude was started");
+        assert_eq!(
+            std::fs::read_dir(home.path()).expect("the home").count(),
+            0,
+            "nothing was cached under the home"
+        );
     }
 
     /// Codex's own catalog is read even when it is bigger than a pipe buffer: the
@@ -568,8 +673,10 @@ mod tests {
         .expect("a fake codex");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
             .expect("executable");
+        fake_claude(dir.path());
+        let home = tempfile::TempDir::new().expect("a temp home");
         let path = format!("{}:/usr/bin:/bin", dir.path().display());
-        let roster = read(Some(&shipped()), Some(&path));
+        let roster = read(Some(&shipped()), Some(&path), Some(home.path()));
         let codex = program_of(&roster, "codex");
         assert!(codex.installed);
         assert!(!codex.models.is_empty(), "{:?}", codex.models_note);
@@ -581,7 +688,7 @@ mod tests {
 
     #[test]
     fn a_service_with_no_data_directory_says_so() {
-        let roster = read(None, None);
+        let roster = read(None, None, None);
         assert!(roster.programs.is_empty());
         let note = roster.note.unwrap_or_default();
         assert!(note.contains("SHPRD_DATA_DIR"), "{note}");
@@ -594,7 +701,7 @@ mod tests {
         std::fs::create_dir_all(&harness).expect("the harness dir");
         std::fs::write(harness.join("claude.toml"), "id = \"claude\"\n").expect("a broken spec");
         let data = DataDir::resolve(Some(dir.path()), Some(Path::new("/nonexistent-data-home")));
-        let roster = read(Some(&data), None);
+        let roster = read(Some(&data), None, None);
         assert!(roster.programs.is_empty());
         assert!(
             roster.note.unwrap_or_default().contains("harness"),
