@@ -1041,6 +1041,10 @@ pub struct SnapshotDto {
     pub needs_you: Option<NeedsYouDto>,
     /// Whether the run has finished.
     pub finished: bool,
+    /// Whether the run is paused: the engine starts nothing new and lands
+    /// nothing until it is resumed. Absent from an old service: not paused.
+    #[serde(default)]
+    pub paused: bool,
     /// The integration pull request, once every task has landed or been
     /// dropped: the one card besides a protected-path accept that is the
     /// person's.
@@ -1703,6 +1707,14 @@ pub enum Action {
     /// the reason.
     #[serde(rename = "run.sync")]
     RunSync {},
+    /// Pause the run: the engine starts no new task and lands nothing until it
+    /// is resumed. Running workers keep their work and reviews in flight may
+    /// finish. Recorded as the person's, as `shprd run pause` does.
+    #[serde(rename = "run.pause")]
+    RunPause {},
+    /// Resume a paused run, as `shprd run resume` does.
+    #[serde(rename = "run.resume")]
+    RunResume {},
 }
 
 impl Action {
@@ -1742,6 +1754,10 @@ impl Action {
         "agent_readmit",
         "run.sync",
         "run_sync",
+        "run.pause",
+        "run_pause",
+        "run.resume",
+        "run_resume",
     ];
 
     /// Whether this action undoes something a person cannot get back, or lands
@@ -1790,6 +1806,8 @@ impl Action {
             Self::TaskOverride { .. } => "task.override",
             Self::AgentReadmit { .. } => "agent.readmit",
             Self::RunSync { .. } => "run.sync",
+            Self::RunPause { .. } => "run.pause",
+            Self::RunResume { .. } => "run.resume",
         }
     }
 
@@ -1817,6 +1835,8 @@ impl Action {
                 "task_override" => Some("task.override"),
                 "agent_readmit" => Some("agent.readmit"),
                 "run_sync" => Some("run.sync"),
+                "run_pause" => Some("run.pause"),
+                "run_resume" => Some("run.resume"),
                 _ => None,
             };
             if let (Some(canonical), Some(object)) = (canonical, value.as_object_mut()) {
