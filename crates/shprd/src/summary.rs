@@ -28,6 +28,7 @@ pub fn build(state: &RunState) -> Value {
             "base_branch": info.base_branch,
             "integration_branch": info.integration_branch,
             "finished": state.finished,
+            "paused": state.paused,
         }),
         None => Value::Null,
     };

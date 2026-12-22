@@ -2168,7 +2168,12 @@ mod tests {
         ];
         log.push(paused(5));
         let state = folded(&log);
-        let steps = plan_with(&state, &Facts::default(), &config(MergePolicy::Auto, 4), true);
+        let steps = plan_with(
+            &state,
+            &Facts::default(),
+            &config(MergePolicy::Auto, 4),
+            true,
+        );
         assert_eq!(
             steps,
             vec![Step::Review {

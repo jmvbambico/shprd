@@ -618,6 +618,23 @@ fn verbs_before_run_start_are_refused() {
     );
 }
 
+#[test]
+fn run_pause_and_resume_are_recorded_and_survive_a_reread() {
+    let dir = repo();
+    let root = dir.path();
+    start(root);
+    refused(root, &["run", "resume"]);
+    ok(root, &["run", "pause"]);
+    // A fresh process folds the log again: the pause is still there.
+    assert_eq!(state(root)["run"]["paused"], Value::Bool(true));
+    let log = read_log(root);
+    assert!(log.contains("\"kind\":\"run_paused\""), "{log}");
+    refused(root, &["run", "pause"]);
+    ok(root, &["run", "resume"]);
+    assert_eq!(state(root)["run"]["paused"], Value::Bool(false));
+    assert!(read_log(root).contains("\"kind\":\"run_resumed\""));
+}
+
 /// Runs the binary with `--repo <root>`, `PATH` set to `bin_dir` and
 /// `SHPRD_DAGR_BIN` unset, so no dagr checker can be found.
 fn run_with_path(root: &Path, args: &[&str], bin_dir: &Path) -> Output {

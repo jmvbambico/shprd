@@ -1240,9 +1240,7 @@ fn check_with(
         EventKind::RunFinished { abandoned } => {
             check_run_finished(state, actor, abandoned, provenance)
         }
-        EventKind::RunPaused | EventKind::RunResumed => {
-            check_pause(state, kind, actor, provenance)
-        }
+        EventKind::RunPaused | EventKind::RunResumed => check_pause(state, kind, actor, provenance),
     }
 }
 
