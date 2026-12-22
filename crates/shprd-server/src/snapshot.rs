@@ -78,10 +78,58 @@ pub fn snapshot(state: &RunState, now_ms: u64) -> SnapshotDto {
         needs_you: None,
         finished: state.finished,
         paused: state.paused,
+        run_end: run_end(state),
         integration_pr: integration_pr(state),
         spaces: Vec::new(),
         live_agents: Vec::new(),
         role_titles: Default::default(),
+    }
+}
+
+/// How the open run can be ended from the board.
+///
+/// Close run is offered once every task landed or was dropped and nothing is
+/// left to merge; End run names what it would leave, from the same list
+/// `shprd run end` checks the person's confirm against, so the two cannot drift.
+pub(crate) fn run_end(state: &RunState) -> Option<shprd_api::dto::RunEndDto> {
+    use shprd_core::rules;
+    state.run.as_ref()?;
+    if state.finished {
+        return None;
+    }
+    let leaves = rules::abandonable_tasks(state)
+        .into_iter()
+        .map(|id| {
+            let task = state.tasks.get(&id);
+            shprd_api::dto::LeftTaskDto {
+                status: task
+                    .map_or("unknown", |task| status_word(task.status))
+                    .to_string(),
+                branch: task
+                    .and_then(|task| task.latest_attempt())
+                    .map(|attempt| attempt.branch.clone()),
+                task: id,
+            }
+        })
+        .collect();
+    Some(shprd_api::dto::RunEndDto {
+        can_close: rules::unfinished_tasks(state).is_empty() && !rules::unlanded(state),
+        close_note: rules::safe_close_note(state),
+        leaves,
+    })
+}
+
+/// A task's status as the End run confirm names it.
+fn status_word(status: shprd_core::state::TaskStatus) -> &'static str {
+    use shprd_core::state::TaskStatus;
+    match status {
+        TaskStatus::Queued => "queued",
+        TaskStatus::Working => "working",
+        TaskStatus::Reported => "reported",
+        TaskStatus::Passed => "passed",
+        TaskStatus::Failed => "failed",
+        TaskStatus::Integrated => "integrated",
+        TaskStatus::Dropped => "dropped",
     }
 }
 
@@ -698,15 +746,18 @@ pub(crate) fn open_asks(state: &RunState, now_ms: u64) -> Vec<AskDto> {
         .asks
         .values()
         .filter(|ask| ask.is_open_at(now_ms))
-        // A finished task has nothing left to decide.
+        // A finished task has nothing left to decide, except a proposal to
+        // close the run: that card is the run's, and hangs on a landed task
+        // exactly when the run's work is done.
         .filter(|ask| {
-            state.tasks.get(&ask.task).is_none_or(|task| {
-                !matches!(
-                    task.status,
-                    shprd_core::state::TaskStatus::Integrated
-                        | shprd_core::state::TaskStatus::Dropped
-                )
-            })
+            shprd_core::ask::is_close_proposal(&ask.id)
+                || state.tasks.get(&ask.task).is_none_or(|task| {
+                    !matches!(
+                        task.status,
+                        shprd_core::state::TaskStatus::Integrated
+                            | shprd_core::state::TaskStatus::Dropped
+                    )
+                })
         })
         // A new attempt retires what the old one left open.
         .filter(|ask| {

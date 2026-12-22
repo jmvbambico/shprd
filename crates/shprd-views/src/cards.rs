@@ -236,7 +236,13 @@ pub fn card_at_indexed(
             &[action::ASK_ASSISTANT, action::DISMISS],
         ));
     };
-    if matches!(task.status, TaskStatus::Integrated | TaskStatus::Dropped) {
+    // A proposal to close the run is the run's decision, not the task's: it
+    // hangs on a landed task exactly when the run's work is done, so the
+    // landed-task rule does not retire it.
+    let proposes_close = escalation
+        .body
+        .contains(shprd_core::ask::CLOSE_PROPOSAL_QUESTION);
+    if matches!(task.status, TaskStatus::Integrated | TaskStatus::Dropped) && !proposes_close {
         return None;
     }
     // A card about an attempt names it, and a newer attempt is the answer to the
@@ -1096,6 +1102,21 @@ mod tests {
             let (mut state, escalation) = spent_run(None);
             state.task_mut("T1").expect("the task").status = status;
             assert!(card(&state, &escalation).is_none(), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn a_proposal_to_close_the_run_survives_the_landed_task_it_hangs_on() {
+        // The run's work is done exactly when its last task has landed, so a
+        // close proposal on a landed or dropped task is the run's, and shown.
+        for status in [TaskStatus::Integrated, TaskStatus::Dropped] {
+            let (mut state, mut escalation) = spent_run(None);
+            state.task_mut("T1").expect("the task").status = status;
+            escalation.body = format!(
+                "T1: {}\nreason: every task landed",
+                shprd_core::ask::CLOSE_PROPOSAL_QUESTION
+            );
+            assert!(card(&state, &escalation).is_some(), "{status:?}");
         }
     }
 

@@ -7,6 +7,7 @@ import type { LiveAgentDto } from "./LiveAgentDto";
 import type { NeedDto } from "./NeedDto";
 import type { NeedsYouDto } from "./NeedsYouDto";
 import type { RunDto } from "./RunDto";
+import type { RunEndDto } from "./RunEndDto";
 import type { SpaceDto } from "./SpaceDto";
 import type { TaskDto } from "./TaskDto";
 
@@ -80,6 +81,12 @@ finished: boolean,
  * nothing until it is resumed. Absent from an old service: not paused.
  */
 paused: boolean, 
+/**
+ * How the open run can be ended from the board: Close run when its work is
+ * done, End run keeping branches when it is not. Absent from an old service
+ * and once the run has finished.
+ */
+run_end?: RunEndDto, 
 /**
  * The integration pull request, once every task has landed or been
  * dropped: the one card besides a protected-path accept that is the

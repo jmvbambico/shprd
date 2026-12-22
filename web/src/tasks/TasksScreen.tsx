@@ -185,6 +185,29 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
     }
   }
 
+  // Close run / End run: which confirm is open, and whether its verb is running.
+  const [ending, setEnding] = useState<"close" | "end" | null>(null);
+  const [ended, setEnded] = useState(false);
+  const runEnd = board.state?.run_end;
+  async function endRun() {
+    if (ending === null) {
+      return;
+    }
+    setEnded(true);
+    setActionError(null);
+    try {
+      await client.action(
+        ending === "close" ? { kind: "run.close" } : { kind: "run.end", tasks: (runEnd?.leaves ?? []).map((left) => left.task) },
+      );
+      setEnding(null);
+      await board.reload();
+    } catch (failure) {
+      setActionError(`${ending === "close" ? "Close run" : "End run"}: ${reason(failure)}`);
+    } finally {
+      setEnded(false);
+    }
+  }
+
   return (
     <section className="card tasks" aria-labelledby="screen-heading">
       <header className="tasks-head">
@@ -222,12 +245,55 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
             {board.state.paused ? "Resume" : "Pause"}
           </button>
         ) : null}
+        {runEnd?.can_close ? (
+          <button type="button" className="quiet-text" onClick={() => setEnding("close")}>
+            Close run
+          </button>
+        ) : null}
+        {runEnd && runEnd.leaves.length > 0 ? (
+          <button
+            type="button"
+            className="quiet-text"
+            title="End the run now and keep the branches of what it leaves"
+            onClick={() => setEnding("end")}
+          >
+            End run (keep branches)
+          </button>
+        ) : null}
         {!adding ? (
           <button type="button" className="icon-button" aria-label="Add a task" onClick={() => setAdding(true)}>
             +
           </button>
         ) : null}
       </header>
+
+      {ending !== null && runEnd ? (
+        <div className="note" data-testid="end-run">
+          {ending === "close" ? (
+            <p>
+              Close run {board.state?.run?.id}? Every task landed or was dropped, so nothing is left behind.
+              {runEnd.close_note ? ` ${runEnd.close_note}.` : ""}
+            </p>
+          ) : (
+            <>
+              <p>End run {board.state?.run?.id} and leave these tasks? Their branches are kept.</p>
+              <ul>
+                {runEnd.leaves.map((left) => (
+                  <li key={left.task}>
+                    {left.task} ({left.status}, {left.branch ? `branch ${left.branch}` : "no branch: it never started"})
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+          <button type="button" className="quiet-text" disabled={ended} onClick={() => void endRun()}>
+            {ending === "close" ? "Confirm close run" : "Confirm end run"}
+          </button>
+          <button type="button" className="quiet-text" disabled={ended} onClick={() => setEnding(null)}>
+            Cancel
+          </button>
+        </div>
+      ) : null}
 
       <div className="tasks-search">
         <span aria-hidden="true" className="tasks-search-glyph">
