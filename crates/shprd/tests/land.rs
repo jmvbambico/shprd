@@ -805,6 +805,29 @@ fn a_stale_gate_is_refused_after_the_head_moves() {
 }
 
 #[test]
+fn a_release_target_different_from_the_base_is_where_the_pull_request_opens() {
+    let fixture = Fixture::new();
+    fixture.start();
+    fixture.land_a_task("T1");
+    fixture.script_forge("{}");
+    let path = fixture
+        .home
+        .join(".config")
+        .join("shprd")
+        .join("settings.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    write(&path, &format!("{text}release_target = \"release/2099\"\n"));
+    fixture.ok(&["land"]);
+    let calls = fixture.forge_calls();
+    let created = calls_with(&calls, "create ");
+    assert_eq!(created.len(), 1, "{calls:?}");
+    assert!(
+        created[0].starts_with("create release/2099 shprd/r1/int "),
+        "{calls:?}"
+    );
+}
+
+#[test]
 fn a_full_run_pushes_the_branch_and_opens_one_pull_request() {
     let fixture = Fixture::new();
     fixture.start();
