@@ -171,6 +171,18 @@ pub enum RuleError {
         /// Who tried.
         actor: Actor,
     },
+    /// A pause or resume was recorded by something that may not.
+    #[error("{actor} cannot pause or resume the run: only a person or the orchestrator can")]
+    PauseNotAllowed {
+        /// Who tried.
+        actor: Actor,
+    },
+    /// The run is already paused.
+    #[error("the run is already paused")]
+    AlreadyPaused,
+    /// The run is not paused, so there is nothing to resume.
+    #[error("the run is not paused")]
+    NotPaused,
     /// A new scope widening: declared paths are a hint, so there is nothing to
     /// widen. A log that already holds one still folds.
     #[error(
@@ -1228,6 +1240,34 @@ fn check_with(
         EventKind::RunFinished { abandoned } => {
             check_run_finished(state, actor, abandoned, provenance)
         }
+        EventKind::RunPaused | EventKind::RunResumed => {
+            check_pause(state, kind, actor, provenance)
+        }
+    }
+}
+
+/// Pause and resume are the person's (or the orchestrator's, on their word).
+///
+/// A repeat is refused as new input, so the log never holds a pause that
+/// changed nothing; history is not re-judged.
+fn check_pause(
+    state: &RunState,
+    kind: &EventKind,
+    actor: &Actor,
+    provenance: Provenance,
+) -> Result<(), RuleError> {
+    if provenance == Provenance::Historical {
+        return Ok(());
+    }
+    if !matches!(actor, Actor::Human | Actor::Orchestrator) {
+        return Err(RuleError::PauseNotAllowed {
+            actor: actor.clone(),
+        });
+    }
+    match kind {
+        EventKind::RunPaused if state.paused => Err(RuleError::AlreadyPaused),
+        EventKind::RunResumed if !state.paused => Err(RuleError::NotPaused),
+        _ => Ok(()),
     }
 }
 
@@ -4648,6 +4688,50 @@ mod tests {
         let state = folded(&log);
         assert!(state.finished);
         assert_eq!(state.abandoned, abandoned);
+    }
+
+    #[test]
+    fn pause_and_resume_are_a_person_s_or_the_orchestrator_s_and_never_repeat() {
+        let state = folded(&in_flight());
+        let agent = Actor::Agent {
+            id: "claude".to_string(),
+        };
+        for actor in [agent, Actor::Engine] {
+            assert!(
+                matches!(
+                    state.check_as(&actor, &EventKind::RunPaused, 13_000),
+                    Err(RuleError::PauseNotAllowed { .. })
+                ),
+                "{actor:?} must not pause"
+            );
+        }
+        // Nothing to resume while running.
+        assert!(matches!(
+            state.check_as(&Actor::Human, &EventKind::RunResumed, 13_000),
+            Err(RuleError::NotPaused)
+        ));
+        for actor in [Actor::Human, Actor::Orchestrator] {
+            state
+                .check_as(&actor, &EventKind::RunPaused, 13_000)
+                .unwrap_or_else(|err| panic!("{actor:?} may pause: {err}"));
+        }
+        let mut log = in_flight();
+        let seq = log.len() as u64 + 1;
+        log.push(Event {
+            seq,
+            at_ms: 13_000,
+            actor: Actor::Human,
+            kind: EventKind::RunPaused,
+        });
+        let paused = folded(&log);
+        assert!(paused.paused);
+        assert!(matches!(
+            paused.check_as(&Actor::Human, &EventKind::RunPaused, 14_000),
+            Err(RuleError::AlreadyPaused)
+        ));
+        paused
+            .check_as(&Actor::Orchestrator, &EventKind::RunResumed, 14_000)
+            .unwrap_or_else(|err| panic!("resume: {err}"));
     }
 
     #[test]

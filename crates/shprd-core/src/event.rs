@@ -1311,6 +1311,15 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         abandoned: Vec<TaskId>,
     },
+    /// The run was paused: the engine starts no new task and lands nothing
+    /// until [`EventKind::RunResumed`].
+    ///
+    /// Workers already running keep their work, and reviews in flight may
+    /// finish. It is the person's decision (or the coordinator's, when the
+    /// person asks), recorded so it survives a restart.
+    RunPaused,
+    /// The run was resumed after a pause: the engine starts and lands again.
+    RunResumed,
     /// An event whose kind this build does not know: a newer build wrote it.
     ///
     /// The log reader keeps such a line as this opaque event instead of failing
@@ -1732,6 +1741,8 @@ mod tests {
             EventKind::RunFinished {
                 abandoned: Vec::new(),
             },
+            EventKind::RunPaused,
+            EventKind::RunResumed,
         ]
     }
 
