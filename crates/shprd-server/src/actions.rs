@@ -166,6 +166,8 @@ pub(crate) fn run(ctx: &Context<'_>, action: Action) -> Result<ActionReply, ApiR
             let kind = EventKind::Available { agent, reason };
             commit(ctx, kind)
         }
+        Action::RunPause {} => commit(ctx, EventKind::RunPaused),
+        Action::RunResume {} => commit(ctx, EventKind::RunResumed),
         Action::RunSync {} => {
             run_a_verb(ctx, "sync")?;
             // The verb wrote its own event from its own process.

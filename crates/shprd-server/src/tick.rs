@@ -1278,6 +1278,11 @@ impl Worker {
             let Ok((state, _)) = ledger::load(&self.repo) else {
                 return;
             };
+            // A paused run starts nothing, queued starts included: they stay
+            // queued and go out on the first pass after the resume.
+            if state.paused {
+                return;
+            }
             let startable = state.tasks.get(&task).is_some_and(|found| {
                 matches!(found.status, TaskStatus::Queued | TaskStatus::Failed)
             });
@@ -1360,6 +1365,12 @@ impl Worker {
                 tracing::warn!(%err, "could not close a cleared disk card");
             }
         }
+    }
+
+    /// Whether the run is paused now, reading the log again; `planned` is what
+    /// the pass planned from, kept when the log cannot be read.
+    fn paused_now(&self, planned: &RunState) -> bool {
+        ledger::load(&self.repo).map_or(planned.paused, |(fresh, _)| fresh.paused)
     }
 
     /// Whether a new worker must wait for disk space; the reason when it must.
@@ -3226,6 +3237,15 @@ impl Worker {
         quiet: &BTreeSet<(String, String)>,
     ) -> StepReport {
         let mut cause: Option<String> = None;
+        // The person may pause between the plan and this step: the log is read
+        // again, so a pause recorded meanwhile still holds the step back.
+        if matches!(
+            step,
+            Step::Start { .. } | Step::SendBack { .. } | Step::Land { .. }
+        ) && self.paused_now(state)
+        {
+            return StepReport::done(step, "held: the run is paused", None);
+        }
         let result = match step {
             Step::Start { .. } | Step::SendBack { .. } if self.disk_held().is_some() => {
                 // Held, not failed: the task stays queued and the next pass asks again.

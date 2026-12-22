@@ -68,6 +68,7 @@ pub fn json(state: &RunState, now_ms: u64) -> Value {
             "base_branch": info.base_branch,
             "integration_branch": info.integration_branch,
             "finished": state.finished,
+            "paused": state.paused,
         }),
         None => Value::Null,
     };

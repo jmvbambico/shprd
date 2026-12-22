@@ -567,6 +567,8 @@ const VERB_NAMES = {
   "task.reopen": "Reopen",
   "task.override": "Override",
   "run.sync": "Sync",
+  "run.pause": "Pause",
+  "run.resume": "Resume",
   "task.drop_many": "Drop",
   "ask.answer": "Answer",
   "task.resend_brief": "Resend brief",
