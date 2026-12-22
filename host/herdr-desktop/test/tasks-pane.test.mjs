@@ -115,6 +115,50 @@ test("a pressed verb shows at once in the pane, a second press is ignored, and i
   assert.equal(view.actionError, null);
 });
 
+test("Pause sends run.pause, a paused board says Paused and Resume sends run.resume", async () => {
+  herdr.SHARED.clear();
+  herdr.setSpaces([{ folder: "/work/shop", active: true }]);
+  const view = pane();
+  const calls = [];
+  view.client = { folder: "/work/shop", action: async (body) => void calls.push(body) };
+  view.refresh = async () => {};
+  view.cache.set("/work/shop", board("T1"));
+  view.sync();
+  await view.togglePause();
+  assert.deepEqual(calls, [{ kind: "run.pause" }]);
+  view.cache.set("/work/shop", { ...board("T1"), paused: true });
+  view.sync();
+  Object.assign(view, {
+    shut: new Set(),
+    filter: "all",
+    doneOpen: false,
+    olderOpen: false,
+    allDone: false,
+    groupBy: "you",
+    chips: [],
+    view: "tasks",
+    clearing: null,
+    adding: false,
+    searching: false,
+    query: inputState({ placeholder: "Filter tasks" }),
+    handle: {},
+  });
+  record(true);
+  try {
+    const nodes = walk(view.render());
+    assert.ok(nodes.some((n) => n.idv === "tasks-pause"), "the head draws the Pause/Resume button");
+    const text = JSON.stringify(nodes);
+    assert.match(text, /Paused/);
+    assert.match(text, /Resume/);
+  } finally {
+    record(false);
+  }
+  await view.togglePause();
+  assert.deepEqual(calls[1], { kind: "run.resume" });
+  assert.equal(view.actionError, null);
+  herdr.SHARED.clear();
+});
+
 test("a refused verb rolls the row back and says why in one line", async () => {
   herdr.SHARED.clear();
   herdr.setSpaces([{ folder: "/work/shop", active: true }]);
