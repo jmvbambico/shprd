@@ -197,7 +197,7 @@ fn land_task(
         .ok_or_else(|| CliError::Invalid(anyhow!("task {task_id:?} has no attempt to land")))?;
     let worktree = PathBuf::from(&attempt.worktree);
     let branch = attempt.branch.clone();
-    let git = Git::new(&worktree);
+    let git = crate::ctx::push_git(&worktree, &ctx.root, home);
     // The branch's tip, not the worktree's `HEAD`: `shprd integrate` detaches a
     // worktree between lands, and a person may leave it on another branch. Both
     // made every landing compare one commit with another and fail as `HeadMoved`.
@@ -372,7 +372,14 @@ fn land_task_local(
         has_work,
     };
     let checks_passed = local_checks_passed(task);
-    let landed = match land::land_local(&worktree, &landing, policy, approved, checks_passed) {
+    let landed = match land::land_local_with(
+        crate::ctx::push_git(&worktree.path, &ctx.root, Some(home.as_path())),
+        &worktree,
+        &landing,
+        policy,
+        approved,
+        checks_passed,
+    ) {
         Ok(landed) => landed,
         Err(err @ land::LandError::Conflict { .. }) => {
             record_conflict(ctx, task, task_id, &run.integration_branch, &err)?;
@@ -844,8 +851,8 @@ fn push(
     state: &RunState,
     ctx: &Ctx,
 ) -> Result<(), CliError> {
-    let git = Git::new(&worktree.path);
-    git.run(&["push", "-u", "origin", &worktree.branch])
+    let git = crate::ctx::push_git(&worktree.path, &ctx.root, None);
+    git.push_branch(&["-u"], "origin", &worktree.branch, &worktree.branch)
         .map_err(|err| {
             CliError::other(anyhow!(err).context(format!(
                 "pushing {} to origin from {}",
