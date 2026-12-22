@@ -166,6 +166,7 @@ pub(crate) fn run(ctx: &Context<'_>, action: Action) -> Result<ActionReply, ApiR
             let kind = EventKind::Available { agent, reason };
             commit(ctx, kind)
         }
+        Action::RunStart { run_id } => start_run(ctx, run_id),
         Action::RunPause {} => commit(ctx, EventKind::RunPaused),
         Action::RunResume {} => commit(ctx, EventKind::RunResumed),
         Action::RunSync {} => {
@@ -182,6 +183,73 @@ pub(crate) fn run(ctx: &Context<'_>, action: Action) -> Result<ActionReply, ApiR
             })
         }
     }
+}
+
+/// Starts a run from the board: the person's confirm, as a terminal's `shprd run start`.
+///
+/// The integration branch `integration/<run>` is cut from `tasks.release_target`
+/// (the checked-out branch when none is set) and pushed by the binary's own
+/// `run start --from`, which also records `run_started` as the person's: the
+/// run's base and integration are both that new branch, as a run started by
+/// hand is. A refused start leaves nothing behind.
+fn start_run(ctx: &Context<'_>, run_id: Option<String>) -> Result<ActionReply, ApiReject> {
+    let (folded, _) = ledger::load(ctx.repo).map_err(read_error)?;
+    if let Some(run) = &folded.run {
+        return Err(ApiReject::refused(format!(
+            "run {} is already open in this repository; close it before starting another",
+            run.run_id
+        )));
+    }
+    let run_id = run_id
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| format!("r{}", SystemClock.now_ms() / 1000));
+    // The verb is run as one command line, so a name with a space or a leading
+    // dash is refused before it can be read as another argument.
+    let plain = !run_id.starts_with(['-', '.'])
+        && run_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !plain {
+        return Err(ApiReject::bad_request(format!(
+            "{run_id:?} is not a run id: use letters, digits, '-', '_' or '.'"
+        )));
+    }
+    let target = ctx
+        .home
+        .and_then(|home| shprd_core::settings::Loaded::read(home, Some(ctx.repo)).ok())
+        .map(|loaded| loaded.resolve(None).tasks().release.target)
+        .unwrap_or_default();
+    let from = if target.trim().is_empty() {
+        Git::new(ctx.repo)
+            .current_branch()
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                ApiReject::refused(
+                    "no run can start yet: set a release target in Settings, or check out the \
+                     branch the work is based on",
+                )
+            })?
+    } else {
+        target.trim().to_string()
+    };
+    let integration = format!("integration/{run_id}");
+    run_a_verb(
+        ctx,
+        &format!(
+            "run start --run-id {run_id} --base {integration} --integration {integration} --from {from}"
+        ),
+    )?;
+    let (state, _) = ledger::load(ctx.repo).map_err(read_error)?;
+    ctx.hub.publish(state.last_seq);
+    Ok(ActionReply {
+        ok: true,
+        seq: state.last_seq,
+        task: None,
+        dropped: Vec::new(),
+        skipped: Vec::new(),
+    })
 }
 
 /// Drops every task in `tasks` with one reason, skipping the ones the rules
@@ -1813,14 +1881,15 @@ mod tests {
                 expires_at_ms: Some(SystemClock.now_ms() + 600_000),
             },
         ] {
-            ledger::commit(
-                repo,
-                &Actor::Agent {
+            // A run start is the person's; the rest is the worker's.
+            let actor = if matches!(kind, EventKind::RunStarted { .. }) {
+                Actor::Human
+            } else {
+                Actor::Agent {
                     id: "claude".into(),
-                },
-                kind,
-            )
-            .unwrap();
+                }
+            };
+            ledger::commit(repo, &actor, kind).unwrap();
         }
         let queue = shprd_core::ask::AskQueue::for_repo(repo);
         queue

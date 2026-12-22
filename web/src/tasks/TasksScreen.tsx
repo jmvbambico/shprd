@@ -73,6 +73,9 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
   const [adding, setAdding] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [olderOpen, setOlderOpen] = useState(false);
+  // Start run: the id proposed to the person, set while their confirm is awaited.
+  const [proposed, setProposed] = useState<string | null>(null);
+  const [starting, setStarting] = useState(false);
   // A row verb in flight: a second click on the same task posts nothing.
   const sending = useRef(new Set<string>());
 
@@ -150,6 +153,21 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
       setActionError(`${action} ${task.id}: ${reason(failure)}`);
     } finally {
       sending.current.delete(task.id);
+    }
+  }
+
+  /** The person's click on Start run's confirm: the service cuts the branch and starts the run. */
+  async function startRun(runId: string) {
+    setStarting(true);
+    setActionError(null);
+    try {
+      await client.action({ kind: "run.start", run_id: runId });
+      setProposed(null);
+      await board.reload();
+    } catch (failure) {
+      setActionError(`run.start ${runId}: ${reason(failure)}`);
+    } finally {
+      setStarting(false);
     }
   }
 
@@ -304,6 +322,27 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
             <button type="button" className="quiet-text" onClick={() => void board.reload()}>
               Try again
             </button>
+          </div>
+        ) : state !== null && state.run === null ? (
+          <div className="note" data-testid="start-run">
+            <p>No run is open.</p>
+            {proposed === null ? (
+              <button type="button" className="quiet-text" onClick={() => setProposed(`r${Math.floor(Date.now() / 1000)}`)}>
+                Start run
+              </button>
+            ) : (
+              <>
+                <p className="dim">
+                  Start run {proposed}? It cuts integration/{proposed} from the release target, pushes it and starts the run on it.
+                </p>
+                <button type="button" className="quiet-text" disabled={starting} onClick={() => void startRun(proposed)}>
+                  Confirm start run
+                </button>
+                <button type="button" className="quiet-text" disabled={starting} onClick={() => setProposed(null)}>
+                  Cancel
+                </button>
+              </>
+            )}
           </div>
         ) : (state?.tasks ?? []).length === 0 && view.groups.length === 0 && !searching ? (
           <div className="note">

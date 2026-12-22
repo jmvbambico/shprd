@@ -2586,3 +2586,76 @@ async fn accept_anyway_under_checks_records_the_override_and_leaves_the_landing_
             .any(|event| matches!(&event.kind, EventKind::Override { task, .. } if task == "T1"))
     );
 }
+
+// -- run.start: the board's Start run -----------------------------------------
+
+/// A service with no run, whose binary-side verb records the line it was given.
+fn a_board_with_no_run(target: &str) -> (Fixture, Calls) {
+    let fixture = Fixture::prepared(TempDir::new().expect("repo dir")).settings(&format!(
+        "version = 1\n\n[tasks]\nrelease_target = \"{target}\"\n"
+    ));
+    let seen: Calls = Arc::default();
+    let recorder = Arc::clone(&seen);
+    let run: shprd_server::RunVerb = Arc::new(move |repo: &Path, verb: &str| {
+        recorder
+            .lock()
+            .expect("the lock")
+            .push((repo.display().to_string(), verb.to_string()));
+        Ok(())
+    });
+    let engine = Engine::new(Arc::new(|_, _| Ok(String::new()))).with_run_verb(run);
+    let fixture = Fixture {
+        app: fixture.app.with_engine(engine),
+        ..fixture
+    };
+    (fixture, seen)
+}
+
+#[tokio::test]
+async fn start_run_cuts_the_integration_branch_from_the_release_target_through_the_persons_verb() {
+    let (fixture, seen) = a_board_with_no_run("release/2099");
+    let reply = fixture
+        .act(json!({"kind": "run.start", "run_id": "r2099"}))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    assert_eq!(
+        calls(&seen),
+        vec![(
+            fixture.repo.path().display().to_string(),
+            "run start --run-id r2099 --base integration/r2099 --integration integration/r2099 \
+             --from release/2099"
+                .to_string()
+        )],
+        "the click runs the person's own `run start`, base and integration one branch"
+    );
+}
+
+#[tokio::test]
+async fn start_run_proposes_an_id_and_refuses_an_unsafe_one_and_an_open_run() {
+    let (fixture, seen) = a_board_with_no_run("main");
+    let bad = fixture
+        .act(json!({"kind": "run.start", "run_id": "r1 --yes"}))
+        .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST, "{:?}", bad.body);
+    assert!(calls(&seen).is_empty(), "nothing ran for a bad id");
+
+    let reply = fixture.act(json!({"kind": "run.start"})).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let line = &calls(&seen)[0].1;
+    assert!(line.starts_with("run start --run-id r"), "{line}");
+
+    // With a run open, a second start is refused with its reason.
+    let open = Fixture::new();
+    let reply = open.act(json!({"kind": "run.start"})).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{:?}", reply.body);
+    assert!(reply.json().to_string().contains("already open"));
+}
+
+#[tokio::test]
+async fn an_agent_cannot_start_a_run_over_the_token() {
+    let (fixture, seen) = a_board_with_no_run("main");
+    // The token alone, without the person's password, is what an agent holds.
+    let reply = fixture.act_with(json!({"kind": "run.start"}), &[]).await;
+    assert_ne!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    assert!(calls(&seen).is_empty(), "no run was started");
+}

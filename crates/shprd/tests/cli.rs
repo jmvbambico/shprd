@@ -1434,6 +1434,51 @@ fn run_start_cuts_from_the_remote_base_and_pushes_the_branch() {
     assert_eq!(pushed, remote_tip, "the new branch is on the remote");
 }
 
+/// The board's Start run: `run start --from <release target>` cuts the
+/// integration branch from the release target, pushes it, and starts the run
+/// with base and integration both on that new branch.
+#[test]
+fn run_start_from_the_release_target_cuts_pushes_and_bases_the_run_on_it() {
+    let git = GitRepo::new();
+    let root = git.path.clone();
+    let (remote_tip, bare) = stale_local_base(&git);
+
+    let printed = run(
+        &root,
+        &[
+            "run",
+            "start",
+            "--run-id",
+            "r2099",
+            "--base",
+            "integration/r2099",
+            "--integration",
+            "integration/r2099",
+            "--from",
+            "main",
+            "--json",
+        ],
+    );
+    assert!(printed.status.success(), "{printed:?}");
+    assert_eq!(git.git(&["rev-parse", "integration/r2099"]), remote_tip);
+    let bare_text = bare.to_string_lossy().into_owned();
+    assert_eq!(
+        git.git(&["--git-dir", &bare_text, "rev-parse", "integration/r2099"]),
+        remote_tip,
+        "the new branch is on the remote"
+    );
+    let log = std::fs::read_to_string(log_path(&root)).unwrap_or_default();
+    let started = log
+        .lines()
+        .find(|line| line.contains("\"kind\":\"run_started\""))
+        .unwrap_or_default();
+    assert!(
+        started.contains("\"base_branch\":\"integration/r2099\"")
+            && started.contains("\"integration_branch\":\"integration/r2099\""),
+        "base and integration are one branch: {started}"
+    );
+}
+
 /// A remote that cannot be reached is refused: the local base may be stale, so
 /// the integration branch is never cut from it.
 #[test]
