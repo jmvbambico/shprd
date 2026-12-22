@@ -488,6 +488,11 @@ fn task_card(task: &shprd_core::state::Task, escalation: &Escalation, now_ms: u6
     if spent_review_attempt(id, body).is_some() {
         return decision(plain_body(body), &[action::REVIEW, action::DROP]);
     }
+    // A hand-off that could not stop the old agent: a worker whose terminal has
+    // finished is replaced by a retry, and one still running refuses it.
+    if body.starts_with("could not stop ") {
+        return decision(plain_body(body), &[action::RETRY, action::DROP]);
+    }
     if body.starts_with(&format!("{id}: sending attempt "))
         || body.starts_with(&format!("{id}: sending {id}·a"))
     {
@@ -1422,6 +1427,17 @@ mod tests {
         };
         let card = card_at(&RunState::default(), &run_wide, 0).unwrap();
         assert_eq!(ids(&card), ["ask_assistant", "dismiss"]);
+    }
+
+    #[test]
+    fn a_could_not_stop_card_offers_a_respawn_on_a_working_task() {
+        let card = card_at(
+            &run_with(TaskStatus::Working),
+            &raised(5, "could not stop sh; hand-off aborted", "stop the run"),
+            0,
+        )
+        .unwrap();
+        assert_eq!(ids(&card), ["retry", "drop"]);
     }
 
     #[test]
