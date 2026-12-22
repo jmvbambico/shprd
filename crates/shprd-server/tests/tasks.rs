@@ -2652,6 +2652,31 @@ async fn start_run_proposes_an_id_and_refuses_an_unsafe_one_and_an_open_run() {
 }
 
 #[tokio::test]
+async fn start_run_refuses_a_release_target_git_would_reject_before_any_verb_runs() {
+    for target in [
+        "-x", ".hidden", "a b", "a..b", "a~1", "a:b", "a?", "a*", "a[b", "a\\\\b", "a@{b", "a//b",
+        "a/", "a.", "a.lock", "a/.b", "@",
+    ] {
+        let (fixture, seen) = a_board_with_no_run(target);
+        let reply = fixture
+            .act(json!({"kind": "run.start", "run_id": "r2099"}))
+            .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::CONFLICT,
+            "{target}: {:?}",
+            reply.body
+        );
+        assert!(
+            reply.json().to_string().contains("release target"),
+            "{target}: {:?}",
+            reply.body
+        );
+        assert!(calls(&seen).is_empty(), "{target}: nothing ran");
+    }
+}
+
+#[tokio::test]
 async fn an_agent_cannot_start_a_run_over_the_token() {
     let (fixture, seen) = a_board_with_no_run("main");
     // The token alone, without the person's password, is what an agent holds.
