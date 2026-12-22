@@ -35,8 +35,22 @@ pub const LOCAL_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a git call that talks to a remote may run before it is killed.
 pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The deadline a push gets for `tasks.check_timeout_mins` minutes: a push runs
+/// the repository's pre-push hook, which may be as slow as a landing check, so
+/// it is bounded by the same setting. Zero minutes is no limit (a century, so a
+/// deadline sum cannot overflow).
+pub fn push_timeout_for_mins(minutes: u32) -> Duration {
+    if minutes == 0 {
+        Duration::from_secs(100 * 365 * 24 * 3600)
+    } else {
+        Duration::from_secs(u64::from(minutes) * 60)
+    }
+}
+
 /// The deadline for `git <args>`: longer for the verbs that use the network.
-fn timeout_for(args: &[&str]) -> Duration {
+///
+/// A `push` gets `push_timeout` instead, because it runs the pre-push hook.
+fn timeout_for(args: &[&str], push_timeout: Duration) -> Duration {
     let mut iter = args.iter();
     let mut verb = None;
     while let Some(arg) = iter.next() {
@@ -48,7 +62,8 @@ fn timeout_for(args: &[&str]) -> Duration {
         }
     }
     match verb {
-        Some("fetch" | "push" | "pull" | "clone" | "ls-remote") => NETWORK_TIMEOUT,
+        Some("push") => push_timeout,
+        Some("fetch" | "pull" | "clone" | "ls-remote") => NETWORK_TIMEOUT,
         _ => LOCAL_TIMEOUT,
     }
 }
@@ -109,12 +124,69 @@ pub fn clear_stale_locks(dir: &Path, older_than: Duration) {
 pub struct Git {
     /// The directory git runs in.
     dir: PathBuf,
+    /// How long a `git push` may run, hooks included.
+    push_timeout: Duration,
 }
 
 impl Git {
     /// A runner for the repository (or worktree) at `dir`.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            push_timeout: push_timeout_for_mins(shprd_core::settings::DEFAULT_CHECK_TIMEOUT_MINS),
+        }
+    }
+
+    /// The same runner with `timeout` as the limit on a `git push`.
+    #[must_use]
+    pub fn with_push_timeout(mut self, timeout: Duration) -> Self {
+        self.push_timeout = timeout;
+        self
+    }
+
+    /// The same runner with the push limit `tasks.check_timeout_mins` sets for
+    /// the repository at `repo` under `home`; the default when settings cannot
+    /// be read.
+    #[must_use]
+    pub fn with_settings_push_timeout(self, home: &Path, repo: &Path) -> Self {
+        let minutes = shprd_core::settings::Loaded::read(home, Some(repo))
+            .map(|loaded| loaded.resolve(None).tasks().check_timeout_mins)
+            .unwrap_or(shprd_core::settings::DEFAULT_CHECK_TIMEOUT_MINS);
+        self.with_push_timeout(push_timeout_for_mins(minutes))
+    }
+
+    /// Pushes `src` (a revision here) to `branch` on `remote`, unless the
+    /// remote's `branch` already holds that exact commit: then nothing runs, so
+    /// a pre-push hook that fails on empty input is never started for nothing.
+    /// `flags` go before the remote. Returns whether a push ran.
+    ///
+    /// Never passes `--no-verify`: the repository's hook runs.
+    pub fn push_branch(
+        &self,
+        flags: &[&str],
+        remote: &str,
+        src: &str,
+        branch: &str,
+    ) -> Result<bool, GitError> {
+        let local = self.rev_parse(src)?;
+        let there = self
+            .run(&[
+                "ls-remote",
+                "--heads",
+                remote,
+                &format!("refs/heads/{branch}"),
+            ])
+            .ok()
+            .and_then(|out| out.split_whitespace().next().map(str::to_string));
+        if there.as_deref() == Some(local.as_str()) {
+            return Ok(false);
+        }
+        let spec = format!("{src}:refs/heads/{branch}");
+        let mut args = vec!["push"];
+        args.extend_from_slice(flags);
+        args.push(remote);
+        args.push(&spec);
+        self.run(&args).map(|_| true)
     }
 
     /// The directory git runs in.
@@ -132,7 +204,7 @@ impl Git {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C")
             .stdin(Stdio::null());
-        let timeout = timeout_for(args);
+        let timeout = timeout_for(args, self.push_timeout);
         let output = spawn::output_timeout(&mut command, timeout).map_err(|source| {
             if source.kind() == std::io::ErrorKind::TimedOut {
                 clear_stale_locks(&self.dir, timeout);
@@ -277,11 +349,12 @@ mod timeout_tests {
 
     #[test]
     fn network_verbs_get_the_long_deadline() {
+        let push = Duration::from_secs(3600);
         assert_eq!(
-            timeout_for(&["fetch", "--quiet", "origin"]),
+            timeout_for(&["fetch", "--quiet", "origin"], push),
             NETWORK_TIMEOUT
         );
-        assert_eq!(timeout_for(&["-c", "a=b", "push", "x"]), NETWORK_TIMEOUT);
-        assert_eq!(timeout_for(&["status"]), LOCAL_TIMEOUT);
+        assert_eq!(timeout_for(&["-c", "a=b", "push", "x"], push), push);
+        assert_eq!(timeout_for(&["status"], push), LOCAL_TIMEOUT);
     }
 }

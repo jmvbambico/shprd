@@ -1842,11 +1842,8 @@ impl Worker {
         let moved = match sync::sync_base(&worktree, target) {
             Ok(SyncOutcome::Merged { base_sha, int_sha }) => {
                 let pushed = Git::new(&worktree.path)
-                    .run(&[
-                        "push",
-                        sync::REMOTE,
-                        &format!("HEAD:refs/heads/{}", run.integration_branch),
-                    ])
+                    .with_settings_push_timeout(&self.home, &self.repo)
+                    .push_branch(&[], sync::REMOTE, "HEAD", &run.integration_branch)
                     .is_ok();
                 if self
                     .commit(EventKind::BaseSynced { base_sha, int_sha })

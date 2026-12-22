@@ -338,7 +338,7 @@ pub fn record_baselines(ctx: &Ctx, base: &str) -> Result<usize, anyhow::Error> {
 /// error: a person who names a branch that is not there has to be told which
 /// one, and the run must not start half made.
 fn ensure_branch(repo: &Path, base: &str, branch: &str) -> Result<bool, CliError> {
-    let git = Git::new(repo);
+    let git = crate::ctx::push_git(repo, repo, None);
     // Not a repository at all: a log-only run, with nothing to cut from.
     if git.run(&["rev-parse", "--git-dir"]).is_err() {
         return Ok(false);

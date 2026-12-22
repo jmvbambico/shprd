@@ -773,7 +773,26 @@ pub fn land_local(
     approved: bool,
     checks_passed: bool,
 ) -> Result<LocalLanded, LandError> {
-    let git = Git::new(&int.path);
+    land_local_with(
+        Git::new(&int.path),
+        int,
+        landing,
+        policy,
+        approved,
+        checks_passed,
+    )
+}
+
+/// [`land_local`] with `git` as the runner in the integration worktree, so the
+/// caller sets how long the final push (and its pre-push hook) may take.
+pub fn land_local_with(
+    git: Git,
+    int: &IntegrationWorktree,
+    landing: &LocalLanding<'_>,
+    policy: MergePolicy,
+    approved: bool,
+    checks_passed: bool,
+) -> Result<LocalLanded, LandError> {
     if !git.is_clean()? {
         return Err(LandError::Dirty {
             path: int.path.clone(),
@@ -978,7 +997,7 @@ fn push_integration(git: &Git, branch: &str) {
     if to_github {
         return;
     }
-    let _ = git.run(&["push", &remote, &format!("HEAD:refs/heads/{branch}")]);
+    let _ = git.push_branch(&[], &remote, "HEAD", branch);
 }
 
 /// The commit `branch` is at in the worktree at `dir`, whatever that worktree
@@ -1293,14 +1312,12 @@ fn push(git: &Git, branch: &str, head: &str) -> Result<bool, GitError> {
     if there {
         return Ok(false);
     }
-    git.run(&[
-        "push",
-        "--force-with-lease",
-        "--set-upstream",
+    git.push_branch(
+        &["--force-with-lease", "--set-upstream"],
         &remote,
         branch,
-    ])
-    .map(|_| true)
+        branch,
+    )
 }
 
 /// Looks at the remote's copy of `branch` once and pushes again if it is not at

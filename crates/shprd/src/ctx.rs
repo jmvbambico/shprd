@@ -508,6 +508,17 @@ fn git_top_level() -> Result<PathBuf, CliError> {
 /// Resolves the home directory shprd keeps its state and global config in.
 ///
 /// `--home` wins, then `$SHPRD_HOME`, then `$HOME`.
+/// A git runner in `dir` whose pushes are limited by `tasks.check_timeout_mins`
+/// for the repository at `root`, since a push runs the pre-push hook. Falls back
+/// to the default limit when no home can be found.
+pub fn push_git(dir: &Path, root: &Path, home: Option<&Path>) -> shprd_git::git::Git {
+    let git = shprd_git::git::Git::new(dir);
+    match resolve_home(home) {
+        Ok(home) => git.with_settings_push_timeout(&home, root),
+        Err(_) => git,
+    }
+}
+
 pub fn resolve_home(home: Option<&Path>) -> Result<PathBuf, CliError> {
     let explicit = home.map(|path| path.to_path_buf()).or_else(|| {
         std::env::var_os(HOME_ENV)

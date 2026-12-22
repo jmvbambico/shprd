@@ -228,8 +228,8 @@ impl Worker {
             tracing::warn!(%err, "could not write the pull request body");
             return;
         }
-        let git = Git::new(&worktree.path);
-        if let Err(err) = git.run(&["push", "-u", "origin", &worktree.branch]) {
+        let git = Git::new(&worktree.path).with_settings_push_timeout(&self.home, &self.repo);
+        if let Err(err) = git.push_branch(&["-u"], "origin", &worktree.branch, &worktree.branch) {
             tracing::warn!(%err, "could not push the integration branch");
             return;
         }
