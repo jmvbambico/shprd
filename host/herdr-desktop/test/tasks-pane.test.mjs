@@ -285,3 +285,65 @@ test("a run-wide row's click asks the shown space's coordinator chat for the row
   assert.equal(want.space, "coordinator");
   assert.equal(want.key, "self-update", "the row's key, not `NEED:self-update`");
 });
+
+test("End run names the tasks it leaves and sends run.end with them on the person's confirm; Close run sends run.close", async () => {
+  herdr.SHARED.clear();
+  herdr.setSpaces([{ folder: "/work/shop", active: true }]);
+  const view = pane();
+  const calls = [];
+  view.client = { folder: "/work/shop", action: async (body) => void calls.push(body) };
+  view.refresh = async () => {};
+  view.cache.set("/work/shop", {
+    ...board("T1"),
+    run_end: { can_close: false, leaves: [{ task: "T1", status: "working", branch: "shprd/r1/T1" }] },
+  });
+  view.sync();
+  Object.assign(view, {
+    shut: new Set(),
+    filter: "all",
+    doneOpen: false,
+    olderOpen: false,
+    allDone: false,
+    groupBy: "you",
+    chips: [],
+    view: "tasks",
+    clearing: null,
+    adding: false,
+    searching: false,
+    query: inputState({ placeholder: "Filter tasks" }),
+    handle: {},
+  });
+  record(true);
+  try {
+    let nodes = walk(view.render());
+    assert.ok(nodes.some((n) => n.idv === "tasks-end-run"), "End run is offered with tasks unfinished");
+    assert.ok(!nodes.some((n) => n.idv === "tasks-close-run"), "Close run is not");
+    view.beginEndRun("end");
+    nodes = walk(view.render());
+    assert.match(JSON.stringify(nodes), /T1 \(working, branch shprd\/r1\/T1\)/, "the confirm names what it leaves");
+    assert.deepEqual(calls, [], "nothing is sent before the confirm");
+  } finally {
+    record(false);
+  }
+  await view.submitEndRun();
+  assert.deepEqual(calls, [{ kind: "run.end", tasks: ["T1"] }]);
+  assert.equal(view.endingRun, null);
+
+  view.cache.set("/work/shop", {
+    ...board("T1"),
+    run_end: { can_close: true, close_note: "every task landed straight into main", leaves: [] },
+  });
+  view.sync();
+  record(true);
+  try {
+    const nodes = walk(view.render());
+    assert.ok(nodes.some((n) => n.idv === "tasks-close-run"), "Close run is offered once everything landed");
+    assert.ok(!nodes.some((n) => n.idv === "tasks-end-run"));
+  } finally {
+    record(false);
+  }
+  view.beginEndRun("close");
+  await view.submitEndRun();
+  assert.deepEqual(calls[1], { kind: "run.close" });
+  herdr.SHARED.clear();
+});

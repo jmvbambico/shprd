@@ -43,6 +43,50 @@ describe("TasksScreen pause", () => {
   });
 });
 
+describe("TasksScreen end of run", () => {
+  const settled = { can_close: true, close_note: "every task landed straight into main", leaves: [] };
+  const unfinished = {
+    can_close: false,
+    leaves: [{ task: "T1", status: "working", branch: "shprd/r1/T1" }],
+  };
+
+  it("offers Close run once every task has landed, says why it is safe, and sends run.close on confirm", async () => {
+    const action = vi.fn(async () => ({ ok: true, seq: 6 }));
+    const api = { ...none(), action } as never;
+    const reload = vi.fn(async () => undefined);
+    render(
+      <TasksScreen client={api} board={board(snapshot([], { run_end: settled }), { reload })} onOpen={vi.fn()} onReview={vi.fn()} />,
+    );
+    expect(screen.queryByRole("button", { name: /End run/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Close run" }));
+    expect(screen.getByTestId("end-run").textContent).toContain("every task landed straight into main");
+    expect(action).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm close run" }));
+    await waitFor(() => expect(action).toHaveBeenCalledWith({ kind: "run.close" }));
+    await waitFor(() => expect(reload).toHaveBeenCalled());
+  });
+
+  it("offers End run naming the tasks it leaves, and sends run.end with them only on confirm", async () => {
+    const action = vi.fn(async () => ({ ok: true, seq: 6 }));
+    const api = { ...none(), action } as never;
+    render(
+      <TasksScreen client={api} board={board(snapshot([], { run_end: unfinished }))} onOpen={vi.fn()} onReview={vi.fn()} />,
+    );
+    expect(screen.queryByRole("button", { name: "Close run" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /End run/ }));
+    expect(screen.getByTestId("end-run").textContent).toContain("T1 (working, branch shprd/r1/T1)");
+    expect(action).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm end run" }));
+    await waitFor(() => expect(action).toHaveBeenCalledWith({ kind: "run.end", tasks: ["T1"] }));
+  });
+
+  it("offers nothing once the run is over or the service does not say", () => {
+    render(<TasksScreen client={none()} board={board(snapshot([]))} onOpen={vi.fn()} onReview={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: "Close run" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /End run/ })).toBeNull();
+  });
+});
+
 describe("TasksScreen states", () => {
   it("says it is reading while there is no answer yet", () => {
     render(<TasksScreen client={none()} board={board(null)} onOpen={vi.fn()} onReview={vi.fn()} />);

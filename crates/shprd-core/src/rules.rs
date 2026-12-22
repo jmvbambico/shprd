@@ -2796,11 +2796,48 @@ pub fn unlanded(state: &RunState) -> bool {
     {
         return false;
     }
-    let integrated = state
+    let carried_by_run_pr = state.pr.as_ref().is_some_and(|pr| pr.merged);
+    !carried_by_run_pr
+        && state
+            .tasks
+            .values()
+            .any(|task| task.status == TaskStatus::Integrated && !landed_on_its_own(task))
+}
+
+/// Whether a landed task's work is already where it was headed, with no run
+/// pull request left to carry it: its own pull request merged into the run's
+/// base, or it had nothing of its own to merge.
+///
+/// A run whose tasks all land this way leaves nothing on its integration
+/// branch, so ending it throws no work away.
+pub fn landed_on_its_own(task: &Task) -> bool {
+    task.nothing_to_merge.is_some() || task.pr.as_ref().is_some_and(|pr| pr.merged)
+}
+
+/// Why closing a run whose integration branch is not its base threw nothing
+/// away, or `None` when there is nothing to explain.
+///
+/// Every landed task reached the base through its own pull request (or had
+/// nothing to merge), so the integration branch holds nothing the base does
+/// not: no run pull request is owed and no work is left behind.
+pub fn safe_close_note(state: &RunState) -> Option<String> {
+    let run = state.run.as_ref()?;
+    if run.base_branch == run.integration_branch {
+        return None;
+    }
+    let landed: Vec<_> = state
         .tasks
         .values()
-        .any(|task| task.status == TaskStatus::Integrated);
-    integrated && state.pr.as_ref().is_none_or(|pr| !pr.merged)
+        .filter(|task| task.status == TaskStatus::Integrated)
+        .collect();
+    if landed.is_empty() || !landed.iter().all(|task| landed_on_its_own(task)) {
+        return None;
+    }
+    Some(format!(
+        "safe to close without --abandon: every task landed straight into {} through its own \
+         pull request, so {} holds nothing beyond it",
+        run.base_branch, run.integration_branch
+    ))
 }
 
 /// What a human's `--abandon` may name: the work ending the run would leave.
@@ -2820,7 +2857,9 @@ pub fn abandonable_tasks(state: &RunState) -> Vec<TaskId> {
             state
                 .tasks
                 .iter()
-                .filter(|(_, task)| task.status == TaskStatus::Integrated)
+                .filter(|(_, task)| {
+                    task.status == TaskStatus::Integrated && !landed_on_its_own(task)
+                })
                 .map(|(id, _)| id.clone()),
         );
     }
@@ -4888,6 +4927,65 @@ mod tests {
             state.check_as(&Actor::Orchestrator, &finish_kind(), 9_000),
             Err(RuleError::PullRequestUnmerged)
         ));
+    }
+
+    /// Every task landed through its own pull request into the run's base: no
+    /// run pull request is owed, and the integration branch holds nothing.
+    fn landed_through_own_prs() -> Vec<Event> {
+        let mut log = vec![
+            started(1),
+            added(2, "a", &["src/a"], &[]),
+            added(3, "b", &["src/b"], &[]),
+        ];
+        for (seq, id, agent) in [(4, "a", "agent-1"), (9, "b", "agent-2")] {
+            let changed = format!("src/{id}/x.rs");
+            log.push(spawned(seq, id, 1, agent));
+            log.push(reported(seq + 1, id, 1, &[changed.as_str()]));
+            log.push(review_requested(seq + 2, id, 1, "codex/m1", false));
+            log.push(passed_review(seq + 2, id, 1, seq + 2));
+            log.push(ev(
+                seq + 3,
+                EventKind::TaskPrOpened {
+                    task: id.to_string(),
+                    number: seq,
+                    url: "https://example.invalid/pr".to_string(),
+                    head: format!("shprd/r1/{id}"),
+                },
+            ));
+            log.push(ev(
+                seq + 4,
+                EventKind::TaskLanded {
+                    task: id.to_string(),
+                    base: "main".to_string(),
+                    head: "abc1234".to_string(),
+                    number: Some(seq),
+                    outcome: crate::event::LandOutcome::Merged,
+                },
+            ));
+        }
+        log
+    }
+
+    #[test]
+    fn a_run_whose_tasks_landed_through_their_own_prs_closes_without_an_abandon() {
+        let state = folded(&landed_through_own_prs());
+        assert!(!unlanded(&state), "their pull requests carried the work");
+        assert!(abandonable_tasks(&state).is_empty());
+        state
+            .check_as(&Actor::Human, &finish_kind(), 20_000)
+            .unwrap_or_else(|err| panic!("the close was refused: {err}"));
+        // A task that landed locally has no pull request of its own: the run's
+        // pull request is still what carries it.
+        let mut mixed = landed_through_own_prs();
+        mixed.push(added(30, "c", &["src/c"], &[]));
+        mixed.push(spawned(31, "c", 1, "agent-3"));
+        mixed.push(reported(32, "c", 1, &["src/c/x.rs"]));
+        mixed.push(review_requested(33, "c", 1, "codex/m1", false));
+        mixed.push(passed_review(33, "c", 1, 33));
+        mixed.push(integrated(34, "c"));
+        let state = folded(&mixed);
+        assert!(unlanded(&state));
+        assert_eq!(abandonable_tasks(&state), strings(&["c"]));
     }
 
     #[test]

@@ -63,8 +63,9 @@ pub fn confirm_choice(verb: ProposedVerb, subject: &str) -> String {
 pub fn body(task: &str, verb: ProposedVerb, subject: &str, reason: &str) -> String {
     if verb == ProposedVerb::Close {
         return format!(
-            "{task}: the run's work is done: run `run close`?\nreason: {}\nthis ends the run \
+            "{task}: {}\nreason: {}\nthis ends the run \
              rather than the task, and a new run can start after it",
+            shprd_core::ask::CLOSE_PROPOSAL_QUESTION,
             reason.trim()
         );
     }

@@ -389,6 +389,7 @@ mod tests {
                 needs_you: None,
                 finished: false,
                 paused: false,
+                run_end: None,
                 integration_pr: None,
                 spaces: vec![],
                 live_agents: vec![],

@@ -127,4 +127,8 @@ reason: string, } | { "kind": "run.sync", } | { "kind": "run.start",
 /**
  * The run id to use; left out, the service proposes `r<seconds>`.
  */
-run_id?: string, } | { "kind": "run.pause", } | { "kind": "run.resume", };
+run_id?: string, } | { "kind": "run.close", } | { "kind": "run.end", 
+/**
+ * The tasks the confirm named as left behind.
+ */
+tasks: Array<string>, } | { "kind": "run.pause", } | { "kind": "run.resume", };

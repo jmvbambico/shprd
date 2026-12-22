@@ -167,6 +167,8 @@ pub(crate) fn run(ctx: &Context<'_>, action: Action) -> Result<ActionReply, ApiR
             commit(ctx, kind)
         }
         Action::RunStart { run_id } => start_run(ctx, run_id),
+        Action::RunClose {} => close_run(ctx),
+        Action::RunEnd { tasks } => end_run(ctx, tasks),
         Action::RunPause {} => commit(ctx, EventKind::RunPaused),
         Action::RunResume {} => commit(ctx, EventKind::RunResumed),
         Action::RunSync {} => {
@@ -183,6 +185,63 @@ pub(crate) fn run(ctx: &Context<'_>, action: Action) -> Result<ActionReply, ApiR
             })
         }
     }
+}
+
+/// What a run-ending verb answers with: the log's tip after it ran.
+fn ended_reply(ctx: &Context<'_>) -> Result<ActionReply, ApiReject> {
+    let (state, _) = ledger::load(ctx.repo).map_err(read_error)?;
+    ctx.hub.publish(state.last_seq);
+    Ok(ActionReply {
+        ok: true,
+        seq: state.last_seq,
+        task: None,
+        dropped: Vec::new(),
+        skipped: Vec::new(),
+    })
+}
+
+/// Closes the run from the board, as the person's `shprd run close`.
+///
+/// The verb is the binary's own, so the board and the terminal share one check:
+/// a run with unfinished work, or landed work no pull request carries, is
+/// refused with the tasks named, and the click ends nothing.
+fn close_run(ctx: &Context<'_>) -> Result<ActionReply, ApiReject> {
+    let (state, _) = ledger::load(ctx.repo).map_err(read_error)?;
+    if state.run.is_none() {
+        return Err(ApiReject::refused("there is no open run to close"));
+    }
+    run_a_verb(ctx, "run close")?;
+    ended_reply(ctx)
+}
+
+/// Ends the run keeping its branches, on the person's confirm on the board.
+///
+/// The confirm names the tasks the run leaves; if the run's unfinished work is
+/// no longer exactly those, nothing is ended and the person sees the new list
+/// first. What runs is the person's `shprd run end --confirmed`, which still
+/// refuses an agent's actor, so an agent cannot end a run by itself.
+fn end_run(ctx: &Context<'_>, confirmed: Vec<String>) -> Result<ActionReply, ApiReject> {
+    let (state, _) = ledger::load(ctx.repo).map_err(read_error)?;
+    if state.run.is_none() {
+        return Err(ApiReject::refused("there is no open run to end"));
+    }
+    let now: std::collections::BTreeSet<String> = shprd_core::rules::abandonable_tasks(&state)
+        .into_iter()
+        .collect();
+    let named: std::collections::BTreeSet<String> = confirmed.into_iter().collect();
+    if now != named {
+        let list = |set: &std::collections::BTreeSet<String>| {
+            set.iter().cloned().collect::<Vec<_>>().join(", ")
+        };
+        return Err(ApiReject::refused(format!(
+            "the run's unfinished work changed since you confirmed ({}; now {}): look again \
+             and confirm the new list",
+            list(&named),
+            list(&now)
+        )));
+    }
+    run_a_verb(ctx, "run end --confirmed")?;
+    ended_reply(ctx)
 }
 
 /// Starts a run from the board: the person's confirm, as a terminal's `shprd run start`.

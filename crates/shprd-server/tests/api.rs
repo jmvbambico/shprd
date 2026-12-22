@@ -2556,3 +2556,33 @@ async fn a_spent_card_answer_the_reconcile_pass_logged_first_still_writes_its_co
         shprd_core::state::TaskStatus::Dropped
     );
 }
+
+#[tokio::test]
+async fn a_close_card_raised_on_a_landed_task_is_still_on_the_board() {
+    let repo = close_proposal_repo();
+    // The card hangs on T1, and T1 has landed: the run's work is done, which is
+    // exactly when an agent proposes the close.
+    let mut log = EventLog::open(&repo.path().join(".shprd").join("events.jsonl")).expect("log");
+    put(
+        &mut log,
+        Actor::Engine,
+        EventKind::Integrated {
+            task: "T1".into(),
+            commits: vec!["abc1234".into()],
+        },
+    );
+    let fixture = Fixture::prepared(repo, tempfile::tempdir().expect("state"));
+    let state = fixture
+        .send(Call::get("/api/state").with_token(&fixture.token))
+        .await;
+    assert_eq!(state.status, StatusCode::OK, "{:?}", state.body);
+    assert!(
+        state.json()["asks"]
+            .as_array()
+            .expect("the asks")
+            .iter()
+            .any(|ask| ask["id"] == "propose-close-1"),
+        "the landed-task rule must not hide the close card: {}",
+        state.json()["asks"]
+    );
+}

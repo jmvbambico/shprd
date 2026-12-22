@@ -1045,6 +1045,12 @@ pub struct SnapshotDto {
     /// nothing until it is resumed. Absent from an old service: not paused.
     #[serde(default)]
     pub paused: bool,
+    /// How the open run can be ended from the board: Close run when its work is
+    /// done, End run keeping branches when it is not. Absent from an old service
+    /// and once the run has finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub run_end: Option<RunEndDto>,
     /// The integration pull request, once every task has landed or been
     /// dropped: the one card besides a protected-path accept that is the
     /// person's.
@@ -1063,6 +1069,40 @@ pub struct SnapshotDto {
     /// role shows this word.
     #[serde(default)]
     pub role_titles: std::collections::BTreeMap<String, String>,
+}
+
+/// How an open run can be ended, as the board's run controls draw it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "RunEndDto.ts"))]
+pub struct RunEndDto {
+    /// Whether Close run is offered: every task landed or was dropped, and the
+    /// work needs no run pull request to carry it.
+    pub can_close: bool,
+    /// Why closing throws nothing away, when the run's integration branch is
+    /// not its base and the answer is not obvious.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub close_note: Option<String>,
+    /// What End run (keeping branches) would leave behind, one entry per task.
+    /// Empty when there is nothing to leave: Close run is the way to end it.
+    #[serde(default)]
+    pub leaves: Vec<LeftTaskDto>,
+}
+
+/// A task that ending the run now would leave, and the branch that keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "LeftTaskDto.ts"))]
+pub struct LeftTaskDto {
+    /// The task's id.
+    pub task: String,
+    /// Where it stands (`working`, `reported`, `integrated`, …).
+    pub status: String,
+    /// The branch its work sits on; absent when it never started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub branch: Option<String>,
 }
 
 /// The run's integration pull request, as the board's "For you" draws it.
@@ -1721,6 +1761,21 @@ pub enum Action {
         #[cfg_attr(feature = "export-ts", ts(optional))]
         run_id: Option<String>,
     },
+    /// Close the run once its work is done, as `shprd run close` does: every
+    /// task landed or dropped and nothing left to merge. It throws nothing
+    /// away, so it needs no `--abandon`; a run with work left is refused with
+    /// the tasks named. The click is the person's confirm.
+    #[serde(rename = "run.close")]
+    RunClose {},
+    /// End the run keeping the branches of its unfinished tasks, as `shprd run
+    /// end` does. `tasks` are the tasks the person saw named in the confirm: if
+    /// the run's unfinished work has changed since, it is refused and nothing
+    /// is ended. The click is the person's confirm, in place of a terminal's.
+    #[serde(rename = "run.end")]
+    RunEnd {
+        /// The tasks the confirm named as left behind.
+        tasks: Vec<String>,
+    },
     /// Pause the run: the engine starts no new task and lands nothing until it
     /// is resumed. Running workers keep their work and reviews in flight may
     /// finish. Recorded as the person's, as `shprd run pause` does.
@@ -1770,6 +1825,10 @@ impl Action {
         "run_sync",
         "run.start",
         "run_start",
+        "run.close",
+        "run_close",
+        "run.end",
+        "run_end",
         "run.pause",
         "run_pause",
         "run.resume",
@@ -1791,6 +1850,8 @@ impl Action {
             Self::TaskAdd { .. }
                 | Self::RunSync { .. }
                 | Self::RunStart { .. }
+                | Self::RunClose { .. }
+                | Self::RunEnd { .. }
                 | Self::TaskDrop { .. }
                 | Self::TaskDropMany { .. }
                 | Self::TaskAccept { .. }
@@ -1824,6 +1885,8 @@ impl Action {
             Self::AgentReadmit { .. } => "agent.readmit",
             Self::RunSync { .. } => "run.sync",
             Self::RunStart { .. } => "run.start",
+            Self::RunClose { .. } => "run.close",
+            Self::RunEnd { .. } => "run.end",
             Self::RunPause { .. } => "run.pause",
             Self::RunResume { .. } => "run.resume",
         }
@@ -1854,6 +1917,8 @@ impl Action {
                 "agent_readmit" => Some("agent.readmit"),
                 "run_sync" => Some("run.sync"),
                 "run_start" => Some("run.start"),
+                "run_close" => Some("run.close"),
+                "run_end" => Some("run.end"),
                 "run_pause" => Some("run.pause"),
                 "run_resume" => Some("run.resume"),
                 _ => None,
@@ -2760,6 +2825,8 @@ pub fn exports(cfg: &ts_rs::Config) -> Result<Vec<(String, String)>, ts_rs::Expo
         one::<ReportStatusDto>(cfg)?,
         one::<SeverityDto>(cfg)?,
         one::<RunDto>(cfg)?,
+        one::<RunEndDto>(cfg)?,
+        one::<LeftTaskDto>(cfg)?,
         one::<FailedStepDto>(cfg)?,
         one::<LastTickDto>(cfg)?,
         one::<TaskDto>(cfg)?,
