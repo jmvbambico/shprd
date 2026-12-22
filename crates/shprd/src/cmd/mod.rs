@@ -135,6 +135,8 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
             }
             RunCommand::Finish(args) => run::finish_verb(&ctx, &args, cli.global.home.as_deref()),
             RunCommand::Close => run::close_verb(&ctx, cli.global.home.as_deref()),
+            RunCommand::Pause => run::pause_verb(&ctx, true),
+            RunCommand::Resume => run::pause_verb(&ctx, false),
         },
         Some(Command::Agent { cmd }) => agent::dispatch(&ctx, cmd, cli.global.home.as_deref()),
         Some(Command::Task { cmd }) => match cmd {
@@ -326,6 +328,8 @@ pub fn kind_name(kind: &EventKind) -> &'static str {
         EventKind::Backup { .. } => "backup",
         EventKind::ProviderGaveUp { .. } => "provider_gave_up",
         EventKind::RunFinished { .. } => "run_finished",
+        EventKind::RunPaused => "run_paused",
+        EventKind::RunResumed => "run_resumed",
         EventKind::Unknown { .. } => "unknown",
     }
 }

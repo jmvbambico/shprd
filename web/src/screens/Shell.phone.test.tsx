@@ -42,6 +42,7 @@ const board = {
   needs: [],
   asks: [],
   finished: false,
+  paused: false,
   spaces: [{ id: "sp-x", name: "x", folder: "/r/a", branch: "integration/m13.7" }],
   live_agents: [],
   role_titles: {},

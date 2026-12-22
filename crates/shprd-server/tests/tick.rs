@@ -1059,6 +1059,69 @@ fn a_pass_that_starts_a_task_records_it_once() {
     assert_eq!(*calls.lock().expect("the call log"), vec!["A".to_string()]);
 }
 
+#[test]
+fn a_paused_pass_starts_nothing_and_the_pass_after_the_resume_does() {
+    let fixture = Fixture::new(vec![started(), added(2, "A")]);
+    // The person's pause is in the log, so it holds across a restart.
+    append(&fixture, Actor::Human, EventKind::RunPaused);
+    let forge: SharedForge = Arc::new(NoForge);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let worker = fixture.worker(
+        Arc::new(Scripted::default()),
+        forge,
+        config(shprd_core::config::MergePolicy::Auto),
+        recording_start(Arc::clone(&calls)),
+    );
+    for _ in 0..2 {
+        let report = worker.tick().expect("the pass ran");
+        assert!(report.steps.is_empty(), "{:?}", report.steps);
+    }
+    assert!(calls.lock().expect("the call log").is_empty());
+
+    append(&fixture, Actor::Human, EventKind::RunResumed);
+    let report = worker.tick().expect("the pass ran");
+    assert_eq!(report.steps.len(), 1, "{:?}", report.steps);
+    assert!(report.steps[0].ok);
+    assert_eq!(*calls.lock().expect("the call log"), vec!["A".to_string()]);
+}
+
+#[test]
+fn a_paused_pass_lands_nothing_and_the_pass_after_the_resume_lands() {
+    let tip = real_tip_on_branch();
+    let mut log = vec![started()];
+    log.extend(ready_at(2, &tip));
+    let fixture = Fixture::new(log);
+    append(&fixture, Actor::Human, EventKind::RunPaused);
+    let forge = Arc::new(SharedFake::new(vec![]));
+    let worker = fixture.worker(
+        Arc::new(Scripted::default()),
+        forge,
+        config(shprd_core::config::MergePolicy::Auto),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let report = worker.tick().expect("the pass ran");
+    assert!(
+        report.steps.iter().all(|step| step.action != "land"),
+        "{:?}",
+        report.steps
+    );
+    let landed = |fixture: &Fixture| {
+        fixture
+            .events()
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::TaskLanded { .. }))
+    };
+    assert!(!landed(&fixture));
+
+    append(&fixture, Actor::Human, EventKind::RunResumed);
+    let report = worker.tick().expect("the pass ran");
+    assert!(
+        report.steps.iter().any(|step| step.action == "land"),
+        "{:?}",
+        report.steps
+    );
+}
+
 /// A task that spawned and handed in, with one passing check and no review yet.
 fn handed_in(seq: u64) -> Vec<Event> {
     handed_in_attempt(seq, 1)

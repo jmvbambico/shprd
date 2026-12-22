@@ -76,6 +76,11 @@ needs_you?: NeedsYouDto,
  */
 finished: boolean, 
 /**
+ * Whether the run is paused: the engine starts nothing new and lands
+ * nothing until it is resumed. Absent from an old service: not paused.
+ */
+paused: boolean, 
+/**
  * The integration pull request, once every task has landed or been
  * dropped: the one card besides a protected-path accept that is the
  * person's.
