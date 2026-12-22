@@ -487,6 +487,11 @@ fn warn_if_behind(git: &Git, base: &str, local: Option<&str>, remote_tip: &str) 
 /// collected, reported and escalated while the ledger still accepts an
 /// escalation.
 pub fn finish(mux: &dyn Host, ctx: &Ctx, home: Option<&Path>, end: EndRun) -> Result<(), CliError> {
+    // `run close` asks the forge first: a pull request merged outside shprd is
+    // recorded as merged, so the run is not refused for work that landed.
+    if end.reconcile {
+        crate::cmd::land::reconcile_merged(ctx, home)?;
+    }
     let state = ctx.state()?;
     let archive = end.archive;
     let kind = end_kind(&state, end)?;
@@ -541,6 +546,7 @@ pub fn close_verb(ctx: &Ctx, home: Option<&Path>) -> Result<(), CliError> {
         home,
         EndRun::finish(false, false)
             .archiving()
+            .reconciling()
             .acting_as(confirm::named_actor()),
     )?;
     if !ctx.json
@@ -730,6 +736,8 @@ pub(crate) struct EndRun {
     pub verb: &'static str,
     /// Move the finished log to `.shprd/runs/<run-id>.jsonl` once it is closed.
     pub archive: bool,
+    /// Ask the forge whether the run's pull request merged before deciding.
+    reconcile: bool,
     /// The actor the environment named, read at the verb's boundary.
     ///
     /// Empty is "nothing was named", which is a human. The constructors leave
@@ -748,6 +756,7 @@ impl EndRun {
             confirmed: false,
             verb: FINISH_VERB,
             archive: false,
+            reconcile: false,
             actor: String::new(),
         }
     }
@@ -763,6 +772,13 @@ impl EndRun {
     #[must_use]
     pub const fn confirmed_on_board(mut self, confirmed: bool) -> Self {
         self.confirmed = confirmed;
+        self
+    }
+
+    /// Look for a merge the forge made without shprd before deciding.
+    #[must_use]
+    pub const fn reconciling(mut self) -> Self {
+        self.reconcile = true;
         self
     }
 

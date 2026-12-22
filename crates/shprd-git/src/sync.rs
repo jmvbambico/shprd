@@ -131,6 +131,22 @@ pub fn base_moved(git: &Git, base: &str) -> Result<bool, GitError> {
     Ok(!contains(git, &tracking)?)
 }
 
+/// True when `tip` is already in `base`, so landing it would propose nothing.
+///
+/// `base` is fetched first (best effort); the answer is read from its
+/// remote-tracking ref, or from the local branch when there is no `origin`. A
+/// base or tip git cannot resolve answers false: a hint must not end a run.
+pub fn tip_in_base(git: &Git, base: &str, tip: &str) -> bool {
+    refresh_base(git, base);
+    let tracking = format!("refs/remotes/{}", remote_ref(base));
+    let target = if git.rev_parse(&tracking).is_ok() {
+        tracking
+    } else {
+        base.to_string()
+    };
+    git.rev_parse(&target).is_ok() && is_ancestor(git, tip, &target).unwrap_or(false)
+}
+
 /// Fetches `base` into its remote-tracking ref, ignoring a failure.
 ///
 /// `shprd land` calls this before it reads the tracking ref, so a pull request
