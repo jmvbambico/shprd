@@ -291,7 +291,15 @@ fn start_run(ctx: &Context<'_>, run_id: Option<String>) -> Result<ActionReply, A
                 )
             })?
     } else {
-        target.trim().to_string()
+        let target = target.trim();
+        // The release target comes from Settings and is put in the verb line like
+        // the run id, so it is checked first: git's own ref-name rules.
+        if let Some(why) = release_target_problem(target) {
+            return Err(ApiReject::refused(format!(
+                "the release target {target:?} cannot be used: {why}. Fix it in Settings."
+            )));
+        }
+        target.to_string()
     };
     let integration = format!("integration/{run_id}");
     run_a_verb(
@@ -309,6 +317,40 @@ fn start_run(ctx: &Context<'_>, run_id: Option<String>) -> Result<ActionReply, A
         dropped: Vec::new(),
         skipped: Vec::new(),
     })
+}
+
+/// Why `name` cannot be a release target branch, or `None` when it can.
+///
+/// Checked: a leading `-` or `.` (read as an option, or hidden), any whitespace
+/// or control character, and what `git check-ref-format` rejects in a branch
+/// name: `~ ^ : ? * [ \\`, `..`, `@{`, `//`, a trailing `/`, `.` or `.lock`, a
+/// path part starting with `.`, and the name `@`. The binary checks nothing more
+/// than git does, so a name that passes here and still fails is git's to refuse.
+fn release_target_problem(name: &str) -> Option<&'static str> {
+    if name.starts_with(['-', '.']) {
+        return Some("it must not start with '-' or '.'");
+    }
+    if name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Some("it must not contain spaces or control characters");
+    }
+    if name
+        .chars()
+        .any(|c| matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+    {
+        return Some("it must not contain any of ~ ^ : ? * [ \\");
+    }
+    if name == "@"
+        || name.contains("..")
+        || name.contains("@{")
+        || name.contains("//")
+        || name.ends_with(['/', '.'])
+        || name
+            .split('/')
+            .any(|part| part.starts_with('.') || part.ends_with(".lock"))
+    {
+        return Some("git does not accept that as a branch name");
+    }
+    None
 }
 
 /// Drops every task in `tasks` with one reason, skipping the ones the rules
