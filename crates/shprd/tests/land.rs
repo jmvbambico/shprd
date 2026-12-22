@@ -1710,3 +1710,52 @@ fn an_override_landing_goes_through_the_forge_and_the_local_ref_stays_with_origi
         Some(main_before.as_str())
     );
 }
+
+/// A run with its own integration branch (`integration/r1`, cut from `main`)
+/// whose `_int` worktree the service left detached at the branch's tip: the run
+/// level `land` takes the branch back, pushes it and opens its pull request to
+/// the base, with no `shprd/r1/int` branch made beside it.
+#[test]
+fn a_run_with_its_own_integration_branch_lands_from_a_detached_int_worktree() {
+    let fixture = Fixture::new();
+    fixture.git(&["push", "origin", "main"]);
+    fixture.ok(&[
+        "run",
+        "start",
+        "--run-id",
+        "r1",
+        "--base",
+        "main",
+        "--integration",
+        "integration/r1",
+    ]);
+    fixture.land_a_task("T1");
+    // What the service's own landing leaves behind: `_int` detached at the tip.
+    fixture.git_in(&fixture.integration(), &["switch", "--detach"]);
+    let tip = fixture.git(&["rev-parse", "integration/r1"]);
+    assert_eq!(fixture.integration_head(), tip);
+    fixture.script_forge("{}");
+
+    let printed = fixture.ok(&["land"]);
+    assert!(
+        printed.contains("https://example.invalid/pull/1"),
+        "{printed}"
+    );
+    assert_eq!(
+        fixture.origin_head("integration/r1").as_deref(),
+        Some(tip.as_str()),
+        "the integration branch reached the origin"
+    );
+    assert_eq!(
+        fixture.origin_head(INT_BRANCH),
+        None,
+        "no second integration branch was pushed"
+    );
+    let calls = fixture.forge_calls();
+    let created = calls_with(&calls, "create ");
+    assert_eq!(created.len(), 1, "{calls:?}");
+    assert!(
+        created[0].starts_with("create main integration/r1 "),
+        "{calls:?}"
+    );
+}
