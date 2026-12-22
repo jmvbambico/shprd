@@ -127,4 +127,4 @@ reason: string, } | { "kind": "run.sync", } | { "kind": "run.start",
 /**
  * The run id to use; left out, the service proposes `r<seconds>`.
  */
-run_id?: string, };
+run_id?: string, } | { "kind": "run.pause", } | { "kind": "run.resume", };

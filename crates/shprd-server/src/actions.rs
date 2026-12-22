@@ -167,6 +167,8 @@ pub(crate) fn run(ctx: &Context<'_>, action: Action) -> Result<ActionReply, ApiR
             commit(ctx, kind)
         }
         Action::RunStart { run_id } => start_run(ctx, run_id),
+        Action::RunPause {} => commit(ctx, EventKind::RunPaused),
+        Action::RunResume {} => commit(ctx, EventKind::RunResumed),
         Action::RunSync {} => {
             run_a_verb(ctx, "sync")?;
             // The verb wrote its own event from its own process.
@@ -1879,14 +1881,15 @@ mod tests {
                 expires_at_ms: Some(SystemClock.now_ms() + 600_000),
             },
         ] {
-            ledger::commit(
-                repo,
-                &Actor::Agent {
+            // A run start is the person's; the rest is the worker's.
+            let actor = if matches!(kind, EventKind::RunStarted { .. }) {
+                Actor::Human
+            } else {
+                Actor::Agent {
                     id: "claude".into(),
-                },
-                kind,
-            )
-            .unwrap();
+                }
+            };
+            ledger::commit(repo, &actor, kind).unwrap();
         }
         let queue = shprd_core::ask::AskQueue::for_repo(repo);
         queue

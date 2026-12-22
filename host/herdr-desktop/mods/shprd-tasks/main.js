@@ -565,14 +565,16 @@ export default class Tasks extends View {
     this.startBusy = true;
     this.actionError = null;
     this.cx.notify();
-    const sent = await this.client.action({ kind: "run.start", run_id: runId });
-    this.startBusy = false;
-    if (!sent.ok) this.actionError = sent.error;
-    else {
+    try {
+      await this.client.action({ kind: "run.start", run_id: runId });
       this.startProposal = null;
       await this.refresh();
+    } catch (error) {
+      this.actionError = `Start run: ${reason(error)}`;
+    } finally {
+      this.startBusy = false;
+      this.cx.notify();
     }
-    this.cx.notify();
   }
 
   /** The no-run block: Start run, then its id and the one confirm that starts it. */
@@ -602,6 +604,32 @@ export default class Tasks extends View {
         )
         .child(this.button(t, "start-run-go", this.startBusy ? "Starting…" : "Confirm start run", true, () => this.startRun())),
     ];
+  }
+
+  /**
+   * Pauses the run, or resumes a paused one: the engine starts no new task and
+   * lands nothing while paused; running workers carry on. The service records it
+   * as the person's, and the pane draws the answer it reads back.
+   */
+  async togglePause() {
+    if (this.pausing) return;
+    const resuming = this.state?.paused === true;
+    if (!(this.client || (await ensureClient(this)))) {
+      this.actionError = downNotice();
+      this.cx.notify();
+      return;
+    }
+    this.actionError = null;
+    this.pausing = true;
+    try {
+      await this.client.action({ kind: resuming ? "run.resume" : "run.pause" });
+      await this.refresh();
+    } catch (error) {
+      this.actionError = `${resuming ? "Resume" : "Pause"}: ${reason(error)}`;
+    } finally {
+      this.pausing = false;
+      this.cx.notify();
+    }
   }
 
   /** Opens the "Clear old tasks" confirm for these ids: one reason, one press. */
@@ -868,7 +896,13 @@ export default class Tasks extends View {
       .when(tally.ready > 0, (el) =>
         el.child(badge(t, countBadge(tally.ready), colors.green, colors.on)),
       )
+      .when(this.state?.paused === true, (el) =>
+        el.child(badge(t, "Paused", colors.amber, colors.on)),
+      )
       .child(div().flex_1())
+      .when(this.state && !this.state.finished, (el) =>
+        el.child(this.button(t, "pause", this.state.paused ? "Resume" : "Pause", false, () => void this.togglePause())),
+      )
       .when(this.view === "tasks", (el) =>
         el.child(this.icon("group", "⋯", t, () => this.popup("group"))),
       )

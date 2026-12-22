@@ -43,6 +43,7 @@ const board = (repo: string, tasks: unknown[]) => ({
   needs: [],
   asks: [],
   finished: false,
+  paused: false,
   spaces: [{ id: "sp-x", name: "x", folder: repo, branch: "integration/m13.7" }],
   live_agents: [],
   role_titles: {},

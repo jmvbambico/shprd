@@ -21,6 +21,28 @@ afterEach(cleanup);
 
 const none = () => scripted({}).api;
 
+describe("TasksScreen pause", () => {
+  it("Pause sends run.pause and a paused board says Paused and offers Resume", async () => {
+    const action = vi.fn(async () => ({ ok: true, seq: 5 }));
+    const api = { ...none(), action } as never;
+    const reload = vi.fn(async () => undefined);
+    const { rerender } = render(
+      <TasksScreen client={api} board={board(snapshot([]), { reload })} onOpen={vi.fn()} onReview={vi.fn()} />,
+    );
+    expect(screen.queryByText("Paused")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+    await waitFor(() => expect(action).toHaveBeenCalledWith({ kind: "run.pause" }));
+    await waitFor(() => expect(reload).toHaveBeenCalled());
+
+    rerender(
+      <TasksScreen client={api} board={board(snapshot([], { paused: true }), { reload })} onOpen={vi.fn()} onReview={vi.fn()} />,
+    );
+    expect(screen.getByText("Paused")).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(action).toHaveBeenCalledWith({ kind: "run.resume" }));
+  });
+});
+
 describe("TasksScreen states", () => {
   it("says it is reading while there is no answer yet", () => {
     render(<TasksScreen client={none()} board={board(null)} onOpen={vi.fn()} onReview={vi.fn()} />);

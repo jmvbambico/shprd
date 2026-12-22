@@ -2097,6 +2097,35 @@ async fn override_readmit_and_sync_actions_run_the_rules_and_say_why_they_refuse
 }
 
 #[tokio::test]
+async fn pause_and_resume_actions_are_the_persons_and_show_on_the_board() {
+    let fixture = with_a_working_task();
+    let board = fixture.send(Method::GET, "/api/state", None).await;
+    assert_eq!(board.json()["paused"], json!(false));
+    // Nothing to resume while running.
+    let reply = fixture.act(json!({"kind": "run.resume"})).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{:?}", reply.body);
+
+    let reply = fixture.act(json!({"kind": "run.pause"})).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let board = fixture.send(Method::GET, "/api/state", None).await;
+    assert_eq!(board.json()["paused"], json!(true));
+    let paused = fixture
+        .events()
+        .into_iter()
+        .rfind(|event| matches!(event.kind, shprd_core::event::EventKind::RunPaused))
+        .expect("the pause is in the log");
+    assert_eq!(paused.actor, shprd_core::event::Actor::Human);
+    // A second pause changes nothing and says so.
+    let reply = fixture.act(json!({"kind": "run.pause"})).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{:?}", reply.body);
+
+    let reply = fixture.act(json!({"kind": "run.resume"})).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let board = fixture.send(Method::GET, "/api/state", None).await;
+    assert_eq!(board.json()["paused"], json!(false));
+}
+
+#[tokio::test]
 async fn a_hyphenated_id_survives_spawn_and_land() {
     let fixture = with_a_branch_for("SHP-12", &[]);
     let (engine, started, _) = recording_engine(Ok("started the worker"));

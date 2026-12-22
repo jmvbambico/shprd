@@ -56,6 +56,7 @@ describe("requests", () => {
         needs: [],
         asks: [],
         finished: false,
+        paused: false,
         spaces: [],
         live_agents: [],
         role_titles: {},

@@ -61,6 +61,9 @@ pub struct RunState {
     pub resources: Arc<BTreeMap<(ResourceKind, String), ResourceRecord>>,
     /// Whether the run has finished.
     pub finished: bool,
+    /// Whether the run is paused: the engine starts no new task and lands
+    /// nothing while it is, and running workers and reviews carry on.
+    pub paused: bool,
     /// The tasks the finished run ended with unfinished, in log order.
     ///
     /// Non-empty only when a human ended the run anyway (`shprd run finish
@@ -1660,6 +1663,8 @@ impl RunState {
                 // `GateBaselined` follows.
                 self.gate_baselines.stale = true;
             }
+            EventKind::RunPaused => self.paused = true,
+            EventKind::RunResumed => self.paused = false,
             EventKind::RunFinished { abandoned } => {
                 self.finished = true;
                 self.abandoned = abandoned.clone();

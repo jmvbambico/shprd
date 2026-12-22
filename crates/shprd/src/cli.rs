@@ -754,6 +754,12 @@ pub enum RunCommand {
     /// branch has no pull request). It throws nothing away; `run finish
     /// --abandon` is the verb for that.
     Close,
+    /// Pause the run: the engine starts no new task and lands nothing until
+    /// `run resume`. Workers already running keep their work, and reviews in
+    /// flight may finish.
+    Pause,
+    /// Resume a paused run: the engine starts and lands again.
+    Resume,
 }
 
 /// Arguments for `run start`.

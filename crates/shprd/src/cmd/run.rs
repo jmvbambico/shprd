@@ -544,6 +544,32 @@ pub fn close_verb(ctx: &Ctx, home: Option<&Path>) -> Result<(), CliError> {
     )
 }
 
+/// `run pause` and `run resume`: records the person's (or, on their word, the
+/// orchestrator's) pause of the engine, or its end.
+///
+/// The rules refuse a pause of a paused run and a resume of one that is not, so
+/// a repeat says so instead of writing an event that changes nothing.
+pub fn pause_verb(ctx: &Ctx, pause: bool) -> Result<(), CliError> {
+    let event = ctx.commit(if pause {
+        EventKind::RunPaused
+    } else {
+        EventKind::RunResumed
+    })?;
+    emit(ctx, &event)?;
+    if !ctx.json {
+        println!(
+            "{}",
+            if pause {
+                "paused: no new task starts and nothing lands until `shprd run resume`; \
+                 running workers and reviews carry on"
+            } else {
+                "resumed: tasks start and land again"
+            }
+        );
+    }
+    Ok(())
+}
+
 /// The event that ends the run, or the refusal that says why it cannot.
 ///
 /// A run is over only when every task reached a terminal state and the work

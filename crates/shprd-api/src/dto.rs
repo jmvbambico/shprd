@@ -1041,6 +1041,10 @@ pub struct SnapshotDto {
     pub needs_you: Option<NeedsYouDto>,
     /// Whether the run has finished.
     pub finished: bool,
+    /// Whether the run is paused: the engine starts nothing new and lands
+    /// nothing until it is resumed. Absent from an old service: not paused.
+    #[serde(default)]
+    pub paused: bool,
     /// The integration pull request, once every task has landed or been
     /// dropped: the one card besides a protected-path accept that is the
     /// person's.
@@ -1717,6 +1721,14 @@ pub enum Action {
         #[cfg_attr(feature = "export-ts", ts(optional))]
         run_id: Option<String>,
     },
+    /// Pause the run: the engine starts no new task and lands nothing until it
+    /// is resumed. Running workers keep their work and reviews in flight may
+    /// finish. Recorded as the person's, as `shprd run pause` does.
+    #[serde(rename = "run.pause")]
+    RunPause {},
+    /// Resume a paused run, as `shprd run resume` does.
+    #[serde(rename = "run.resume")]
+    RunResume {},
 }
 
 impl Action {
@@ -1758,6 +1770,10 @@ impl Action {
         "run_sync",
         "run.start",
         "run_start",
+        "run.pause",
+        "run_pause",
+        "run.resume",
+        "run_resume",
     ];
 
     /// Whether this action undoes something a person cannot get back, or lands
@@ -1808,6 +1824,8 @@ impl Action {
             Self::AgentReadmit { .. } => "agent.readmit",
             Self::RunSync { .. } => "run.sync",
             Self::RunStart { .. } => "run.start",
+            Self::RunPause { .. } => "run.pause",
+            Self::RunResume { .. } => "run.resume",
         }
     }
 
@@ -1836,6 +1854,8 @@ impl Action {
                 "agent_readmit" => Some("agent.readmit"),
                 "run_sync" => Some("run.sync"),
                 "run_start" => Some("run.start"),
+                "run_pause" => Some("run.pause"),
+                "run_resume" => Some("run.resume"),
                 _ => None,
             };
             if let (Some(canonical), Some(object)) = (canonical, value.as_object_mut()) {

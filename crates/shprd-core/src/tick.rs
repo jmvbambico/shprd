@@ -436,7 +436,22 @@ pub fn plan(input: &Input<'_>) -> Vec<Step> {
             steps.push(step);
         }
     }
+    if state.paused {
+        steps.retain(|step| !held_while_paused(step));
+    }
     steps
+}
+
+/// Whether a paused run holds `step` back.
+///
+/// A pause stops what puts new work in motion: a worker put on a task, a task's
+/// next attempt after a failed review, and a landing. A review in flight may
+/// finish, its verdict is decided, and the cards a person reads still appear.
+fn held_while_paused(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::Start { .. } | Step::SendBack { .. } | Step::Land { .. }
+    )
 }
 
 /// The tasks in the order a pass asks them, which is the order slots go out.
@@ -2111,6 +2126,60 @@ mod tests {
         facts.live.insert("A".to_string());
         let steps = plan_for(&state, &facts, &config(MergePolicy::Ask, 1));
         assert!(steps.is_empty(), "{steps:?}");
+    }
+
+    fn paused(seq: u64) -> Event {
+        ev(seq, EventKind::RunPaused)
+    }
+
+    fn resumed(seq: u64) -> Event {
+        ev(seq, EventKind::RunResumed)
+    }
+
+    #[test]
+    fn a_paused_run_starts_and_lands_nothing_and_a_resumed_one_picks_up() {
+        // A queued task to start and a ready task to land, in one run.
+        let mut log = ready_log("A");
+        log.push(added(7, "B", &[]));
+        let cfg = config(MergePolicy::Auto, 4);
+        let facts = Facts::default();
+
+        let before = plan_for(&folded(&log), &facts, &cfg);
+        assert_eq!(before.len(), 2, "{before:?}");
+
+        log.push(paused(8));
+        let state = folded(&log);
+        assert!(state.paused);
+        assert_eq!(plan_for(&state, &facts, &cfg), Vec::new());
+
+        log.push(resumed(9));
+        let state = folded(&log);
+        assert!(!state.paused);
+        assert_eq!(plan_for(&state, &facts, &cfg), before);
+    }
+
+    #[test]
+    fn a_paused_run_still_decides_a_review_in_flight() {
+        let mut log = vec![
+            started(1),
+            added(2, "A", &[]),
+            spawned(3, "A", 1),
+            reported(4, "A", 1),
+        ];
+        log.push(paused(5));
+        let state = folded(&log);
+        let steps = plan_with(
+            &state,
+            &Facts::default(),
+            &config(MergePolicy::Auto, 4),
+            true,
+        );
+        assert_eq!(
+            steps,
+            vec![Step::Review {
+                task: "A".to_string()
+            }]
+        );
     }
 
     #[test]
