@@ -3349,7 +3349,7 @@ pub(crate) fn all_handles(mux: &dyn Host) -> Result<Vec<shprd_mux::Tab>, shprd_m
 }
 
 /// Whether the agent behind `tab` is still running: `Some(false)` only when the
-/// host answered and the agent is gone or its terminal has finished, `None`
+/// host answered and the agent is gone (no such terminal) or its terminal has finished, `None`
 /// when the host could not be asked.
 ///
 /// A host that keeps finished terminals (hc keeps them listed `finished` until
@@ -3369,7 +3369,12 @@ pub(crate) fn agent_running(mux: &dyn Host, tab: &TabId) -> Option<bool> {
     let handles = all_handles(mux).ok()?;
     let pane = match handles.iter().find(|found| &found.id == tab) {
         Some(found) => found.root_pane.clone(),
-        None => mux.agent_pane(tab).ok()??,
+        None => match mux.agent_pane(tab) {
+            Ok(Some(pane)) => pane,
+            // The host answered and has no such terminal: it was removed.
+            Ok(None) => return Some(false),
+            Err(_) => return None,
+        },
     };
     match mux.agent_state(&pane) {
         Ok(AgentState::Done) | Err(shprd_mux::MuxError::NotFound { .. }) => Some(false),
