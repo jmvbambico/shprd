@@ -1601,7 +1601,11 @@ async fn action(
     // Sessions already proved it through the fresh rule.
     if matches!(
         action,
-        Action::TaskAccept { .. } | Action::TaskOverride { .. } | Action::RunStart { .. }
+        Action::TaskAccept { .. }
+            | Action::TaskOverride { .. }
+            | Action::RunStart { .. }
+            | Action::RunClose { .. }
+            | Action::RunEnd { .. }
     ) && matches!(door, shprd_remote::Door::Token)
     {
         login::require_person(&state, &headers).await?;

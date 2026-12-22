@@ -2662,6 +2662,20 @@ async fn an_agent_cannot_start_a_run_over_the_token() {
 
 // -- run.close and run.end: the board's ends of a run ---------------------------
 
+#[tokio::test]
+async fn an_agent_cannot_close_or_end_a_run_over_the_token() {
+    let (fixture, seen) = a_run_with_one_unfinished_task();
+    // The token alone, without the person's password, is what an agent holds.
+    for body in [
+        json!({"kind": "run.close"}),
+        json!({"kind": "run.end", "tasks": ["T1"]}),
+    ] {
+        let reply = fixture.act_with(body, &[]).await;
+        assert_ne!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    }
+    assert!(calls(&seen).is_empty(), "no verb ran for the bare token");
+}
+
 /// A service whose run has one queued task `T1`, and whose binary-side verb
 /// records the line it was given.
 fn a_run_with_one_unfinished_task() -> (Fixture, Calls) {
