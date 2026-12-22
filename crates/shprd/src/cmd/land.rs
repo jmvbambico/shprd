@@ -835,7 +835,12 @@ fn open(
             pr
         }
         None => forge
-            .create(&run.base_branch, &branch, &title, &body_file)
+            .create(
+                &pr_base(home, &ctx.root, &run.base_branch),
+                &branch,
+                &title,
+                &body_file,
+            )
             .map_err(|err| CliError::other(anyhow!(err).context("opening the pull request")))?,
     };
     let event = ctx.commit(EventKind::PrOpened {
@@ -1039,6 +1044,19 @@ pub(crate) fn gh_user(home: &Path, repo: &Path) -> String {
     shprd_core::settings::Loaded::read(home, Some(repo))
         .map(|loaded| loaded.resolve(None).tasks().gh_user)
         .unwrap_or_default()
+}
+
+/// The branch the run's pull request targets: `tasks.release_target` when one
+/// is set, else the run's own base branch.
+fn pr_base(home: &Path, repo: &Path, run_base: &str) -> String {
+    let target = shprd_core::settings::Loaded::read(home, Some(repo))
+        .map(|loaded| loaded.resolve(None).tasks().release.target)
+        .unwrap_or_default();
+    if target.is_empty() {
+        run_base.to_owned()
+    } else {
+        target
+    }
 }
 
 /// The forge to drive: `gh` here, or, in a debug build, the script
