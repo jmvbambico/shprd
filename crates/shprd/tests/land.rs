@@ -815,7 +815,7 @@ fn a_release_target_different_from_the_base_is_where_the_pull_request_opens() {
         .join(".config")
         .join("shprd")
         .join("settings.toml");
-    let text = std::fs::read_to_string(&path).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
     write(&path, &format!("{text}release_target = \"release/2099\"\n"));
     fixture.ok(&["land"]);
     let calls = fixture.forge_calls();
