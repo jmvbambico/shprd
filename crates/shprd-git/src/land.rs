@@ -1267,6 +1267,23 @@ fn already_landed(
     Ok(None)
 }
 
+/// Whether the task's work is already in `base`, as the outcome a landing
+/// would record: its own commits are in it (`AlreadyMerged`), or its change is
+/// there as other commits, a squash merge (`SquashMerged`). `None` when the
+/// branch still has something to land, when it never had work, or when git
+/// cannot tell.
+///
+/// It is the question a branch must be asked before it is compared with the
+/// base as a clash: a base that holds the task's own merge is not work that
+/// landed after it.
+pub fn work_in_base(git: &Git, head: &str, base: &str, has_work: bool) -> Option<LandOutcome> {
+    match already_landed(git, head, base, has_work).ok()?? {
+        Reached::AlreadyMerged => Some(LandOutcome::AlreadyMerged),
+        Reached::SquashMerged => Some(LandOutcome::SquashMerged),
+        Reached::NothingToMerge => None,
+    }
+}
+
 /// The revision to compare the branch with: the base fetched from the remote
 /// first, so a merge made on the forge since is seen.
 ///
