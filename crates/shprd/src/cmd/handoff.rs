@@ -1628,6 +1628,52 @@ project_dirs = []
     }
 
     #[test]
+    fn a_respawn_replaces_a_working_task_whose_terminal_was_removed() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        let record = spawn::tab_path(&env.briefs_dir, &env.run, "T1", 1);
+        let id = std::fs::read_to_string(record).unwrap_or_else(|err| panic!("{err}"));
+        let tab = shprd_mux::TabId::new(id.trim());
+        mux.close_tab(&tab).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(spawn::agent_running(&mux, &tab), Some(false));
+        let request = SpawnRequest {
+            task: "T1".to_string(),
+            agent: Some("sh".to_string()),
+            effort: None,
+        };
+
+        let report = spawn::spawn(&mux, &env, &request).unwrap_or_else(|err| panic!("{err}"));
+
+        assert_eq!(report.attempt, 2);
+    }
+
+    #[test]
+    fn a_respawn_refuses_a_task_when_the_host_cannot_be_asked() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        mux.failing_call("list_agents", None, "the host went away");
+        let flaky = &mux;
+        let record = spawn::tab_path(&env.briefs_dir, &env.run, "T1", 1);
+        let id = std::fs::read_to_string(record).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(
+            spawn::agent_running(flaky, &shprd_mux::TabId::new(id.trim())),
+            None
+        );
+        let request = SpawnRequest {
+            task: "T1".to_string(),
+            agent: Some("sh".to_string()),
+            effort: None,
+        };
+        assert!(spawn::spawn(flaky, &env, &request).is_err());
+    }
+
+    #[test]
     fn a_respawn_still_refuses_a_task_whose_terminal_runs() {
         let scratch = Scratch::new();
         let ctx = scratch.ctx();
