@@ -35,7 +35,7 @@ use shprd_core::state::{ResourceStatus, RunState, Task, TaskStatus};
 use shprd_git::archive;
 use shprd_git::git::Git;
 use shprd_git::worktree::{self, Layout, SeedEntry, Worktree, parse_seed_entries};
-use shprd_mux::{AgentState, Host, PaneId};
+use shprd_mux::{AgentState, Host, PaneId, TabId};
 
 use crate::cmd::folder_trust;
 use crate::ctx::{CliError, Ctx};
@@ -272,7 +272,20 @@ pub(crate) fn spawn_locked(
     req: &SpawnRequest,
     lock: &super::run_lock::StartLock,
 ) -> Result<SpawnReport, CliError> {
-    let state = env.ctx.state()?;
+    let mut state = env.ctx.state()?;
+    // A worker the log still calls Working whose terminal the host says has
+    // finished (a signal killed it, say) is a stopped agent: the engine records
+    // the stop, which makes the task the Failed one a respawn may replace and
+    // frees the slot the dead worker held.
+    if let Some(stopped) = stopped_worker(mux, env, &state, &req.task) {
+        let engine = Ctx {
+            actor: Actor::Engine,
+            ..env.ctx.clone()
+        };
+        engine.commit(stopped)?;
+        state = env.ctx.state()?;
+    }
+    let state = state;
     let task = task_of(&state, &req.task)?;
     // The one gate every start passes: a retry action, a review-out answer, a
     // clash redo and `shprd agent spawn` all end here, so the cap holds even
@@ -546,6 +559,7 @@ pub(crate) fn spawn_locked(
         drop_proof_stash(stash);
     }
     close_review_out_asks(env, &state, &task.id);
+    settle_stop_cards(env, &task.id);
     // What said the program was ready goes beside the tab record, so a person
     // reading the run can tell a host that reported the agent from a program
     // read off its own screen — and a lost delivery from a delivered one. It is
@@ -3331,6 +3345,103 @@ pub(crate) fn all_handles(mux: &dyn Host) -> Result<Vec<shprd_mux::Tab>, shprd_m
         Err(err) => return Err(err),
     }
     Ok(handles)
+}
+
+/// Whether the agent behind `tab` is still running: `Some(false)` only when the
+/// host answered and the agent is gone or its terminal has finished, `None`
+/// when the host could not be asked.
+///
+/// A host that keeps finished terminals (hc keeps them listed `finished` until
+/// they are killed) still *has* the tab, so presence alone is not liveness: a
+/// worker killed by a signal must read as stopped, not as running.
+pub(crate) fn agent_running(mux: &dyn Host, tab: &TabId) -> Option<bool> {
+    // A headless agent's listing carries whether its program is still up.
+    match mux.list_agents() {
+        Ok(agents) => {
+            if let Some(agent) = agents.iter().find(|agent| &agent.tab.id == tab) {
+                return Some(agent.live && agent.state != AgentState::Done);
+            }
+        }
+        Err(shprd_mux::MuxError::Unsupported(_)) => {}
+        Err(_) => return None,
+    }
+    let handles = all_handles(mux).ok()?;
+    let pane = match handles.iter().find(|found| &found.id == tab) {
+        Some(found) => found.root_pane.clone(),
+        None => mux.agent_pane(tab).ok()??,
+    };
+    match mux.agent_state(&pane) {
+        Ok(AgentState::Done) | Err(shprd_mux::MuxError::NotFound { .. }) => Some(false),
+        Ok(_) => Some(true),
+        Err(_) => None,
+    }
+}
+
+/// Whether `task`'s newest attempt has a recorded agent whose terminal has
+/// finished (or is gone), so nothing is working in its worktree.
+///
+/// `false` when there is no record or the host cannot say: a task is only
+/// treated as stopped on the host's word.
+pub(crate) fn recorded_agent_stopped(mux: &dyn Host, env: &SpawnEnv<'_>, task: &Task) -> bool {
+    let Some(attempt) = task.attempts.last().map(|earlier| earlier.n) else {
+        return false;
+    };
+    let record = tab_path(&env.briefs_dir, &env.run, &task.id, attempt);
+    let Ok(text) = std::fs::read_to_string(record) else {
+        return false;
+    };
+    let id = text.trim();
+    if id.is_empty() {
+        return false;
+    }
+    agent_running(mux, &TabId::new(id)) == Some(false)
+}
+
+/// The `TaskStopped` event for `task` when its newest attempt is still Working
+/// in the log but its recorded agent's terminal has finished.
+fn stopped_worker(
+    mux: &dyn Host,
+    env: &SpawnEnv<'_>,
+    state: &RunState,
+    task: &str,
+) -> Option<EventKind> {
+    let found = state.tasks.get(task)?;
+    if found.status != TaskStatus::Working || !recorded_agent_stopped(mux, env, found) {
+        return None;
+    }
+    let attempt = found.latest_attempt().filter(|latest| !latest.stopped)?.n;
+    Some(EventKind::TaskStopped {
+        task: task.to_string(),
+        attempt,
+    })
+}
+
+/// What the "could not stop" cards a hand-off raises begin with.
+pub(crate) const COULD_NOT_STOP: &str = "could not stop ";
+
+/// Settles `task`'s open "could not stop" cards, once a hand-off or a respawn
+/// has put its worker on a new terminal: the cause they named is gone. The
+/// engine writes the dismissal, as it does for any card it raised itself.
+pub(crate) fn settle_stop_cards(env: &SpawnEnv<'_>, task: &str) {
+    let Ok(state) = env.ctx.state() else {
+        return;
+    };
+    let engine = Ctx {
+        actor: Actor::Engine,
+        ..env.ctx.clone()
+    };
+    for escalation in state.escalations.iter() {
+        if escalation.task.as_deref() == Some(task)
+            && !escalation.by_agent
+            && escalation.body.starts_with(COULD_NOT_STOP)
+            && !state.dismissed_needs.contains(&escalation.seq)
+            && let Err(err) = engine.commit(EventKind::NeedDismissed {
+                need: escalation.seq,
+            })
+        {
+            eprintln!("warning: could not settle a card: {err}");
+        }
+    }
 }
 
 /// The directory the coordinator records live under: `<home>/.shprd/coordinators`.
@@ -11105,6 +11216,9 @@ pub(crate) mod fault {
         CloseTab,
         /// [`Host::list_spaces`] answers [`MuxError::Command`].
         ListSpaces,
+        /// [`Host::close_tab`] answers `Ok` and closes nothing: a host that keeps
+        /// a killed terminal listed as finished (hc does, until `hc rm`).
+        KeepOnClose,
     }
 
     /// A [`FakeMux`] whose `fault` call fails with a host error that is not
@@ -11180,6 +11294,9 @@ pub(crate) mod fault {
         }
 
         fn close_tab(&self, tab: &TabId) -> Result<()> {
+            if self.fault == Fault::KeepOnClose {
+                return Ok(());
+            }
             match self.failure(Fault::CloseTab) {
                 Some(err) => Err(err),
                 None => self.inner.close_tab(tab),
@@ -11217,6 +11334,14 @@ pub(crate) mod fault {
 
         fn wait(&self, pane: &PaneId, wanted: &Waited, timeout: Duration) -> Result<Outcome> {
             self.inner.wait(pane, wanted, timeout)
+        }
+
+        fn list_agents(&self) -> Result<Vec<shprd_mux::LiveAgent>> {
+            self.inner.list_agents()
+        }
+
+        fn agent_pane(&self, handle: &TabId) -> Result<Option<PaneId>> {
+            self.inner.agent_pane(handle)
         }
 
         fn agent_state(&self, pane: &PaneId) -> Result<AgentState> {
