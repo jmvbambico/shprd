@@ -275,6 +275,22 @@ impl RunState {
         }
     }
 
+    /// Closes the open reviewer-crash cards of `task`: a review verdict has
+    /// since arrived, so the crash they ask about is past.
+    fn close_reviewer_crash_cards(&mut self, task: &str, reason: &str) {
+        for escalation in self.escalations.iter() {
+            if escalation.task.as_deref() == Some(task)
+                && escalation
+                    .body
+                    .starts_with(crate::review::REVIEWER_CRASH_PREFIX)
+                && !self.dismissed_needs.contains(&escalation.seq)
+            {
+                self.dismissed_needs.insert(escalation.seq);
+                self.closed_needs.insert(escalation.seq, reason.to_string());
+            }
+        }
+    }
+
     /// Closes the escalations that say a passed task's land is held because its
     /// branch moved, its review cannot be pinned, or its tip cannot be read.
     fn close_held_land_cards(&mut self, task: &str, reason: &str) {
@@ -1044,6 +1060,7 @@ impl RunState {
                             });
                         }
                     }
+                    self.close_reviewer_crash_cards(task, "reviewed");
                 }
                 if let Some(entry) = self.task_mut(task) {
                     // Passed is the review's verdict and nothing else: a passing
@@ -2492,6 +2509,87 @@ mod tests {
         assert_eq!(
             state.closed_needs.get(&5).map(String::as_str),
             Some("task landed")
+        );
+    }
+
+    /// SHP-87's log: a stuck-review ask and a crash card, a restarted review,
+    /// then a pass. Neither card stays open and the task reads passed.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_passing_review_closes_the_stuck_ask_and_the_crash_card() {
+        let crash = format!(
+            "{}a attempt 1 (tab t1), retry? Last output:\nboom",
+            crate::review::REVIEWER_CRASH_PREFIX
+        );
+        let handed_in = ev(
+            4,
+            EventKind::Reported {
+                task: "a".to_string(),
+                attempt: 1,
+                status: ReportStatus::Completed,
+                summary: "done".to_string(),
+                tests: Vec::new(),
+                checks: vec![CheckReport {
+                    gate: "tests".to_string(),
+                    command: "cargo test".to_string(),
+                    exit_code: Some(0),
+                    output_tail: String::new(),
+                    pre_existing: None,
+                }],
+                changed_paths: Vec::new(),
+                commit: None,
+                skills_used: Vec::new(),
+                proofs: Vec::new(),
+            },
+        );
+        let state = fold_extra(vec![
+            spawned(3, 1),
+            handed_in,
+            raise(5, "review-stuck-2-1"),
+            ev(
+                6,
+                EventKind::Escalated {
+                    task: Some("a".to_string()),
+                    body: crash,
+                    default_action: "wait for the person".to_string(),
+                },
+            ),
+            escalate(7),
+            ev(
+                8,
+                EventKind::ReviewRequested {
+                    task: "a".to_string(),
+                    attempt: 1,
+                    reviewer: "codex".to_string(),
+                    degraded: false,
+                    note: None,
+                    head: None,
+                },
+            ),
+            ev(
+                9,
+                EventKind::GatePassed {
+                    task: "a".to_string(),
+                    attempt: 1,
+                    gate: crate::gate::REVIEW_GATE.to_string(),
+                    findings: Vec::new(),
+                    source: None,
+                },
+            ),
+        ])
+        .expect("folds");
+        assert_eq!(
+            answer_of(&state, "review-stuck-2-1").as_deref(),
+            Some("reviewed")
+        );
+        assert!(state.dismissed_needs.contains(&6), "the crash card closes");
+        assert!(
+            !state.dismissed_needs.contains(&7),
+            "an unrelated escalation stays"
+        );
+        assert_eq!(
+            state.tasks.get("a").map(|t| t.status),
+            Some(TaskStatus::Passed)
         );
     }
 
