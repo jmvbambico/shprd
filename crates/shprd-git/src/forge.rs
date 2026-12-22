@@ -143,6 +143,16 @@ pub trait Forge {
         Ok(None)
     }
 
+    /// The newest merged pull request whose head is `head`, or `None` when
+    /// none merged (or the forge cannot say).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn find_merged(&self, _head: &str) -> Result<Option<Pr>, ForgeError> {
+        Ok(None)
+    }
+
     /// The base branch of the open pull request whose head is `head`, or `None`
     /// when it has no open pull request (or the forge cannot say).
     ///
@@ -745,6 +755,38 @@ impl GhForge {
         })
     }
 
+    /// The newest pull request in `state` whose head is `head`.
+    fn first_pr(&self, head: &str, state: &str) -> Result<Option<Pr>, ForgeError> {
+        let mut args = vec![
+            "pr".to_string(),
+            "list".to_string(),
+            "--head".to_string(),
+            head.to_string(),
+            "--state".to_string(),
+            state.to_string(),
+        ];
+        if state != "open" {
+            args.extend(["--limit".to_string(), "1".to_string()]);
+        }
+        args.extend(["--json".to_string(), "number,url".to_string()]);
+        let text = self.run(&args)?;
+        let value = self.parse(&text, "pr list")?;
+        let found = match value.as_array().and_then(|rows| rows.first()) {
+            Some(row) => row.clone(),
+            None => return Ok(None),
+        };
+        let number = found.get("number").and_then(Value::as_u64);
+        let number = number.ok_or_else(|| ForgeError::Parse {
+            what: String::from("field number"),
+            detail: found.to_string(),
+        })?;
+        Ok(Some(Pr {
+            number,
+            url: self.text(&found, "url")?,
+            head: head.to_string(),
+        }))
+    }
+
     /// One string field of a JSON object.
     fn text(&self, value: &Value, key: &str) -> Result<String, ForgeError> {
         match value.get(key).and_then(Value::as_str) {
@@ -839,32 +881,11 @@ impl Forge for GhForge {
     }
 
     fn find_open(&self, head: &str) -> Result<Option<Pr>, ForgeError> {
-        let args = vec![
-            "pr".to_string(),
-            "list".to_string(),
-            "--head".to_string(),
-            head.to_string(),
-            "--state".to_string(),
-            "open".to_string(),
-            "--json".to_string(),
-            "number,url".to_string(),
-        ];
-        let text = self.run(&args)?;
-        let value = self.parse(&text, "pr list")?;
-        let found = match value.as_array().and_then(|rows| rows.first()) {
-            Some(row) => row.clone(),
-            None => return Ok(None),
-        };
-        let number = found.get("number").and_then(Value::as_u64);
-        let number = number.ok_or_else(|| ForgeError::Parse {
-            what: String::from("field number"),
-            detail: found.to_string(),
-        })?;
-        Ok(Some(Pr {
-            number,
-            url: self.text(&found, "url")?,
-            head: head.to_string(),
-        }))
+        self.first_pr(head, "open")
+    }
+
+    fn find_merged(&self, head: &str) -> Result<Option<Pr>, ForgeError> {
+        self.first_pr(head, "merged")
     }
 
     fn create(
@@ -1057,6 +1078,8 @@ pub struct FakeForge {
 struct FakeState {
     /// The pull requests `find_open` may answer with.
     open: Vec<Pr>,
+    /// The merged pull requests `find_merged` may answer with.
+    merged_prs: Vec<Pr>,
     /// The base branch `open_base` answers with, per head branch.
     bases: BTreeMap<String, String>,
     /// The status `status` answers with, per number.
@@ -1096,6 +1119,7 @@ impl Default for FakeState {
     fn default() -> Self {
         Self {
             open: Vec::new(),
+            merged_prs: Vec::new(),
             bases: BTreeMap::new(),
             statuses: BTreeMap::new(),
             calls: Vec::new(),
@@ -1150,6 +1174,11 @@ impl FakeForge {
         if let Some(rows) = value.get("open").and_then(Value::as_array) {
             for row in rows {
                 state.open.push(Self::pr_from(row)?);
+            }
+        }
+        if let Some(rows) = value.get("merged_prs").and_then(Value::as_array) {
+            for row in rows {
+                state.merged_prs.push(Self::pr_from(row)?);
             }
         }
         if let Some(rows) = value.get("status").and_then(Value::as_array) {
@@ -1340,6 +1369,18 @@ impl Forge for FakeForge {
     fn open_base(&self, head: &str) -> Result<Option<String>, ForgeError> {
         self.record(format!("open_base {head}"));
         Ok(self.state.borrow().bases.get(head).cloned())
+    }
+
+    fn find_merged(&self, head: &str) -> Result<Option<Pr>, ForgeError> {
+        self.record(format!("find_merged {head}"));
+        let found = self
+            .state
+            .borrow()
+            .merged_prs
+            .iter()
+            .find(|pr| pr.head == head)
+            .cloned();
+        Ok(found)
     }
 
     fn find_open(&self, head: &str) -> Result<Option<Pr>, ForgeError> {
