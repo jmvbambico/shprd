@@ -100,6 +100,10 @@ off = ["--settings", "{\"fastMode\":false}"]
 # data/models/. The spec's own `[models]` block says nothing else: no command,
 # no parser.
 static_list = "claude.toml"
+# The ids themselves are read from the installed claude binary (cached per
+# Claude Code version); the static list supplies names and levels, and is the
+# whole list when the binary cannot be read.
+discover = "binary_strings"
 
 [models.efforts]
 # `claude --help` lists the levels next to its flag:

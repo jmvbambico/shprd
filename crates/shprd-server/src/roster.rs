@@ -159,7 +159,17 @@ fn listings(specs: &[HarnessSpec], data: &DataDir, path_env: Option<&str>) -> Ve
                     // A request may read the shipped data, but it starts a
                     // program only when the binary said which `$PATH` to find it
                     // with.
-                    (CatalogSource::Static, _) => models::static_catalog(spec, data).ok().flatten(),
+                    (CatalogSource::Static, Some(env)) => models::discovered_catalog(
+                        spec,
+                        data,
+                        env,
+                        shprd_agents::discover::cache_dir().as_deref(),
+                    )
+                    .ok()
+                    .flatten(),
+                    (CatalogSource::Static, None) => {
+                        models::static_catalog(spec, data).ok().flatten()
+                    }
                     (CatalogSource::Command, Some(env)) => data.catalog(spec, env, LIST_TIMEOUT),
                     (CatalogSource::Command, None) | (CatalogSource::None, _) => None,
                 })
@@ -474,7 +484,12 @@ mod tests {
                 "opus[1m]",
                 "sonnet",
                 "sonnet[1m]",
-                "haiku"
+                "haiku",
+                "claude-opus-5-6",
+                "claude-opus-5-5",
+                "claude-sonnet-5-6",
+                "claude-sonnet-5-5",
+                "claude-haiku-5-5"
             ],
             "Haiku and the one-million-token variants are listed, in the ids the CLI takes"
         );
@@ -489,10 +504,15 @@ mod tests {
                 "Fable 5.2",
                 "Fable 5.2 · 1M",
                 "Fable 5.1",
+                "Opus 5.6",
+                "Opus 5.6 · 1M",
+                "Sonnet 5.6",
+                "Sonnet 5.6 · 1M",
+                "Haiku 5.5",
+                "Opus 5.6",
                 "Opus 5.5",
-                "Opus 5.5 · 1M",
+                "Sonnet 5.6",
                 "Sonnet 5.5",
-                "Sonnet 5.5 · 1M",
                 "Haiku 5.5"
             ]
         );

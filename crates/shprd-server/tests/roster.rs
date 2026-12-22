@@ -138,7 +138,7 @@ async fn a_static_catalog_supplies_the_models_and_their_levels() {
     assert_eq!(claude["vendor"], "anthropic");
     assert_eq!(claude["models_source"], "static");
     let models = claude["models"].as_array().expect("models");
-    assert_eq!(models.len(), 8, "{claude}");
+    assert_eq!(models.len(), 13, "{claude}");
     let ids: Vec<&str> = models
         .iter()
         .map(|model| model["id"].as_str().unwrap())
@@ -153,7 +153,7 @@ async fn a_static_catalog_supplies_the_models_and_their_levels() {
         "a model names its vendor: {opus}"
     );
     assert_eq!(opus["id"], "opus");
-    assert_eq!(opus["name"], "Opus 5.5");
+    assert_eq!(opus["name"], "Opus 5.6");
     assert_eq!(
         opus["efforts"],
         serde_json::json!(["low", "medium", "high", "xhigh", "max"])

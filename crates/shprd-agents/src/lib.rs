@@ -10,6 +10,7 @@ pub mod adapter;
 pub mod asks;
 pub mod data;
 pub mod detect;
+pub mod discover;
 pub mod env;
 pub mod exhausted;
 pub mod families;

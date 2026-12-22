@@ -245,7 +245,14 @@ pub fn catalog(
     timeout: Duration,
 ) -> Option<Catalog> {
     match spec.models.catalog_source() {
-        CatalogSource::Static => models::static_catalog(spec, data).ok().flatten(),
+        CatalogSource::Static => models::discovered_catalog(
+            spec,
+            data,
+            path_env,
+            crate::discover::cache_dir().as_deref(),
+        )
+        .ok()
+        .flatten(),
         CatalogSource::Command => models::load_catalog(spec, path_env, timeout).ok().flatten(),
         CatalogSource::None => None,
     }
