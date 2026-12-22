@@ -4325,6 +4325,119 @@ fn a_clash_found_while_landing_sends_the_task_back_and_never_blocks_the_next_tas
     );
 }
 
+/// How the task's own work reached the base before the pass looked.
+#[derive(Clone, Copy)]
+enum OwnMerge {
+    /// A merge commit made on the base (the engine's, or one on the forge).
+    Commit,
+    /// A squash merge: the change is on the base as one other commit.
+    Squash,
+    /// Only the forge says so: its pull request merged, the base is not read.
+    ForgeOnly,
+}
+
+/// A passed task whose pull request merged, in `how`, before this pass: the
+/// base holds (or the forge reports) its own merge. The pass records it as
+/// landed with the pull request's number, and never as a clash with work that
+/// landed after it, nor redoes it.
+fn own_merge_is_a_landing(how: OwnMerge) {
+    let fixture = Fixture::plain(vec![started()]);
+    let [(tree_a, head_a), _] = clashing_and_clean(&fixture);
+    git_in(&fixture.repo, &["branch", "integration/m8", "main"]);
+    // The base has moved on (`proof.log` is gone), so a branch that is not
+    // an ancestor of it would clash with the base on that file.
+    match how {
+        OwnMerge::Commit => {
+            // A's change to the deleted file is resolved by keeping the change.
+            let merge = std::process::Command::new("git")
+                .args(["merge", "--no-ff", "--no-commit", &head_a])
+                .current_dir(&fixture.repo)
+                .output()
+                .expect("git runs");
+            assert!(!merge.status.success(), "the merge stops on the clash");
+            git_in(&fixture.repo, &["add", "proof.log"]);
+            git_in(&fixture.repo, &["commit", "-m", "Merge A"]);
+        }
+        OwnMerge::Squash => {
+            git_in(&fixture.repo, &["checkout", &head_a, "--", "proof.log"]);
+            git_in(&fixture.repo, &["commit", "-m", "SHP-A (#1)"]);
+        }
+        OwnMerge::ForgeOnly => {}
+    }
+    git_in(&fixture.repo, &["push", "origin", "main"]);
+    git_in(&fixture.repo, &["branch", "-f", "integration/m8", "main"]);
+    for event in ready_task(
+        2,
+        "A",
+        &head_a,
+        &tree_a.display().to_string(),
+        "shprd/r1/A",
+        1,
+    ) {
+        append(&fixture, event.actor, event.kind);
+    }
+    let forge = Arc::new(SharedFake::new(vec![(
+        Pr {
+            number: 1,
+            url: String::from("https://example.invalid/pull/1"),
+            head: String::from("shprd/r1/A"),
+        },
+        PrStatus {
+            approved: false,
+            checks_passed: Some(true),
+            merged: true,
+            head_sha: head_a.clone(),
+            checks_detail: Default::default(),
+        },
+    )]));
+    let worker = fixture.worker(
+        Arc::new(Scripted::default()),
+        forge,
+        config(shprd_core::config::MergePolicy::Auto),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    worker.tick().expect("the pass ran");
+    let events = fixture.events();
+    let state = fixture.state();
+    let task = &state.tasks["A"];
+    assert!(
+        !shprd_core::rules::landing_conflict(task),
+        "no clash is recorded against its own merge: {:?}",
+        task.attempts
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e.kind,
+            EventKind::TaskLanded {
+                number: Some(1),
+                ..
+            }
+        )),
+        "the landing is recorded with the pull request's number"
+    );
+    assert_eq!(
+        task.status,
+        shprd_core::state::TaskStatus::Integrated,
+        "{:?}",
+        task.attempts
+    );
+}
+
+#[test]
+fn a_task_whose_merge_commit_is_on_the_base_lands_and_is_not_a_clash() {
+    own_merge_is_a_landing(OwnMerge::Commit);
+}
+
+#[test]
+fn a_task_squash_merged_into_the_base_lands_and_is_not_a_clash() {
+    own_merge_is_a_landing(OwnMerge::Squash);
+}
+
+#[test]
+fn a_task_whose_pull_request_the_forge_merged_lands_and_is_not_a_clash() {
+    own_merge_is_a_landing(OwnMerge::ForgeOnly);
+}
+
 #[test]
 fn a_start_the_cap_held_back_waits_queued_and_starts_on_a_later_pass() {
     // T1 works and the cap is one. T2's agent was stopped and a person retried

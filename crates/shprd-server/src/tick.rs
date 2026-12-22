@@ -2443,13 +2443,31 @@ impl Worker {
         if !shprd_core::tick::same_commit(reviewed, &tip) || !worktree.is_dir() {
             return Ok(false);
         }
+        let base_ref = shprd_git::sync::freshest_base(&Git::new(&self.repo), base_name);
+        // A base that holds the task's own merge (the engine's, or one made on
+        // the forge or by hand, squashed or not) is a landing to record, never
+        // a clash with "work that landed after it".
+        if let Some(outcome) = self.merged_into_base(task, &tip, &base_ref) {
+            return match self.record_landed(
+                &task.id,
+                base_name,
+                &tip,
+                task.pr.as_ref().map(|pr| pr.number),
+                outcome,
+            ) {
+                Ok(_) => Ok(true),
+                Err(err) => {
+                    tracing::warn!(task = %task.id, %err, "could not record the task's landing");
+                    Ok(false)
+                }
+            };
+        }
         // The merge and the checks it re-runs build in the task's worktree: they
         // wait for space like a start does, and run again once it is back.
         if self.disk_held().is_some() {
             return Err(DiskHeld);
         }
         let (config, _) = self.pass_config();
-        let base_ref = shprd_git::sync::freshest_base(&Git::new(&self.repo), base_name);
         let check_timeout = shprd_core::settings::Loaded::read(&self.home, Some(&self.repo))
             .map(|loaded| loaded.resolve(None).tasks().check_timeout_mins)
             .unwrap_or(shprd_core::settings::DEFAULT_CHECK_TIMEOUT_MINS);
@@ -2471,6 +2489,28 @@ impl Worker {
                 Ok(false)
             }
         }
+    }
+
+    /// How the task's work is already in `base_ref`, when it is: git sees its
+    /// commits or its squashed change there, or the forge says its pull request
+    /// merged at this very head.
+    fn merged_into_base(
+        &self,
+        task: &Task,
+        tip: &str,
+        base_ref: &str,
+    ) -> Option<shprd_core::event::LandOutcome> {
+        let git = Git::new(&self.repo);
+        if let Some(outcome) = land::work_in_base(&git, tip, base_ref, land::has_work(task)) {
+            return Some(outcome);
+        }
+        let pr = task.pr.as_ref()?;
+        if self.local {
+            return None;
+        }
+        let status = self.forge().status(pr.number).ok()?;
+        (status.merged && status.head_sha == tip)
+            .then_some(shprd_core::event::LandOutcome::AlreadyMerged)
     }
 
     /// One task's update: merge, judge, record. See [`Self::update_ready_tasks`].
