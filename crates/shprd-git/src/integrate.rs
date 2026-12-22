@@ -154,9 +154,16 @@ fn reattach_detached(
     }
     let head = at.rev_parse("HEAD")?;
     let tip = at.rev_parse(&format!("refs/heads/{branch}"))?;
-    if head != tip {
+    // The branch may have moved on since the worktree let go of it (a later
+    // landing advanced it); a head that is an ancestor of the tip loses nothing
+    // by switching. Any other head holds commits only the detached head has.
+    if head != tip
+        && at
+            .run(&["merge-base", "--is-ancestor", &head, &tip])
+            .is_err()
+    {
         return Err(bad(format!(
-            "it is detached at {head}, but {branch:?} is at {tip}; the commits at the detached head would be lost, so move them onto the branch or remove the worktree"
+            "it is detached at {head}, which {branch:?} (at {tip}) does not contain; the commits at the detached head would be lost, so move them onto the branch or remove the worktree"
         )));
     }
     if !at.is_clean()? {

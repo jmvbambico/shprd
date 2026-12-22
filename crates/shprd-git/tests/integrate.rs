@@ -615,3 +615,36 @@ fn open_run_integration_reattaches_the_runs_own_branch_and_keeps_the_legacy_one(
     };
     assert_eq!(legacy.branch, "shprd/r1/int");
 }
+
+/// A landing that advanced the integration branch past a worktree's detached
+/// head must not leave the next open refusing: the head is contained in the
+/// branch, so switching back loses nothing.
+#[test]
+fn open_run_integration_reattaches_a_detached_head_the_branch_has_moved_past() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    repo.git(&["branch", "integration/m9", "main"]);
+    let open = || {
+        integrate::open_run_integration(&repo.path, &layout, "repo", "r1", "integration/m9", "main")
+    };
+    let int = match open() {
+        Ok(int) => int,
+        Err(err) => panic!("open: {err}"),
+    };
+    git_in(&int.path, &["switch", "--detach"]);
+    git_in(&int.path, &["commit", "--allow-empty", "-m", "advance"]);
+    git_in(&int.path, &["branch", "-f", "integration/m9", "HEAD"]);
+    git_in(&int.path, &["switch", "--detach", "HEAD~1"]);
+    let again = match open() {
+        Ok(int) => int,
+        Err(err) => panic!("reopen: {err}"),
+    };
+    assert_eq!(
+        shprd_git::git::Git::new(&again.path)
+            .current_branch()
+            .ok()
+            .flatten()
+            .as_deref(),
+        Some("integration/m9")
+    );
+}
