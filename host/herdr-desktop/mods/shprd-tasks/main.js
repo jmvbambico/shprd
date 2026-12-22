@@ -45,6 +45,8 @@ import {
   taskIds,
   forYou,
   integrationUrl,
+  RUN_WORDS,
+  runStrip,
 } from "./lib/board.js";
 import { MENU, menuHeight, tasksMenu } from "./lib/menu.js";
 import { needsUserKey } from "./lib/userkey.js";
@@ -466,6 +468,7 @@ export default class Tasks extends View {
     if (Date.now() - req.at > 10_000) return;
     if (req.menu === "group") this.setGroup(req.key);
     else if (req.menu === "view") this.show(req.key);
+    else if (req.menu === "run" && req.key === "end" && runStrip(this.state)?.canEnd) this.beginEndRun("end");
   }
 
   /** Picks how the list is grouped, remembered. */
@@ -475,18 +478,23 @@ export default class Tasks extends View {
     this.cx.notify();
   }
 
-  /** Opens one of the panel's popups (Group by) over the header. */
+  /**
+   * Opens the header's ⋯ popup: Group by (the Tasks list only) and a Run section
+   * with "End run…" when the run offers it.
+   */
   popup(menu) {
     const items = GROUP_MODES;
     const current = this.groupBy;
-    const rows = tasksMenu({ menu, items, current });
+    const group = this.view === "tasks";
+    const end = runStrip(this.state)?.canEnd === true;
+    const rows = tasksMenu({ menu, items, current, group, end });
     if (rows.length === 0) return;
     openOverlay({
       mod: "shprd-menu",
       kind: "popup",
       width: MENU.tasks,
       height: menuHeight(rows),
-      props: { tab: "tasks", tasks: { menu, items, current } },
+      props: { tab: "tasks", tasks: { menu, items, current, group, end } },
     });
   }
 
@@ -580,32 +588,94 @@ export default class Tasks extends View {
     }
   }
 
-  /** The no-run block: Start run, then its id and the one confirm that starts it. */
-  startBlock(t) {
-    if (this.startProposal === null) {
-      return [
-        note(t, "No run is open."),
-        div().mx(12).child(
-          this.button(t, "start-run", "Start run", true, () => {
-            this.startProposal = `r${Math.floor(Date.now() / 1000)}`;
-            this.cx.notify();
-          }),
-        ),
-      ];
-    }
+  /** The confirm that starts a run: the branch it cuts, Start run and Cancel. */
+  startConfirm(t) {
     const id = this.startProposal;
+    return v_flex()
+      .px(12)
+      .py(10)
+      .gap(6)
+      .child(div().text_size(TEXT.body).text_color(t.foreground).child(RUN_WORDS.startLead))
+      .child(div().text_size(TEXT.label).text_color(t.muted).child(RUN_WORDS.start(id)))
+      .child(
+        h_flex()
+          .gap(8)
+          .child(this.button(t, "start-run-go", this.startBusy ? "Starting…" : "Start run", true, () => this.startRun()))
+          .child(
+            this.button(t, "start-run-cancel", "Cancel", false, () => {
+              if (this.startBusy) return;
+              this.startProposal = null;
+              this.cx.notify();
+            }),
+          ),
+      );
+  }
+
+  /** The no-run block: what a run is and a Start run that swaps in place to its confirm. */
+  startBlock(t) {
+    if (this.startProposal !== null) return [this.startConfirm(t)];
     return [
-      note(t, `Start run ${id}? It cuts integration/${id} from the release target, pushes it and starts the run on it.`),
-      h_flex()
-        .mx(12)
-        .gap(8)
+      v_flex()
+        .px(12)
+        .py(10)
+        .gap(6)
+        .items_start()
+        .child(div().text_size(TEXT.body).text_color(t.foreground).child(RUN_WORDS.noneLead))
+        .child(div().text_size(TEXT.label).text_color(t.muted).child(RUN_WORDS.noneText))
         .child(
-          this.button(t, "start-run-cancel", "Cancel", false, () => {
-            this.startProposal = null;
-            this.cx.notify();
-          }),
-        )
-        .child(this.button(t, "start-run-go", this.startBusy ? "Starting…" : "Confirm start run", true, () => this.startRun())),
+          h_flex().child(
+            this.button(t, "start-run", "Start run", true, () => {
+              this.startProposal = `r${Math.floor(Date.now() / 1000)}`;
+              this.cx.notify();
+            }),
+          ),
+        ),
+    ];
+  }
+
+  /**
+   * The run strip: a 28 px row (status dot, run id, state word, one button), the
+   * paused note, and the confirms (Close run, End run, Start new run) inline
+   * under it. Nothing with no run.
+   */
+  runStrip(t, colors) {
+    const strip = runStrip(this.state);
+    if (strip === null) return [];
+    const dot = { sky: colors.sky, amber: colors.amber, green: colors.green, dim: t.dim }[strip.tone];
+    const button =
+      strip.action === "pause"
+        ? this.button(t, "pause", this.pausing ? "Pausing…" : "Pause", false, () => void this.togglePause())
+        : strip.action === "resume"
+          ? this.button(t, "pause", this.pausing ? "Resuming…" : "Resume", true, () => void this.togglePause())
+          : strip.action === "close"
+            ? this.button(t, "close-run", "Close run", false, () => this.beginEndRun("close"))
+            : strip.action === "start"
+              ? this.button(t, "start-new-run", "Start new run", true, () => {
+                  this.startProposal = `r${Math.floor(Date.now() / 1000)}`;
+                  this.cx.notify();
+                })
+              : null;
+    const row = h_flex()
+      .id("tasks-run-strip")
+      .h(28)
+      .flex_none()
+      .px(12)
+      .gap(6)
+      .items_center()
+      .border_b(1)
+      .border_color(t.border)
+      .child(div().w(8).h(8).flex_none().rounded(4).bg(dot))
+      .child(div().text_size(TEXT.label).text_color(t.foreground).child(strip.id))
+      .child(div().text_size(TEXT.label).text_color(t.muted).child(strip.word))
+      .child(div().flex_1())
+      .when(button !== null, (el) => el.child(button));
+    const closing = this.endingRun === "close" && strip.action === "close";
+    const ending = this.endingRun === "end" && strip.canEnd;
+    return [
+      row,
+      ...(strip.note ? [note(t, strip.note)] : []),
+      ...(closing || ending ? [this.endRunForm(t, colors, strip)] : []),
+      ...(strip.action === "start" && this.startProposal !== null ? [this.startConfirm(t)] : []),
     ];
   }
 
@@ -667,55 +737,28 @@ export default class Tasks extends View {
     }
   }
 
-  /** The confirm for Close run / End run: what it does, what it leaves, Cancel and Confirm. */
-  endRunForm(t, colors) {
+  /** The confirm for Close run / End run, inline under the strip: what it does, what it leaves, the verb and Cancel. */
+  endRunForm(t, colors, strip) {
     const end = this.state?.run_end;
     const closing = this.endingRun === "close";
+    const leaves = end?.leaves ?? [];
     const lines = closing
-      ? [
-          "Every task landed or was dropped, so nothing is left behind.",
-          ...(end?.close_note ? [`${end.close_note}.`] : []),
-        ]
-      : [
-          "These tasks are left; their branches are kept:",
-          ...(end?.leaves ?? []).map(
-            (left) =>
-              `${left.task} (${left.status}, ${left.branch ? `branch ${left.branch}` : "no branch: it never started"})`,
-          ),
-        ];
+      ? [RUN_WORDS.close(strip.id, end?.close_note)]
+      : [RUN_WORDS.endLead(strip.id, leaves.length), ...leaves.map(RUN_WORDS.endLine), RUN_WORDS.endTail];
     return v_flex()
-      .mx(12)
-      .my(4)
-      .p(10)
+      .px(12)
+      .py(10)
       .gap(6)
-      .rounded(RADIUS.card)
-      .border_1()
-      .border_color(t.border)
-      .bg(t.raised)
-      .child(
-        div()
-          .text_size(TEXT.label)
-          .font_medium()
-          .text_color(t.foreground)
-          .child(closing ? "Close the run?" : "End the run and keep the branches?"),
-      )
-      .children(lines.map((line) => div().text_size(TEXT.id).text_color(t.dim).child(line)))
+      .children(lines.map((line) => div().text_size(TEXT.label).text_color(t.muted).child(line)))
       .child(
         h_flex()
-          .h(H.xs)
-          .items_center()
           .gap(8)
-          .child(div().flex_1())
-          .child(this.button(t, "end-cancel", "Cancel", false, () => this.cancelEndRun()))
           .child(
-            this.button(
-              t,
-              "end-go",
-              this.endBusy ? "Ending…" : closing ? "Close run" : "End run",
-              true,
-              () => void this.submitEndRun(),
-            ),
-          ),
+            closing
+              ? this.button(t, "end-go", this.endBusy ? "Closing…" : "Close run", false, () => void this.submitEndRun())
+              : this.button(t, "end-go", this.endBusy ? "Ending…" : "End run", false, () => void this.submitEndRun(), colors.red),
+          )
+          .child(this.button(t, "end-cancel", "Cancel", false, () => !this.endBusy && this.cancelEndRun())),
       );
   }
 
@@ -995,22 +1038,8 @@ export default class Tasks extends View {
       .when(tally.ready > 0, (el) =>
         el.child(badge(t, countBadge(tally.ready), colors.green, colors.on)),
       )
-      .when(this.state?.paused === true, (el) =>
-        el.child(badge(t, "Paused", colors.amber, colors.on)),
-      )
       .child(div().flex_1())
-      .when(this.state && !this.state.finished, (el) =>
-        el.child(this.button(t, "pause", this.state.paused ? "Resume" : "Pause", false, () => void this.togglePause())),
-      )
-      .when(this.state?.run_end?.can_close === true, (el) =>
-        el.child(this.button(t, "close-run", "Close run", false, () => this.beginEndRun("close"))),
-      )
-      .when((this.state?.run_end?.leaves ?? []).length > 0, (el) =>
-        el.child(this.button(t, "end-run", "End run", false, () => this.beginEndRun("end"))),
-      )
-      .when(this.view === "tasks", (el) =>
-        el.child(this.icon("group", "⋯", t, () => this.popup("group"))),
-      )
+      .child(this.icon("group", "⋯", t, () => this.popup("group")))
       .when(!this.adding, (el) => el.child(this.icon("add", "+", t, () => this.beginAdd())));
 
     const body = v_flex()
@@ -1023,7 +1052,6 @@ export default class Tasks extends View {
         ...(this.actionError ?? errorLine(this.state) ? [this.wrong(t, this.actionError ?? errorLine(this.state))] : []),
         ...(this.adding ? [this.form(t, colors)] : []),
         ...(this.clearing !== null ? [this.clearForm(t, colors)] : []),
-        ...(this.endingRun ? [this.endRunForm(t, colors)] : []),
         ...(this.failure !== null && !this.state
           ? [note(t, this.failure), note(t, "This fills in when the service answers.")]
           : this.state && this.state.run === null
@@ -1044,8 +1072,16 @@ export default class Tasks extends View {
                 ]),
       ]);
 
-    if (this.view === "graph") return this.graph(t, colors, head);
-    return card(t, [cardHeader(t, head, null, { height: SPACE.paneHeader }), this.search(t, query), this.filterRow(t, chips, filter), body])
+    const strip = this.runStrip(t, colors);
+    if (this.view === "graph") return this.graph(t, colors, head, strip);
+    // No run: no search box or chips, only the block that starts one.
+    const noRun = this.state !== null && this.state !== undefined && this.state.run === null;
+    return card(t, [
+      cardHeader(t, head, null, { height: SPACE.paneHeader }),
+      ...strip,
+      ...(noRun ? [] : [this.search(t, query), this.filterRow(t, chips, filter)]),
+      body,
+    ])
       .id("tasks-card")
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
@@ -1062,7 +1098,7 @@ export default class Tasks extends View {
    * with a right-aligned word (`done`, `working`, `waits SHPR-23`). Drawn here from
    * `graphRows`; nothing is asked of a graph program.
    */
-  graph(t, colors, head) {
+  graph(t, colors, head, strip = []) {
     const pane = this.pane();
     const rows = this.state ? graphRows(this.state, this.picked(), spaces()) : [];
     const body =
@@ -1077,6 +1113,7 @@ export default class Tasks extends View {
           : rows.map((row) => (row.kind === "phase" ? this.phase(t, row) : this.node(t, colors, row)));
     return card(t, [
       cardHeader(t, head, null, { height: SPACE.paneHeader }),
+      ...strip,
       v_flex().flex_1().min_h(0).px(8).py(6).gap(1).overflow_y_scrollbar().mode("always").children(body),
     ])
       .id("tasks-card")
@@ -1333,7 +1370,7 @@ export default class Tasks extends View {
   }
 
   /** One button: the form's and the footer's, primary or plain (Shepherdr's three heights). */
-  button(t, id, label, primary, onClick) {
+  button(t, id, label, primary, onClick, color = null) {
     const el = h_flex()
       .id(`tasks-${id}`)
       .h(H.sm)
@@ -1349,7 +1386,7 @@ export default class Tasks extends View {
           .border_1()
           .border_color(t.input)
           .bg(t.background)
-          .text_color(t.foreground)
+          .text_color(color ?? t.foreground)
           .hover((s) => s.bg(t.hover)),
       )
       .child(label);

@@ -22,6 +22,8 @@ import { GraphCanvas } from "./GraphCanvas";
 import { count, when } from "./format";
 import { layoutGraph } from "./layout";
 import { TaskDetail } from "./TaskDetail";
+import { RunStrip } from "../tasks/RunStrip";
+import type { Board } from "../tasks/useBoard";
 
 /**
  * How long after a change notice the document is read, ms.
@@ -46,8 +48,8 @@ type GraphState =
  */
 const LEGEND = ["working", "review", "blocked", "done"].map((state) => taskTone(state));
 
-/** The graph screen. */
-export function GraphScreen({ client }: { client: ApiClient }) {
+/** The graph screen. With a board it carries the run strip under its header, as the Tasks view does. */
+export function GraphScreen({ client, board }: { client: ApiClient; board?: Board }) {
   const device = useLayout();
   const [state, setState] = useState<GraphState>({ phase: "loading" });
   const [selected, setSelected] = useState<string | null>(null);
@@ -177,6 +179,7 @@ export function GraphScreen({ client }: { client: ApiClient }) {
           <li className="graph-legend-badges">a2 ◆ verified</li>
         </ul>
       </header>
+      {board !== undefined ? <RunStrip client={client} board={board} /> : null}
 
       <div className="graph-body" data-detail={open !== undefined}>
         <GraphCanvas
