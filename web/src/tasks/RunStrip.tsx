@@ -111,33 +111,15 @@ function StartConfirm({ id, busy, onStart, onCancel }: { id: string; busy: boole
   );
 }
 
-/** With no run: what a run is, and a Start run that swaps in place to its confirm. */
-export function StartRunBlock({ client, board }: { client: ApiClient; board: Board }) {
-  const [proposed, setProposed] = useState<string | null>(null);
-  const { busy, error, send } = useVerb(client, board);
-  async function start(id: string) {
-    if (await send("Start run", { kind: "run.start", run_id: id })) {
-      setProposed(null);
-    }
-  }
+/**
+ * With no run: what a run is and how one opens. There is no Start run here: the
+ * first message to the coordinator, or the first task, opens the run by itself.
+ */
+export function NoRunBlock() {
   return (
     <div className="run-none" data-testid="start-run">
-      {proposed === null ? (
-        <>
-          <p className="run-none-lead">No run yet</p>
-          <p className="run-none-text">A run is one batch of work. Start one and shprd begins on your tasks.</p>
-          <button type="button" className="primary-button run-none-start" onClick={() => setProposed(proposal())}>
-            Start run
-          </button>
-        </>
-      ) : (
-        <StartConfirm id={proposed} busy={busy !== null} onStart={() => void start(proposed)} onCancel={() => setProposed(null)} />
-      )}
-      {error !== null ? (
-        <p className="tasks-wrong" role="alert">
-          {error}
-        </p>
-      ) : null}
+      <p className="run-none-lead">No run yet</p>
+      <p className="run-none-text">A run is one batch of work. Message the coordinator or add a task and shprd opens one.</p>
     </div>
   );
 }

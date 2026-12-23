@@ -20,7 +20,7 @@ import type { NewTaskDto, TaskDto, TaskModeDto } from "../gen";
 import { counts, filterChips, isLive, listView, look, modeLabel, newTask, progressOf, ref, rowActions, secondLine, STATUS } from "./board";
 import { InlinePassword } from "../screens/InlinePassword";
 import { Glyph } from "./Glyph";
-import { RunStrip, StartRunBlock } from "./RunStrip";
+import { NoRunBlock, RunStrip } from "./RunStrip";
 import { reason, type Board } from "./useBoard";
 import { addedNews, type NewsItem } from "./toasts";
 import { ReleaseFlowCard } from "./ReleaseFlowCard";
@@ -288,7 +288,7 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
             </button>
           </div>
         ) : state !== null && state.run === null ? (
-          <StartRunBlock client={client} board={board} />
+          <NoRunBlock />
         ) : (state?.tasks ?? []).length === 0 && view.groups.length === 0 && !searching ? (
           <div className="note">
             <p>No tasks yet.</p>

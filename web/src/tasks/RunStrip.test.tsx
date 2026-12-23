@@ -6,7 +6,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { board, snapshot } from "./fixtures";
-import { RunStrip, runStripModel, StartRunBlock } from "./RunStrip";
+import { RunStrip, runStripModel } from "./RunStrip";
 import { TasksScreen } from "./TasksScreen";
 
 afterEach(cleanup);
@@ -129,37 +129,22 @@ describe("run confirms", () => {
 });
 
 describe("no run", () => {
-  it("is a left-aligned block with a natural-width Start run; no strip, no search, no chips, no Pause", () => {
+  it("is a left-aligned block with no Start run: the first message or task opens the run; no strip, no search, no chips, no Pause", () => {
     render(<TasksScreen client={api()} board={board({ ...snapshot([]), run: null })} onOpen={vi.fn()} onReview={vi.fn()} />);
     expect(screen.getByText("No run yet")).toBeDefined();
-    expect(screen.getByText("A run is one batch of work. Start one and shprd begins on your tasks.")).toBeDefined();
-    expect(screen.getByRole("button", { name: "Start run" }).className).toContain("primary-button");
+    expect(screen.getByText("A run is one batch of work. Message the coordinator or add a task and shprd opens one.")).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Start run" })).toBeNull();
     expect(screen.queryByTestId("run-strip")).toBeNull();
     expect(screen.queryByRole("searchbox")).toBeNull();
     expect(screen.queryByText("All statuses")).toBeNull();
     expect(screen.queryByRole("button", { name: "Pause" })).toBeNull();
   });
 
-  it("Start run swaps in place to the confirm; a double press sends one run.start; a refusal says 'Start run:'", async () => {
-    let fail = true;
-    const action = vi.fn(async () => {
-      if (fail) throw new Error("no release branch");
-      return { ok: true, seq: 2 };
-    });
-    render(<StartRunBlock client={api(action as never)} board={board({ ...snapshot([]), run: null })} />);
-    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
-    expect(screen.queryByText("No run yet")).toBeNull();
-    expect(screen.getByText("Start a new run?")).toBeDefined();
-    expect(screen.getByTestId("start-confirm").textContent).toMatch(/integration\/r\d+/);
-    const go = within(screen.getByTestId("start-confirm")).getByRole("button", { name: "Start run" });
-    fireEvent.click(go);
-    fireEvent.click(go);
-    const alert = await screen.findByRole("alert");
-    expect(action).toHaveBeenCalledTimes(1);
-    expect(alert.textContent).toMatch(/^Start run: /);
-    expect(alert.textContent).not.toContain("run.start");
-    fail = false;
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(screen.getByText("No run yet")).toBeDefined();
+  it("a run that is still open offers the fresh start only once it is finished, never as a bare Start run", () => {
+    render(<RunStrip client={api()} board={board(snapshot([]))} />);
+    expect(screen.queryByRole("button", { name: /start/i })).toBeNull();
+    cleanup();
+    render(<RunStrip client={api()} board={board(snapshot([], { finished: true }))} />);
+    expect(screen.getByRole("button", { name: "Start new run" })).toBeDefined();
   });
 });

@@ -415,17 +415,75 @@ fn drop_many(
     })
 }
 
-/// Starts a run when the log has none, so the first task in a fresh repository
-/// can be added without a CLI step.
-fn ensure_run(ctx: &Context<'_>) -> Result<(), ApiReject> {
+/// Opens a run when the log has none, so the first task or the first chat
+/// message in a fresh space needs no Start run press.
+///
+/// With a host it is the board's own Start run (`start_run`): the same base and
+/// release target. Without one it writes the events [`default_run`] gives. A
+/// repository that cannot hold a run (no commit, no branch) is refused in plain
+/// words, with no command in them.
+pub(crate) fn ensure_run(ctx: &Context<'_>) -> Result<(), ApiReject> {
     let (folded, _) = ledger::load(ctx.repo).map_err(read_error)?;
     if folded.run.is_some() {
         return Ok(());
+    }
+    if ctx.engine.is_some() {
+        if let Some(why) = base_problem(ctx.repo) {
+            return Err(ApiReject::refused(why));
+        }
+        return start_run(ctx, None).map(|_| ());
     }
     for event in default_run(ctx.repo).map_err(ApiReject::refused)? {
         commit(ctx, event)?;
     }
     Ok(())
+}
+
+/// Opens the space's run for the first chat message to its coordinator, when
+/// none is open.
+///
+/// A refusal is also put on the board as a notice, so the person reads why no
+/// run opened where they look next, not only in the chat.
+pub(crate) fn open_run_for_chat(state: &crate::api::AppState) -> Result<(), ApiReject> {
+    let ctx = Context {
+        repo: &state.repo,
+        actor: &state.actor,
+        hub: &state.hub,
+        after_write: state.after_write.as_ref(),
+        engine: state.engine.as_ref(),
+        merge: None,
+        id_prefix: String::new(),
+        home: state.home.as_deref(),
+    };
+    let result = ensure_run(&ctx);
+    if let Err(err) = &result {
+        let kind = EventKind::Escalated {
+            task: None,
+            body: err.body.message.clone(),
+            default_action: "none".to_string(),
+        };
+        if let Ok(event) = ledger::commit(ctx.repo, ctx.actor, kind) {
+            ctx.hub.publish(event.seq);
+        }
+    }
+    result
+}
+
+/// Why a repository cannot hold a run (it has no checked-out branch with a
+/// commit), or `None` when it can or is not a git repository at all.
+fn base_problem(repo: &Path) -> Option<String> {
+    let git = Git::new(repo);
+    if git.run(&["rev-parse", "--git-dir"]).is_err() {
+        return None;
+    }
+    match git.current_branch() {
+        Ok(Some(branch)) if git.rev_parse(&branch).is_ok() => None,
+        _ => Some(
+            "no run can start yet: the repository has no checked-out branch \
+             with a commit to base the work on"
+                .to_string(),
+        ),
+    }
 }
 
 /// The events that start a run with the defaults a person would type: the base
