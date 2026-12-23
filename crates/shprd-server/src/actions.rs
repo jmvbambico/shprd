@@ -1386,6 +1386,12 @@ pub(crate) fn commit_new_task(
     let event =
         ledger::commit_task_added(ctx.repo, ctx.actor, task, &ctx.id_prefix, kind, hold, mode)
             .map_err(commit_error)?;
+    // A task that is not held starts on the next pass: ask for it now, the way
+    // the coordinator's own `task add` does, so the board's dialog and the
+    // coordinator start a task the same way.
+    if !hold {
+        crate::tick::request_tick(ctx.repo);
+    }
     published(ctx, &event)
 }
 

@@ -789,6 +789,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/tasks/{id}/decisions", get(task_decisions))
         .route("/api/tasks/{id}/remarks/answer", post(answer_remark))
         .route("/api/settings", get(settings).put(put_settings))
+        .route("/api/release-flow", post(answer_release_flow))
         .route("/api/updates", get(updates))
         .route("/api/updates/check", post(updates_check))
         .route("/api/coordinator/restart", post(restart_coordinator))
@@ -1216,6 +1217,19 @@ async fn build_snapshot(state: &AppState) -> Result<SnapshotDto, ApiReject> {
             snapshot
         })
         .await?;
+    }
+    // The release flow the repository's docs state, when it differs from the
+    // settings and the person has not answered: one card, one click.
+    {
+        let release = crate::release::settings(state.home.as_deref(), &state.repo);
+        snapshot.release_flow = crate::flow::pending(&state.repo, &release).map(|left| {
+            shprd_api::dto::ReleaseFlowDto {
+                source: left.source,
+                target: left.target,
+                sync: left.sync,
+                checks: left.checks,
+            }
+        });
     }
     // The host is asked off the runtime: a host call blocks on its own.
     let live = state.live.clone();
@@ -1704,6 +1718,20 @@ async fn put_settings(
         login::require_person(&state, &headers).await?;
     }
     let answer = blocking(move || settings_api::write(&state, &body)).await?;
+    answer.map(Json)
+}
+
+/// `POST /api/release-flow`: the person's answer to the detected-flow card.
+///
+/// `confirm` writes what the docs stated into this repository's settings; either
+/// answer settles the card.
+async fn answer_release_flow(
+    State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
+    body: Bytes,
+) -> Result<Json<SettingsWriteDto>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
+    let answer = blocking(move || settings_api::answer_release_flow(&state, &body)).await?;
     answer.map(Json)
 }
 

@@ -39,9 +39,9 @@ skills: Array<string>,
  */
 deps: Array<string>, 
 /**
- * Add the task and start it. Left out, or `false`, the task is only
- * queued: nothing starts it until a person presses Start on its row. The
- * board's add form sends `true` for Add and start, its default.
+ * Add the task and start it. Left out it is `true`, as `shprd agent task
+ * add` does without `--queue`; `false` only queues it, and nothing starts
+ * it until a person presses Start on its row.
  */
 start: boolean, 
 /**

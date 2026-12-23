@@ -891,7 +891,7 @@ pub struct ProposeArgs {
 pub enum TaskCommand {
     /// Add a task to the run plan.
     Add(TaskAddArgs),
-    /// Start a queued task: release it so `shprd tick` begins it.
+    /// Start a queued task: release it so the service begins it now.
     Start(TaskStartArgs),
     /// Hand the attempt in: what it did, and the checks it ran.
     ///
