@@ -5416,3 +5416,32 @@ textarea.input {
   display: flex;
   gap: 8px;
 }
+
+.release-flow {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px;
+  padding: 12px;
+  border: 1px solid var(--h-border);
+  border-radius: var(--radius-card);
+  background: var(--h-raised);
+}
+
+.release-flow-lead {
+  margin: 0;
+  font-size: var(--text-label);
+  color: var(--h-foreground);
+}
+
+.release-flow-parts {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--h-foreground);
+}
+
+.release-flow-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}

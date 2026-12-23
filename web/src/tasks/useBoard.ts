@@ -11,7 +11,7 @@ import type { ApiClient } from "../api/client";
 import { ApiError } from "../api/client";
 import { useLiveRefresh } from "../api/useLive";
 import type { AskListDto, ChangeDto, SnapshotDto } from "../gen";
-import { dismiss, fromSnapshot, mergeNews, passItem, type Toast } from "./toasts";
+import { dismiss, fromSnapshot, mergeNews, passItem, type NewsItem, type Toast } from "./toasts";
 
 /** What a screen can show about the board. */
 export interface Board {
@@ -37,6 +37,8 @@ export interface Board {
   dismissed: ReadonlySet<string>;
   /** Closes one toast. */
   dismissToast: (id: string) => void;
+  /** Shows a toast for something this page did itself (a task it added). */
+  tell: (item: NewsItem) => void;
 }
 
 /** A failure in words a person can read. */
@@ -206,6 +208,10 @@ export function useBoard(client: ApiClient): Board {
     setToasts((list) => dismiss(list, id));
   }, []);
 
+  const tell = useCallback((item: NewsItem) => {
+    setToasts((list) => mergeNews(list, [item]));
+  }, []);
+
   const asks = useMemo<AskListDto | null>(() => (state === null ? null : { asks: state.asks }), [state]);
 
   return {
@@ -220,5 +226,6 @@ export function useBoard(client: ApiClient): Board {
     toasts,
     dismissed,
     dismissToast,
+    tell,
   };
 }

@@ -22,6 +22,8 @@ import { InlinePassword } from "../screens/InlinePassword";
 import { Glyph } from "./Glyph";
 import { NO_TASKS, RunStrip } from "./RunStrip";
 import { reason, type Board } from "./useBoard";
+import { addedNews, type NewsItem } from "./toasts";
+import { ReleaseFlowCard } from "./ReleaseFlowCard";
 
 /** What the screen needs. */
 export interface TasksScreenProps {
@@ -255,12 +257,16 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
             {actionError}
           </p>
         ) : null}
+        {state?.release_flow ? (
+          <ReleaseFlowCard client={client} flow={state.release_flow} onAnswered={() => board.reload()} />
+        ) : null}
         {adding ? (
           <AddTask
             client={client}
             known={(board.state?.tasks ?? []).filter(isLive).map((task) => task.id)}
-            onDone={async () => {
+            onDone={async (told) => {
               setAdding(false);
+              board.tell(told);
               await board.reload();
             }}
             onCancel={() => setAdding(false)}
@@ -534,7 +540,8 @@ function AddTask({
   client: ApiClient;
   /** The ids of the tasks on the board, which "After" may name. */
   known: readonly string[];
-  onDone: () => Promise<void>;
+  /** Called with the toast that says whether the task started or waits. */
+  onDone: (told: NewsItem) => Promise<void>;
   onCancel: () => void;
 }) {
   const [title, setTitle] = useState("");
@@ -576,8 +583,8 @@ function AddTask({
     setError(null);
     setHeld(null);
     try {
-      await client.addTask(body, { inlineReauth: true });
-      await onDone();
+      const reply = await client.addTask(body, { inlineReauth: true });
+      await onDone(addedNews(reply.task?.id ?? body.title, body.title, body.start));
     } catch (failure) {
       if (failure instanceof ApiError && failure.code === "reauth") {
         setHeld(body);
