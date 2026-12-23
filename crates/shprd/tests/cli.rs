@@ -15,6 +15,11 @@ use support::isolate;
 /// The binary under test, built by cargo for this integration test.
 const BIN: &str = env!("CARGO_BIN_EXE_shprd");
 
+/// A worktree folder that never exists. A shared path such as `/tmp/wt` can be
+/// left behind by another run, and a hand-in reads a real folder (proofs,
+/// uncommitted work) when there is one.
+const NO_WORKTREE: &str = "/private/tmp/shprd-test-no-such-worktree";
+
 /// A throwaway repo root that acts as `--repo`.
 fn repo() -> TempDir {
     match TempDir::new() {
@@ -116,7 +121,7 @@ fn spawn(root: &Path, id: &str) {
             "--agent",
             "w1",
             "--worktree",
-            "/tmp/wt",
+            NO_WORKTREE,
             "--branch",
             "feature/x",
         ],
@@ -174,7 +179,7 @@ fn happy_path_reaches_integrated() {
             "--agent",
             "w1/claude-opus-5-5",
             "--worktree",
-            "/tmp/wt",
+            NO_WORKTREE,
             "--branch",
             "feature/x",
             "--json",
@@ -718,7 +723,7 @@ fn a_scripted_run_writes_the_document_and_the_views() {
             "--agent",
             "w1",
             "--worktree",
-            "/tmp/wt",
+            NO_WORKTREE,
             "--branch",
             "feature/x",
         ],
@@ -1282,7 +1287,7 @@ fn integrated_task(root: &Path, branch: &str) {
             "--agent",
             "w1",
             "--worktree",
-            "/tmp/wt",
+            NO_WORKTREE,
             "--branch",
             branch,
         ],
@@ -2048,7 +2053,7 @@ fn a_human_re_admits_a_dry_agent_and_the_run_may_use_it_again() {
         "--agent",
         "w1",
         "--worktree",
-        "/tmp/wt",
+        NO_WORKTREE,
         "--branch",
         "feature/x",
     ];
