@@ -946,6 +946,9 @@ fn prepare_space(
         Ok(prepared) => prepared,
         Err(err) => return SpaceNotice::Unavailable(err.to_string()),
     };
+    // The repository's own docs say how it releases: read once, shown on the
+    // board for one click, and never set by the coordinator.
+    shprd_server::flow::detect_once(repo);
     // The space holds the coordinator, which is an agent shprd starts: a chat
     // line or the news is typed into it and nothing else, so it is started here
     // (or found running again after a restart) and its pane recorded. A

@@ -195,7 +195,7 @@ impl Worker {
             data: None,
         };
         let mut pairs = launch_env(&base, Role::Worker, &ctx).as_pairs();
-        pairs.extend(self.build_cache_env(run, worktree));
+        pairs.extend(self.build_cache_env(run, worktree, "_int"));
         pairs
     }
 

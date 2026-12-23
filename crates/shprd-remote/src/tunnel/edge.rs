@@ -68,8 +68,8 @@ impl Provider {
     pub fn client_header(self) -> Option<ClientHeader> {
         match self {
             Self::Ngrok | Self::Tailscale => Some(ClientHeader::ForwardedFor),
-            Self::CloudflaredQuick | Self::CloudflaredNamed => Some(ClientHeader::CfConnectingIp),
-            Self::Tunnl => None,
+            Self::CloudflaredQuick => Some(ClientHeader::CfConnectingIp),
+            Self::Local | Self::Tunnl => None,
         }
     }
 }

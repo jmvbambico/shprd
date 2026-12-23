@@ -77,6 +77,8 @@ export * from "./PromptListDto";
 export * from "./PromptPutDto";
 export * from "./PromptStateDto";
 export * from "./PromptSummaryDto";
+export * from "./ReleaseFlowAnswerDto";
+export * from "./ReleaseFlowDto";
 export * from "./RemarkAnswerDto";
 export * from "./RemarkOfDto";
 export * from "./RepoDto";

@@ -8,6 +8,9 @@
 //! will run is printed when a tunnel starts.
 
 use super::child::{ChildTunnel, Discovery, Plan, READY_TIMEOUT};
+use std::net::IpAddr;
+
+use super::local::LocalTunnel;
 use super::parse;
 use super::process::find_program;
 use super::tailscale::TailscaleTunnel;
@@ -19,11 +22,6 @@ pub struct Options {
     /// tunnl.gg only: ask for the stable address (`stable@`), tied to the
     /// person's SSH key, instead of a new random one.
     pub stable: bool,
-    /// cloudflared-named only: the tunnel's name (`cloudflared tunnel create`).
-    pub cloudflared_name: String,
-    /// cloudflared-named only: the hostname routed to it
-    /// (`cloudflared tunnel route dns`).
-    pub cloudflared_host: String,
 }
 
 /// Something that can make a tunnel. The service uses [`SystemTunnels`]; a test
@@ -39,6 +37,7 @@ pub trait TunnelFactory: Send + Sync + std::fmt::Debug {
 pub struct SystemTunnels {
     path: String,
     ngrok_api: String,
+    local_ip: Option<IpAddr>,
 }
 
 impl SystemTunnels {
@@ -47,7 +46,15 @@ impl SystemTunnels {
         Self {
             path: path.into(),
             ngrok_api: "http://127.0.0.1:4040".to_owned(),
+            local_ip: None,
         }
+    }
+
+    /// The same, with the local provider listening on `ip` instead of the
+    /// machine's own network address: for a test with no network.
+    pub fn with_local_ip(mut self, ip: IpAddr) -> Self {
+        self.local_ip = Some(ip);
+        self
     }
 
     /// The same, asking an ngrok agent at `base` instead of `127.0.0.1:4040`:
@@ -64,6 +71,9 @@ impl TunnelFactory for SystemTunnels {
         provider: Provider,
         options: &Options,
     ) -> Result<Box<dyn Tunnel>, TunnelError> {
+        if provider == Provider::Local {
+            return Ok(Box::new(LocalTunnel::new(self.local_ip)));
+        }
         let program =
             find_program(provider.program(), &self.path).ok_or(TunnelError::NotInstalled {
                 program: provider.program(),
@@ -77,10 +87,10 @@ impl TunnelFactory for SystemTunnels {
             args,
             discovery,
             stable: options.stable,
-            name: options.cloudflared_name.clone(),
             timeout: READY_TIMEOUT,
         };
         Ok(match provider {
+            Provider::Local => Box::new(LocalTunnel::new(self.local_ip)),
             Provider::Tailscale => Box::new(TailscaleTunnel::new(program.clone())),
             Provider::CloudflaredQuick => Box::new(ChildTunnel::new(plan(
                 |_, port| {
@@ -94,29 +104,6 @@ impl TunnelFactory for SystemTunnels {
                 &["--version"],
                 Discovery::Line(parse::cloudflared_quick),
             ))),
-            Provider::CloudflaredNamed => {
-                let name = valid_name(&options.cloudflared_name)?;
-                let host = valid_host(&options.cloudflared_host)?;
-                let mut plan = plan(
-                    |plan, port| {
-                        vec![
-                            "tunnel".into(),
-                            "--no-autoupdate".into(),
-                            "run".into(),
-                            "--url".into(),
-                            format!("http://127.0.0.1:{port}"),
-                            plan.name.clone(),
-                        ]
-                    },
-                    &["--version"],
-                    Discovery::Ready {
-                        url: format!("https://{host}"),
-                        ready: parse::cloudflared_registered,
-                    },
-                );
-                plan.name = name;
-                Box::new(ChildTunnel::new(plan))
-            }
             Provider::Ngrok => Box::new(ChildTunnel::new(plan(
                 |_, port| {
                     vec![
@@ -164,45 +151,6 @@ impl TunnelFactory for SystemTunnels {
     }
 }
 
-/// A tunnel name `cloudflared` will take: letters, digits, `.`, `_` and `-`, not
-/// starting with `-` (it would be read as a flag).
-fn valid_name(name: &str) -> Result<String, TunnelError> {
-    let name = name.trim();
-    let ok = !name.is_empty()
-        && name.len() <= 64
-        && !name.starts_with('-')
-        && name
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'));
-    if ok {
-        Ok(name.to_owned())
-    } else {
-        Err(TunnelError::Config(
-            "cloudflared-named needs the tunnel's name: `shprd settings set \
-             web.cloudflared_name <name>`"
-                .to_owned(),
-        ))
-    }
-}
-
-/// A hostname the named tunnel is routed to: a plain DNS name with a dot, and no
-/// port, path or credentials.
-fn valid_host(host: &str) -> Result<String, TunnelError> {
-    let host = host.trim().to_ascii_lowercase();
-    let ok = host.contains('.')
-        && !host.contains(':')
-        && parse::authority_of(&format!("https://{host}")).as_deref() == Some(host.as_str());
-    if ok {
-        Ok(host)
-    } else {
-        Err(TunnelError::Config(
-            "cloudflared-named needs the hostname routed to the tunnel: `shprd settings set \
-             web.cloudflared_host <host>`"
-                .to_owned(),
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -232,17 +180,17 @@ mod tests {
     fn a_missing_program_is_not_installed_and_nothing_is_fetched() {
         let empty = bin_dir(&[]);
         for provider in crate::tunnel::PROVIDERS {
-            let err = make(
+            let made = make(
                 &empty.path().display().to_string(),
                 provider,
-                &Options {
-                    cloudflared_name: "n".into(),
-                    cloudflared_host: "h.example.org".into(),
-                    ..Options::default()
-                },
-            )
-            .err()
-            .unwrap();
+                &Options::default(),
+            );
+            if provider == Provider::Local {
+                // The default needs nothing installed.
+                assert_eq!(made.unwrap().provider(), Provider::Local);
+                continue;
+            }
+            let err = made.err().unwrap();
             assert!(matches!(err, TunnelError::NotInstalled { .. }), "{err}");
             assert!(err.to_string().contains("never downloads"));
         }
@@ -252,51 +200,10 @@ mod tests {
     fn each_provider_is_built_from_its_own_program() {
         let dir = bin_dir(&["tailscale", "cloudflared", "ngrok", "ssh"]);
         let path = dir.path().display().to_string();
-        let named = Options {
-            cloudflared_name: "shprd".into(),
-            cloudflared_host: "shprd.example.org".into(),
-            ..Options::default()
-        };
         for provider in crate::tunnel::PROVIDERS {
-            let tunnel = make(&path, provider, &named).unwrap();
+            let tunnel = make(&path, provider, &Options::default()).unwrap();
             assert_eq!(tunnel.provider(), provider);
-            assert_eq!(tunnel.public_internet(), provider != Provider::Tailscale);
-        }
-    }
-
-    #[test]
-    fn a_named_tunnel_needs_a_name_and_a_plain_host() {
-        let dir = bin_dir(&["cloudflared"]);
-        let path = dir.path().display().to_string();
-        let build = |name: &str, host: &str| {
-            make(
-                &path,
-                Provider::CloudflaredNamed,
-                &Options {
-                    cloudflared_name: name.into(),
-                    cloudflared_host: host.into(),
-                    ..Options::default()
-                },
-            )
-            .err()
-            .map(|err| err.to_string())
-        };
-        assert_eq!(build("shprd", "shprd.example.org"), None);
-        for (name, host) in [
-            ("", "shprd.example.org"),
-            ("-flag", "shprd.example.org"),
-            ("has space", "shprd.example.org"),
-            ("shprd", ""),
-            ("shprd", "nodot"),
-            ("shprd", "host.example.org:8080"),
-            ("shprd", "https://host.example.org"),
-            ("shprd", "user@host.example.org"),
-        ] {
-            let said = build(name, host).unwrap_or_default();
-            assert!(
-                said.contains("web.cloudflared_"),
-                "{name:?} {host:?}: {said}"
-            );
+            assert_eq!(tunnel.needs_password(), provider != Provider::Tailscale);
         }
     }
 }

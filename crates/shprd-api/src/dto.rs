@@ -1079,6 +1079,12 @@ pub struct SnapshotDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "export-ts", ts(optional))]
     pub integration_pr: Option<IntegrationPrDto>,
+    /// The release flow the engine read from the repository's own docs when the
+    /// space was made, that differs from the settings and waits for one click:
+    /// Confirm writes it for this repository, Dismiss keeps the settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub release_flow: Option<ReleaseFlowDto>,
     /// The spaces the sidebar's tree draws: one per repository this service
     /// serves.
     #[serde(default)]
@@ -1091,6 +1097,38 @@ pub struct SnapshotDto {
     /// role shows this word.
     #[serde(default)]
     pub role_titles: std::collections::BTreeMap<String, String>,
+}
+
+/// A release flow read from a repository's docs, waiting for the person's word.
+///
+/// Only the parts that differ from the settings in force are set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ReleaseFlowDto.ts"))]
+pub struct ReleaseFlowDto {
+    /// The doc it was read from, e.g. `CONTRIBUTING.md`.
+    pub source: String,
+    /// The branch work lands on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub target: Option<String>,
+    /// How a release branch syncs to it: `merge`, `rebase` or `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub sync: Option<String>,
+    /// The checks that gate a release.
+    #[serde(default)]
+    pub checks: Vec<String>,
+}
+
+/// The body of `POST /api/release-flow`: the person's answer to the card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ReleaseFlowAnswerDto.ts"))]
+pub struct ReleaseFlowAnswerDto {
+    /// `confirm` writes the detected flow for this repository; `dismiss` keeps
+    /// the settings as they are. Either way the card goes.
+    pub answer: String,
 }
 
 /// How an open run can be ended, as the board's run controls draw it.
@@ -1420,10 +1458,10 @@ pub struct NewTaskDto {
     /// Tasks that must be integrated first.
     #[serde(default)]
     pub deps: Vec<String>,
-    /// Add the task and start it. Left out, or `false`, the task is only
-    /// queued: nothing starts it until a person presses Start on its row. The
-    /// board's add form sends `true` for Add and start, its default.
-    #[serde(default)]
+    /// Add the task and start it. Left out it is `true`, as `shprd agent task
+    /// add` does without `--queue`; `false` only queues it, and nothing starts
+    /// it until a person presses Start on its row.
+    #[serde(default = "yes")]
     pub start: bool,
     /// What the task is for. Left out it is a code task; `research` and `chat`
     /// change no code, run no checks, are not reviewed and land nothing.
@@ -2854,6 +2892,8 @@ pub fn exports(cfg: &ts_rs::Config) -> Result<Vec<(String, String)>, ts_rs::Expo
         one::<SeverityDto>(cfg)?,
         one::<RunDto>(cfg)?,
         one::<RunEndDto>(cfg)?,
+        one::<ReleaseFlowDto>(cfg)?,
+        one::<ReleaseFlowAnswerDto>(cfg)?,
         one::<LeftTaskDto>(cfg)?,
         one::<FailedStepDto>(cfg)?,
         one::<LastTickDto>(cfg)?,

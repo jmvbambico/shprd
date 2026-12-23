@@ -80,6 +80,7 @@ pub fn snapshot(state: &RunState, now_ms: u64) -> SnapshotDto {
         paused: state.paused,
         run_end: run_end(state),
         integration_pr: integration_pr(state),
+        release_flow: None,
         spaces: Vec::new(),
         live_agents: Vec::new(),
         role_titles: Default::default(),

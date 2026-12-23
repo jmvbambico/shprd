@@ -206,7 +206,7 @@ impl TunnelManager {
         }
         // Fail closed before anything is looked for or spawned. The refusal is
         // recorded, so the remote box can show why there is no tunnel.
-        if request.provider.public_internet() {
+        if request.provider.needs_password() {
             inner
                 .require_password()
                 .inspect_err(|err| inner.record_off(Some(err.to_string())))?;
@@ -217,7 +217,7 @@ impl TunnelManager {
             .inspect_err(|err| inner.record_off(Some(err.to_string())))?;
         // The tunnel's own claim is checked too: a provider that says it is
         // public is held to the rule whatever the table above said about it.
-        if tunnel.public_internet() {
+        if tunnel.needs_password() {
             inner
                 .require_password()
                 .inspect_err(|err| inner.record_off(Some(err.to_string())))?;
@@ -243,7 +243,7 @@ impl TunnelManager {
 
         // The password may have been cleared while the tunnel came up; a public
         // address with no password behind it must not survive that.
-        if endpoint.public_internet
+        if (endpoint.public_internet || request.provider.needs_password())
             && let Err(err) = inner.require_password()
         {
             let _ = tunnel.stop().await;
@@ -353,13 +353,15 @@ impl Inner {
         match self.password.is_set() {
             Ok(true) => Ok(()),
             Ok(false) => Err(TunnelError::NeedsPassword(
-                "this tunnel is on the public internet, and no login password is set: \
-                 run `shprd web password set` first (there is no way around this)"
+                "this address can be reached by others (the whole internet, or everyone on \
+                 your network), and no login password is set: run `shprd web password set` \
+                 first (there is no way around this)"
                     .to_owned(),
             )),
             Err(_) => Err(TunnelError::NeedsPassword(
-                "this tunnel is on the public internet, and the login password could not be \
-                 read, which counts as none: run `shprd web password set` to set it again"
+                "this address can be reached by others (the whole internet, or everyone on \
+                 your network), and the login password could not be read, which counts as \
+                 none: run `shprd web password set` to set it again"
                     .to_owned(),
             )),
         }
@@ -673,11 +675,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_public_tunnel_does_not_start_without_a_password() {
+    async fn a_tunnel_others_can_reach_does_not_start_without_a_password() {
         let rig = rig();
         for provider in [
             Provider::CloudflaredQuick,
-            Provider::CloudflaredNamed,
+            Provider::Local,
             Provider::Ngrok,
             Provider::Tunnl,
         ] {
