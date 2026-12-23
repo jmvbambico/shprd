@@ -7778,10 +7778,10 @@ project_dirs = []
         );
     }
 
-    /// A worker starts with its build tools pointed at the run's shared cache,
-    /// and not at all when the setting is `off`.
+    /// A worker starts with its build tools pointed at a folder of its own
+    /// task, and not at all when the setting is `off`.
     #[test]
-    fn spawn_points_the_workers_build_cache_at_the_runs_shared_folder() {
+    fn spawn_points_the_workers_build_cache_at_the_tasks_own_folder() {
         let started_with = |setting: &str| {
             let scratch = Scratch::new();
             let ctx = scratch.ctx();
@@ -7803,6 +7803,7 @@ project_dirs = []
                 .join(&env.repo_name)
                 .join(".build-cache")
                 .join("t1")
+                .join("task-T1")
                 .join("gocache");
             (pairs, shared)
         };
