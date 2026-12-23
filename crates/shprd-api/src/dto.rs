@@ -1125,6 +1125,29 @@ pub struct IntegrationPrDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "export-ts", ts(optional))]
     pub head: Option<String>,
+    /// What went into it, for the summary the person approves from.
+    #[serde(default)]
+    pub summary: IntegrationSummaryDto,
+}
+
+/// What an integration pull request carries, as its row summarises it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "IntegrationSummaryDto.ts"))]
+pub struct IntegrationSummaryDto {
+    /// The tasks that landed on the integration branch.
+    #[serde(default)]
+    pub tasks: Vec<String>,
+    /// How many of those tasks had their work reviewed before it landed.
+    #[serde(default)]
+    pub reviewed: u32,
+    /// How many rules a person overrode across the landed tasks.
+    #[serde(default)]
+    pub overrides: u32,
+    /// True when the forge says the pull request is clean and its checks pass
+    /// at the head named in `head`.
+    #[serde(default)]
+    pub checks_passed: bool,
 }
 
 /// One space of the sidebar's tree: a repository.
@@ -1767,6 +1790,18 @@ pub enum Action {
     /// the tasks named. The click is the person's confirm.
     #[serde(rename = "run.close")]
     RunClose {},
+    /// Approve and merge the run's integration pull request from the board: an
+    /// approving review with the person's own forge sign-in when the forge
+    /// allows one (it does not for a pull request that sign-in opened, which
+    /// then merges without a review), then the merge, only once the pull
+    /// request is clean and green at `head`, the commit the person saw. Never
+    /// available to an agent: no verb, and the HTTP door needs the person's proof.
+    #[serde(rename = "run.approve_pr")]
+    RunApprovePr {
+        /// The head commit the card was checked at; the merge is refused if the
+        /// pull request has moved since.
+        head: String,
+    },
     /// End the run keeping the branches of its unfinished tasks, as `shprd run
     /// end` does. `tasks` are the tasks the person saw named in the confirm: if
     /// the run's unfinished work has changed since, it is refused and nothing
@@ -1829,6 +1864,8 @@ impl Action {
         "run_close",
         "run.end",
         "run_end",
+        "run.approve_pr",
+        "run_approve_pr",
         "run.pause",
         "run_pause",
         "run.resume",
@@ -1852,6 +1889,7 @@ impl Action {
                 | Self::RunStart { .. }
                 | Self::RunClose { .. }
                 | Self::RunEnd { .. }
+                | Self::RunApprovePr { .. }
                 | Self::TaskDrop { .. }
                 | Self::TaskDropMany { .. }
                 | Self::TaskAccept { .. }
@@ -1887,6 +1925,7 @@ impl Action {
             Self::RunStart { .. } => "run.start",
             Self::RunClose { .. } => "run.close",
             Self::RunEnd { .. } => "run.end",
+            Self::RunApprovePr { .. } => "run.approve_pr",
             Self::RunPause { .. } => "run.pause",
             Self::RunResume { .. } => "run.resume",
         }
@@ -1919,6 +1958,7 @@ impl Action {
                 "run_start" => Some("run.start"),
                 "run_close" => Some("run.close"),
                 "run_end" => Some("run.end"),
+                "run_approve_pr" => Some("run.approve_pr"),
                 "run_pause" => Some("run.pause"),
                 "run_resume" => Some("run.resume"),
                 _ => None,
@@ -2837,6 +2877,7 @@ pub fn exports(cfg: &ts_rs::Config) -> Result<Vec<(String, String)>, ts_rs::Expo
         one::<AgentTabDto>(cfg)?,
         one::<SpaceDto>(cfg)?,
         one::<IntegrationPrDto>(cfg)?,
+        one::<IntegrationSummaryDto>(cfg)?,
         one::<LiveAgentDto>(cfg)?,
         one::<LiveSpaceDto>(cfg)?,
         one::<LiveTaskDto>(cfg)?,

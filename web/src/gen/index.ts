@@ -48,6 +48,7 @@ export * from "./GateDto";
 export * from "./GraphDto";
 export * from "./HealthDto";
 export * from "./IntegrationPrDto";
+export * from "./IntegrationSummaryDto";
 export * from "./LastTickDto";
 export * from "./LeftTaskDto";
 export * from "./LiveAgentDto";

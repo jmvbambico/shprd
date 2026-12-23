@@ -1061,3 +1061,38 @@ async fn a_stale_session_cannot_answer_upload_stop_or_attach() {
         }
     }
 }
+
+#[tokio::test]
+async fn the_token_alone_cannot_approve_and_merge_the_integration_pull_request() {
+    // An agent holds the bearer token and nothing else: Approve & merge is refused
+    // whether or not a password is set, and the same with a wrong password.
+    for fixture in [Fixture::new(), Fixture::new().with_password()] {
+        let body = json!({"kind": "run.approve_pr", "head": "abc1234"});
+        let bare = fixture
+            .send(
+                Call::post("/api/action", body.clone())
+                    .with_token(&fixture.token)
+                    .with_origin(ORIGIN)
+                    .with_write_header(),
+            )
+            .await;
+        assert_eq!(bare.status, StatusCode::UNAUTHORIZED, "{:?}", bare.body);
+        let wrong = fixture
+            .send(
+                Call::post("/api/action", body)
+                    .with_token(&fixture.token)
+                    .with_password_header("not the password")
+                    .with_origin(ORIGIN)
+                    .with_write_header(),
+            )
+            .await;
+        assert_eq!(wrong.status, StatusCode::UNAUTHORIZED, "{:?}", wrong.body);
+    }
+}
+
+#[test]
+fn approve_and_merge_is_a_destructive_action() {
+    let action = shprd_server::dto::Action::RunApprovePr { head: "abc".into() };
+    assert!(action.is_destructive(), "a session needs a fresh password");
+    assert_eq!(action.kind(), "run.approve_pr");
+}

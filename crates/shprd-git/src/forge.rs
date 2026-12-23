@@ -78,6 +78,16 @@ pub struct ChecksDetail {
     pub conflicting: bool,
 }
 
+/// What asking the forge to record an approving review came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Approval {
+    /// The forge recorded the approving review.
+    Approved,
+    /// The forge refused because the signed-in account opened the pull request:
+    /// nobody can approve their own pull request, so no review was recorded.
+    OwnPullRequest,
+}
+
 /// The head commits of merged pull requests, by head branch name. A branch can
 /// have had several pull requests, so each name holds every merged head.
 pub type MergedHeads = BTreeMap<String, BTreeSet<String>>;
@@ -230,6 +240,22 @@ pub trait Forge {
     ///
     /// Fails when the forge refuses to merge it.
     fn merge(&self, number: u64, head_sha: &str) -> Result<(), ForgeError>;
+
+    /// Posts an approving review on pull request `number` as the signed-in
+    /// account. A pull request that account opened cannot be approved by it:
+    /// that is [`Approval::OwnPullRequest`], not an error, so a caller can go on
+    /// to merge without a review.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge refuses for any other reason, or cannot approve.
+    fn approve(&self, number: u64) -> Result<Approval, ForgeError> {
+        Err(ForgeError::Failed {
+            args: vec!["pr".to_string(), "review".to_string(), number.to_string()],
+            code: None,
+            stderr: String::from("this forge cannot approve a pull request"),
+        })
+    }
 
     /// Whether pull request `number` merges cleanly into its base right now:
     /// `Some(false)` when the forge says it conflicts, `None` when it cannot
@@ -957,6 +983,24 @@ impl Forge for GhForge {
         self.run(&args).map(|_| ())
     }
 
+    fn approve(&self, number: u64) -> Result<Approval, ForgeError> {
+        let args = vec![
+            "pr".to_string(),
+            "review".to_string(),
+            number.to_string(),
+            "--approve".to_string(),
+        ];
+        match self.run(&args) {
+            Ok(_) => Ok(Approval::Approved),
+            Err(ForgeError::Failed { stderr, .. })
+                if stderr.to_lowercase().contains("own pull request") =>
+            {
+                Ok(Approval::OwnPullRequest)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     fn mergeable(&self, number: u64) -> Result<Option<bool>, ForgeError> {
         let args = vec![
             "pr".to_string(),
@@ -1112,6 +1156,8 @@ struct FakeState {
     merged: MergedHeads,
     /// True when `merged_heads` must fail, standing in for a forge that is down.
     merged_fails: bool,
+    /// What `approve` answers with: `None` means the forge refuses.
+    approval: Option<Approval>,
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -1134,6 +1180,7 @@ impl Default for FakeState {
             invalidated: Vec::new(),
             merged: MergedHeads::new(),
             merged_fails: false,
+            approval: Some(Approval::Approved),
         }
     }
 }
@@ -1146,6 +1193,11 @@ impl FakeForge {
             state: RefCell::new(FakeState::default()),
             journal: None,
         }
+    }
+
+    /// Scripts what `approve` answers with; `None` makes the forge refuse.
+    pub fn set_approval(&self, approval: Option<Approval>) {
+        self.state.borrow_mut().approval = approval;
     }
 
     /// A forge scripted by the JSON file at `path`, journalling beside it.
@@ -1510,6 +1562,16 @@ impl Forge for FakeForge {
         Ok(())
     }
 
+    fn approve(&self, number: u64) -> Result<Approval, ForgeError> {
+        self.record(format!("approve {number}"));
+        let approval = self.state.borrow().approval;
+        approval.ok_or_else(|| ForgeError::Failed {
+            args: vec!["pr".to_string(), "review".to_string(), number.to_string()],
+            code: Some(1),
+            stderr: "the forge refused the review".to_string(),
+        })
+    }
+
     fn merge(&self, number: u64, head_sha: &str) -> Result<(), ForgeError> {
         self.record(format!("merge {number} {head_sha}"));
         let mut state = self.state.borrow_mut();
@@ -1588,6 +1650,7 @@ mod tests {
                   create) echo 'https://example.invalid/pull/8' ;;\n\
                   view) cat \"$dir/view.json\" ;;\n\
                   checks) cat \"$dir/checks.txt\" 2>/dev/null; cat \"$dir/checks_err\" >&2 2>/dev/null; exit \"$(cat \"$dir/checks_exit\")\" ;;\n\
+                  review) if [ -f \"$dir/own\" ]; then echo 'GraphQL: Can not approve your own pull request' >&2; exit 1; fi; if [ -f \"$dir/deny\" ]; then echo 'HTTP 403: Resource not accessible' >&2; exit 1; fi; exit 0 ;;\n\
                   edit|merge) exit 0 ;;\n\
                   *) echo 'unknown verb' >&2; exit 3 ;;\n\
                 esac\n";
@@ -2072,6 +2135,27 @@ mod tests {
             calls.contains("pr merge 7 --squash --match-head-commit abc1234"),
             "{calls}"
         );
+    }
+
+    #[test]
+    fn approve_posts_a_review_and_reads_an_own_pull_request_as_such() {
+        let script = Script::new("0");
+        let forge = match script.forge() {
+            Ok(forge) => forge,
+            Err(err) => panic!("forge: {err}"),
+        };
+        assert!(matches!(forge.approve(7), Ok(Approval::Approved)));
+        assert!(script.calls().contains("pr review 7 --approve"));
+        script.write("own", "");
+        assert!(
+            matches!(forge.approve(7), Ok(Approval::OwnPullRequest)),
+            "an own pull request is not an error"
+        );
+        if let Err(err) = std::fs::remove_file(script.dir.join("own")) {
+            panic!("rm: {err}");
+        }
+        script.write("deny", "");
+        assert!(forge.approve(7).is_err(), "any other refusal is an error");
     }
 
     #[test]

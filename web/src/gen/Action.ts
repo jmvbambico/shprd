@@ -127,7 +127,12 @@ reason: string, } | { "kind": "run.sync", } | { "kind": "run.start",
 /**
  * The run id to use; left out, the service proposes `r<seconds>`.
  */
-run_id?: string, } | { "kind": "run.close", } | { "kind": "run.end", 
+run_id?: string, } | { "kind": "run.close", } | { "kind": "run.approve_pr", 
+/**
+ * The head commit the card was checked at; the merge is refused if the
+ * pull request has moved since.
+ */
+head: string, } | { "kind": "run.end", 
 /**
  * The tasks the confirm named as left behind.
  */

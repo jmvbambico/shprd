@@ -169,6 +169,7 @@ pub(crate) fn run(ctx: &Context<'_>, action: Action) -> Result<ActionReply, ApiR
         Action::RunStart { run_id } => start_run(ctx, run_id),
         Action::RunClose {} => close_run(ctx),
         Action::RunEnd { tasks } => end_run(ctx, tasks),
+        Action::RunApprovePr { head } => approve_pr(ctx, &head),
         Action::RunPause {} => commit(ctx, EventKind::RunPaused),
         Action::RunResume {} => commit(ctx, EventKind::RunResumed),
         Action::RunSync {} => {
@@ -211,6 +212,36 @@ fn close_run(ctx: &Context<'_>) -> Result<ActionReply, ApiReject> {
         return Err(ApiReject::refused("there is no open run to close"));
     }
     run_a_verb(ctx, "run close")?;
+    ended_reply(ctx)
+}
+
+/// Approves and merges the run's integration pull request, as the person.
+///
+/// It is the person's alone: the action is destructive (a session needs a fresh
+/// password) and over the bearer token carries the person's proof, there is no
+/// verb for it, and the forge call runs as the person's own sign-in. What the
+/// forge allows decides the rest, see [`crate::approve`].
+fn approve_pr(ctx: &Context<'_>, head: &str) -> Result<ActionReply, ApiReject> {
+    let (state, _) = ledger::load(ctx.repo).map_err(read_error)?;
+    let pr = snapshot::integration_pr(&state)
+        .ok_or_else(|| ApiReject::refused("the run has no integration pull request to approve"))?;
+    let release = crate::release::settings(ctx.home, ctx.repo);
+    let base = if release.target.is_empty() {
+        pr.base
+    } else {
+        release.target.clone()
+    };
+    let gh_user = ctx
+        .home
+        .and_then(|home| shprd_core::settings::Loaded::read(home, Some(ctx.repo)).ok())
+        .map(|loaded| loaded.resolve(None).tasks().gh_user)
+        .unwrap_or_default();
+    let forge = shprd_git::forge_cache::CachingForge::new(
+        shprd_git::forge::GhForge::new(ctx.repo).with_user(&gh_user),
+        shprd_git::forge_cache::shared_cache(ctx.repo),
+    );
+    crate::approve::approve_and_merge(&forge, &base, &pr.branch, head, &release)
+        .map_err(ApiReject::refused)?;
     ended_reply(ctx)
 }
 

@@ -45,6 +45,7 @@ import {
   taskIds,
   forYou,
   integrationUrl,
+  APPROVE_NOTE,
 } from "./lib/board.js";
 import { MENU, menuHeight, tasksMenu } from "./lib/menu.js";
 import { needsUserKey } from "./lib/userkey.js";
@@ -105,6 +106,7 @@ export default class Tasks extends View {
     // "close" or "end" while the person's confirm to end the run is open.
     this.endingRun = null;
     this.endBusy = false;
+    this.approveBusy = false;
     this.startProposal = null;
     this.startBusy = false;
     this.clearBusy = false;
@@ -633,6 +635,63 @@ export default class Tasks extends View {
       this.pausing = false;
       this.cx.notify();
     }
+  }
+
+  /**
+   * Approve & merge on the integration pull request's row (`run.approve_pr`, sent
+   * with the user key: the press is the person's). It names the head the row was
+   * checked at, so the service refuses a pull request that moved since.
+   */
+  async approvePr(task) {
+    const head = task?.approve_head ?? "";
+    if (this.approveBusy || head === "") return;
+    if (!(this.client || (await ensureClient(this)))) {
+      this.actionError = downNotice();
+      this.cx.notify();
+      return;
+    }
+    this.approveBusy = true;
+    this.actionError = null;
+    this.cx.notify();
+    try {
+      await this.client.action({ kind: "run.approve_pr", head });
+      await this.refresh();
+    } catch (error) {
+      this.actionError = `Approve & merge: ${reason(error)}`;
+    } finally {
+      this.approveBusy = false;
+      this.cx.notify();
+    }
+  }
+
+  /** The pull request row's pills: Approve & merge (once checked) and Open on GitHub. */
+  prActs(t, task) {
+    const pill = (id, label, enabled, go) =>
+      h_flex()
+        .id(`task-${task.id}-${id}`)
+        .h(H.xs)
+        .flex_none()
+        .px(8)
+        .items_center()
+        .rounded(RADIUS.control)
+        .border_1()
+        .border_color(t.input)
+        .text_size(TEXT.label)
+        .text_color(t.foreground)
+        .when(enabled, (e) => e.cursor_pointer().hover((style) => style.bg(t.hover)))
+        .when(!enabled, (e) => e.opacity(0.4))
+        .child(label)
+        .on_click((_event, cx) => {
+          cx?.stop_propagation?.();
+          if (enabled) go();
+        });
+    const url = integrationUrl(task);
+    return [
+      ...((task.approve_head ?? "") !== ""
+        ? [pill("approve", this.approveBusy ? "Merging…" : "Approve & merge", !this.approveBusy, () => this.approvePr(task))]
+        : []),
+      ...(url !== null ? [pill("github", "Open on GitHub", true, () => this.cx.open_url(url))] : []),
+    ];
   }
 
   /**
@@ -1509,6 +1568,11 @@ export default class Tasks extends View {
           .child(div().font_family("JetBrains Mono").text_color(t.dim).child(ref(task.id)))
           .child(div().min_w(0).truncate().child(secondLine(task))),
       )
+      .children(
+        task.synthetic === "integration_pr" && (task.approve_head ?? "") !== ""
+          ? [div().text_size(TEXT.label).text_color(t.dim).truncate().child(APPROVE_NOTE)]
+          : [],
+      )
       // A review that spent its rounds lists the findings still standing (SHP-50).
       .children(
         task.accept_anyway === true
@@ -1554,6 +1618,8 @@ export default class Tasks extends View {
       .when(acts.length > 0, (el) =>
         el.child(this.act(t, task, acts[0])),
       )
+      // The integration pull request: Approve & merge, and Open on GitHub as the other way.
+      .children(task.synthetic === "integration_pr" ? this.prActs(t, task) : [])
       // The coordinator's question: one pill per choice, answered where it is read.
       .children(
         task.synthetic === "coordinator_question" && task.question.answerable

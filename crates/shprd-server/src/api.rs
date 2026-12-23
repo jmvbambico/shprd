@@ -1606,6 +1606,7 @@ async fn action(
             | Action::RunStart { .. }
             | Action::RunClose { .. }
             | Action::RunEnd { .. }
+            | Action::RunApprovePr { .. }
     ) && matches!(door, shprd_remote::Door::Token)
     {
         login::require_person(&state, &headers).await?;

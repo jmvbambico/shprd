@@ -488,6 +488,10 @@ impl<F: Forge> Forge for CachingForge<F> {
         )
     }
 
+    fn approve(&self, number: u64) -> Result<crate::forge::Approval, ForgeError> {
+        self.write(|this| this.forget(number), || self.inner.approve(number))
+    }
+
     fn mergeable(&self, number: u64) -> Result<Option<bool>, ForgeError> {
         let head = self.known_head(number);
         self.read(

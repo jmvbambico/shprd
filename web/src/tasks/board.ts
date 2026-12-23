@@ -61,6 +61,25 @@ export function ref(id: string | null | undefined, max = 14): string {
 }
 
 /** Whether a search names the integration pull-request row (its words, base or branch). */
+/** What the pull request carries, as one line: tasks landed, reviews, overrides, checks. */
+export function prSummary(pr: IntegrationPrDto): string {
+  const sum = pr.summary;
+  const n = pr.landed;
+  const parts = [`${n} ${n === 1 ? "task" : "tasks"} landed on ${pr.branch}`];
+  if (sum) {
+    parts.push(`${sum.reviewed} of ${sum.tasks.length} reviewed`);
+    parts.push(sum.overrides === 0 ? "no overrides" : `${sum.overrides} ${sum.overrides === 1 ? "override" : "overrides"}`);
+    parts.push(sum.checks_passed && pr.head ? `checks passed at ${pr.head.slice(0, 7)}` : "checks not confirmed");
+  } else if (pr.head) {
+    parts.push(`checked at ${pr.head.slice(0, 7)}`);
+  }
+  return parts.join(" · ");
+}
+
+/** Said under Approve & merge: what happens on a pull request the person opened themselves. */
+export const APPROVE_NOTE =
+  "Approves with your GitHub sign-in, then merges. If you opened this pull request yourself, GitHub allows no review, so it merges without one.";
+
 export function prFound(pr: IntegrationPrDto, query: string): boolean {
   return matches(query, "Review the pull request into", pr.base, pr.branch);
 }
