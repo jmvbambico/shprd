@@ -1061,6 +1061,7 @@ impl RunState {
                 if matches!(event.actor, Actor::Agent { .. })
                     && *ask_kind != AskKind::Permission
                     && !chat
+                    && !crate::ask::is_engine_card(ask)
                 {
                     Arc::make_mut(&mut self.coordinator_asks).insert((task.clone(), ask.clone()));
                 }
