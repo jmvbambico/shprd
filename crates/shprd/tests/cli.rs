@@ -101,6 +101,14 @@ fn add_task(root: &Path, id: &str, scope: &str) {
     );
 }
 
+/// A worktree path that does not exist, private to this test's repo. The tests
+/// that record an attempt need a path, not a folder: a fixed `/tmp/wt` would be
+/// a real folder on a machine that has one, and the hand-in checks would then
+/// read it instead of the fixture.
+fn unmade_worktree(root: &Path) -> String {
+    root.join("unmade-worktree").display().to_string()
+}
+
 /// Spawns an attempt for `id`.
 fn spawn(root: &Path, id: &str) {
     ok(
@@ -116,7 +124,7 @@ fn spawn(root: &Path, id: &str) {
             "--agent",
             "w1",
             "--worktree",
-            "/tmp/wt",
+            unmade_worktree(root).as_str(),
             "--branch",
             "feature/x",
         ],
@@ -174,7 +182,7 @@ fn happy_path_reaches_integrated() {
             "--agent",
             "w1/claude-opus-5-5",
             "--worktree",
-            "/tmp/wt",
+            unmade_worktree(root).as_str(),
             "--branch",
             "feature/x",
             "--json",
@@ -433,7 +441,7 @@ fn overlapping_scopes_start_side_by_side_and_add_warns() {
             "--agent",
             "w2",
             "--worktree",
-            "/tmp/wt2",
+            unmade_worktree(root).as_str(),
             "--branch",
             "feature/y",
         ],
@@ -718,7 +726,7 @@ fn a_scripted_run_writes_the_document_and_the_views() {
             "--agent",
             "w1",
             "--worktree",
-            "/tmp/wt",
+            unmade_worktree(root).as_str(),
             "--branch",
             "feature/x",
         ],
@@ -1282,7 +1290,7 @@ fn integrated_task(root: &Path, branch: &str) {
             "--agent",
             "w1",
             "--worktree",
-            "/tmp/wt",
+            unmade_worktree(root).as_str(),
             "--branch",
             branch,
         ],
@@ -2037,6 +2045,7 @@ fn a_human_re_admits_a_dry_agent_and_the_run_may_use_it_again() {
     mark_dry(root, "w1");
 
     // The dry mark holds the run back, and the status says how to lift it.
+    let worktree = unmade_worktree(root);
     let spawn = [
         "agent",
         "spawn",
@@ -2048,7 +2057,7 @@ fn a_human_re_admits_a_dry_agent_and_the_run_may_use_it_again() {
         "--agent",
         "w1",
         "--worktree",
-        "/tmp/wt",
+        worktree.as_str(),
         "--branch",
         "feature/x",
     ];
