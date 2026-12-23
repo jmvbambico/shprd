@@ -1791,8 +1791,10 @@ fn abandoning_refuses_without_a_terminal_and_logs_nothing() {
     );
     let message = String::from_utf8_lossy(&output.stderr).to_string();
     assert!(message.contains("needs_person.confirm"), "{message}");
+    // Only the refusal line: a host warning before it may carry backticks.
+    let refusal = refusal_line(&message);
     assert!(
-        !message.contains('`') && !message.contains("shprd "),
+        !refusal.contains('`') && !refusal.contains("shprd "),
         "the refusal hands over no command: {message}"
     );
     assert_eq!(last_event(root), before, "nothing was logged");
@@ -2560,8 +2562,9 @@ fn every_human_verb_reads_the_actor_the_same_way() {
         assert_eq!(output.status.code(), Some(2), "{verb}: {stderr}");
         assert!(stderr.contains("needs_person."), "{verb}: {stderr}");
         // No shell command and no key path reach an agent.
+        let refusal = refusal_line(&stderr);
         assert!(
-            !stderr.contains('`') && !stderr.contains("user.key"),
+            !refusal.contains('`') && !refusal.contains("user.key"),
             "{verb}: {stderr}"
         );
         // SHP-15: a refusal names what the agent does next, never a command
@@ -3292,4 +3295,13 @@ fn research_and_chat_cannot_be_asked_together() {
         ],
     );
     assert!(!output.status.success());
+}
+
+/// The refusal line of a stderr: the one that carries the `needs_person.` code,
+/// so a host warning printed before it cannot trip a check on the refusal.
+fn refusal_line(stderr: &str) -> &str {
+    stderr
+        .lines()
+        .find(|line| line.contains("needs_person."))
+        .unwrap_or(stderr)
 }
