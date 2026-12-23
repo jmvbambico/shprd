@@ -712,8 +712,8 @@ fn decided(state: &RunState, abandoned: &[TaskId], answer: bool) -> Result<(), C
     }
     Err(CliError::Invalid(anyhow!(
         "not abandoned: run {} is still in flight, so nothing was logged and no tab was \
-         closed\nkept: {}\nthe run is as it was: end it with `shprd run finish --abandon` \
-         when you mean it",
+         closed\nkept: {}\nthe run is as it was: ending it anyway is the run strip's \
+         button on the board, when the person means it",
         run_id(state),
         left_list(state, abandoned)
     )))
@@ -805,8 +805,9 @@ const FINISH_VERB: &str = "shprd run finish --abandon";
 /// What a human can do instead of ending a run with work still in it.
 ///
 /// The escape hatch says what it keeps: the branches their work sits on.
-const RESTART_ADVICE: &str = "to end the run anyway and keep the branches, run \
-     `shprd run finish --abandon`";
+const RESTART_ADVICE: &str = "finish or drop the unfinished tasks (`shprd agent propose drop \
+     <task> --reason \"<why>\"` raises a Confirm card on the board), or tell the person in one \
+     line that ending the run anyway, keeping the branches, is the run strip's button on the board";
 
 /// One line per unfinished task, naming the task and where it sits.
 fn unfinished_lines(state: &RunState, unfinished: &[TaskId]) -> String {
@@ -1433,7 +1434,7 @@ mod tests {
         assert_eq!(err.exit_code(), 2, "{err}");
         let message = err.to_string();
         assert!(message.contains("working"), "{message}");
-        assert!(message.contains("shprd run finish --abandon"), "{message}");
+        assert!(message.contains("agent propose drop"), "{message}");
         assert!(
             !ctx.state().map_err(failed)?.finished,
             "a refused finish writes nothing"
@@ -1455,7 +1456,7 @@ mod tests {
         assert!(message.contains("M4.1"), "{message}");
         assert!(message.contains("reported"), "{message}");
         assert!(message.contains("1 task(s) unfinished"), "{message}");
-        assert!(message.contains("shprd run finish --abandon"), "{message}");
+        assert!(message.contains("agent propose drop"), "{message}");
         let state = ctx.state().map_err(failed)?;
         assert!(!state.finished, "a refused finish writes nothing");
         assert_eq!(state.last_seq, before, "a refusal appends no event");
@@ -1493,10 +1494,7 @@ mod tests {
 
         assert_eq!(err.exit_code(), 2, "{err}");
         assert!(err.to_string().contains("shprd land"), "{err}");
-        assert!(
-            err.to_string().contains("shprd run finish --abandon"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("agent propose drop"), "{err}");
         assert!(!ctx.state().map_err(failed)?.finished);
         Ok(())
     }
@@ -1836,7 +1834,7 @@ mod tests {
         .err()
         .context("work with a pull request to merge must not close")?;
         assert!(err.to_string().contains("pull request"), "{err}");
-        assert!(err.to_string().contains("--abandon"), "{err}");
+        assert!(err.to_string().contains("agent propose drop"), "{err}");
         Ok(())
     }
 

@@ -1787,8 +1787,8 @@ fn abandoning_refuses_without_a_terminal_and_logs_nothing() {
     let message = String::from_utf8_lossy(&output.stderr).to_string();
     assert!(message.contains("stdin is not a terminal"), "{message}");
     assert!(
-        message.contains("shprd run finish --abandon"),
-        "the refusal names the verb it refused: {message}"
+        message.contains("--as orchestrator"),
+        "the refusal names what the agent does next: {message}"
     );
     assert_eq!(last_event(root), before, "nothing was logged");
     assert!(!state(root)["finished"].as_bool().unwrap_or(false));
