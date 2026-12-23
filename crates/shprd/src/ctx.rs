@@ -149,16 +149,17 @@ impl Ctx {
     /// `override`, `approve`, `readmit`): the actor is what `--as` says, else
     /// what `$SHPRD_ACTOR` says, else `human`, resolved once at the edge, so
     /// the two spellings can never disagree between verbs. The terminal is the
-    /// barrier that holds on top of it. `act` completes "only a human ..."
-    /// and `advice` says what the reader does instead.
-    pub fn require_human(&self, act: &str, advice: &str) -> Result<(), CliError> {
+    /// barrier that holds on top of it. `act` completes "only the person ..."
+    /// and `need` names the code and board button.
+    pub fn require_human(
+        &self,
+        act: &str,
+        need: crate::cmd::confirm::NeedsPerson,
+    ) -> Result<(), CliError> {
         if matches!(self.actor, Actor::Human) {
             return Ok(());
         }
-        let name = actor_name(&self.actor);
-        Err(CliError::Invalid(anyhow!(
-            "only a human {act}, and the actor {ACTOR_ENV}={name} (or --as {name}) is not one: {advice}"
-        )))
+        Err(need.refusal(act))
     }
 
     /// The folded state of the run, or the empty state when no log exists yet.

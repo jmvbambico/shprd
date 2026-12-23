@@ -1018,10 +1018,7 @@ fn merge_waits_for_approval_and_merges_once_a_human_approves() {
 
     fixture.script_forge(&status_script(&head, false, Some(true)));
     let message = fixture.refused(&["land", "--merge"]);
-    assert!(
-        message.contains("waiting for your approval: run `shprd approve`"),
-        "{message}"
-    );
+    assert!(message.contains("waiting for your OK"), "{message}");
     assert!(calls_with(&fixture.forge_calls(), "merge ").is_empty());
 
     fixture.script_forge(&status_script(&head, true, Some(true)));
@@ -1085,7 +1082,7 @@ fn approve_waits_for_the_runs_integration_lock() {
 fn approve_without_a_terminal_and_without_yes_is_refused() {
     let fixture = landed();
     let message = fixture.refused(&["approve"]);
-    assert!(message.contains("stdin is not a terminal"), "{message}");
+    assert!(message.contains("needs_person.confirm"), "{message}");
     assert_eq!(fixture.approved_head(), None);
 }
 
@@ -1102,7 +1099,7 @@ fn approve_is_refused_for_an_agent_actor_even_with_yes() {
     };
     assert_eq!(output.status.code(), Some(2));
     let message = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(message.contains("only a human approves"), "{message}");
+    assert!(message.contains("needs_person.approve"), "{message}");
     assert_eq!(fixture.approved_head(), None, "nothing was written");
 }
 
@@ -1151,7 +1148,7 @@ fn an_approval_of_an_older_head_still_waits() {
     assert_ne!(head, approved, "the head moved past the approval");
     fixture.script_forge(&status_script(&head, false, Some(true)));
     let message = fixture.refused(&["land", "--merge"]);
-    assert!(message.contains("waiting for your approval"), "{message}");
+    assert!(message.contains("waiting for your OK"), "{message}");
     assert!(calls_with(&fixture.forge_calls(), "merge ").is_empty());
     assert!(!fixture.recorded_merge(1));
 }
@@ -1185,7 +1182,7 @@ fn auto_never_merges_into_a_protected_base() {
     fixture.script_forge(&status_script(&head, false, Some(true)));
     let message = fixture.refused(&["land", "--merge"]);
     assert!(
-        message.contains("waiting for your approval: run `shprd approve`"),
+        message.contains("waiting for your OK"),
         "main is protected, so auto still waits: {message}"
     );
     assert!(!fixture.recorded_merge(1));
@@ -1438,7 +1435,7 @@ fn drop_is_refused_without_a_terminal_and_for_an_agent_actor() {
     // No terminal and no --yes: nobody answered the question, so nothing is
     // dropped and nothing is written.
     let message = fixture.refused(&["drop", "T2", "--reason", "not needed"]);
-    assert!(message.contains("stdin is not a terminal"), "{message}");
+    assert!(message.contains("needs_person.confirm"), "{message}");
     assert_eq!(fixture.events().len(), before, "nothing was logged");
 
     // An agent pane may not drop its own work, even with `--yes`.
@@ -1452,7 +1449,7 @@ fn drop_is_refused_without_a_terminal_and_for_an_agent_actor() {
     };
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("SHPRD_ACTOR=orchestrator"),
+        String::from_utf8_lossy(&output.stderr).contains("needs_person.drop"),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -1536,7 +1533,7 @@ fn a_repository_config_merge_auto_with_no_settings_lands_as_ask() {
     fixture.script_forge(&task_script("shprd/r1/T1", &head, Some(true), false));
     let printed = fixture.ok(&["land", "T1"]);
     assert!(
-        printed.contains("waiting for your approval"),
+        printed.contains("waiting for your OK"),
         "the repository file cannot turn on auto: {printed}"
     );
     assert!(calls_with(&fixture.forge_calls(), "merge").is_empty());
@@ -1547,10 +1544,7 @@ fn ask_landing_waits_for_the_human_then_merges_after_approve() {
     let (fixture, head) = landing_task_fixture("ask");
     fixture.script_forge(&task_script("shprd/r1/T1", &head, Some(true), false));
     let printed = fixture.ok(&["land", "T1"]);
-    assert!(
-        printed.contains("waiting for your approval: run `shprd approve T1`"),
-        "{printed}"
-    );
+    assert!(printed.contains("waiting for your OK"), "{printed}");
     assert!(
         calls_with(&fixture.forge_calls(), "merge").is_empty(),
         "nothing merges before the human: {:?}",
@@ -1591,7 +1585,10 @@ fn checks_landing_waits_for_the_checks_and_merges_once_they_pass() {
     let (fixture, head) = landing_task_fixture("checks");
     fixture.script_forge(&task_script("shprd/r1/T1", &head, None, false));
     let printed = fixture.ok(&["land", "T1"]);
-    assert!(printed.contains("waiting for its checks"), "{printed}");
+    assert!(
+        printed.contains("waiting for GitHub checks, it lands by itself"),
+        "{printed}"
+    );
     assert!(
         calls_with(&fixture.forge_calls(), "merge").is_empty(),
         "{:?}",
@@ -1682,10 +1679,7 @@ fn a_protected_base_waits_for_a_human_even_under_auto() {
     let (_, head) = fixture.landable_task("T1", "shprd/r1/T1");
     fixture.script_forge(&task_script("shprd/r1/T1", &head, Some(true), false));
     let printed = fixture.ok(&["land", "T1"]);
-    assert!(
-        printed.contains("waiting for your approval: run `shprd approve T1`"),
-        "{printed}"
-    );
+    assert!(printed.contains("waiting for your OK"), "{printed}");
     assert!(
         calls_with(&fixture.forge_calls(), "merge").is_empty(),
         "a protected base is never merged without the human: {:?}",

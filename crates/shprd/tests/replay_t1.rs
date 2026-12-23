@@ -289,7 +289,7 @@ fn the_t1_run_replays_to_landed_with_one_accept_and_no_scope_card() {
     };
     write(&rig.forge, &script(false));
     let waiting = rig.ok(&["land", "T1"]);
-    assert!(waiting.contains("waiting for your approval"), "{waiting}");
+    assert!(waiting.contains("waiting for your OK"), "{waiting}");
     // The one Accept is the person's click on the board, which commits
     // `task_approved` to the log; no terminal step is involved.
     rig.accept("T1", 1, &head);

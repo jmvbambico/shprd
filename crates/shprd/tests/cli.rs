@@ -1790,10 +1790,10 @@ fn abandoning_refuses_without_a_terminal_and_logs_nothing() {
         String::from_utf8_lossy(&output.stderr)
     );
     let message = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(message.contains("stdin is not a terminal"), "{message}");
+    assert!(message.contains("needs_person.confirm"), "{message}");
     assert!(
-        message.contains("--as orchestrator"),
-        "the refusal names what the agent does next: {message}"
+        !message.contains('`') && !message.contains("shprd "),
+        "the refusal hands over no command: {message}"
     );
     assert_eq!(last_event(root), before, "nothing was logged");
     assert!(!state(root)["finished"].as_bool().unwrap_or(false));
@@ -1826,7 +1826,7 @@ fn abandoning_is_refused_for_an_agent_actor_even_with_yes() {
     };
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(stderr.contains("only a human abandons a run"), "{stderr}");
+    assert!(stderr.contains("needs_person.abandon"), "{stderr}");
     assert_eq!(last_event(root), before, "nothing was logged");
 }
 
@@ -2136,7 +2136,7 @@ fn an_orchestrator_may_not_re_admit_an_agent() {
     };
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(stderr.contains("only a human"), "{stderr}");
+    assert!(stderr.contains("needs_person.readmit"), "{stderr}");
     assert_eq!(last_event(root), before, "nothing was logged");
 }
 
@@ -2241,8 +2241,8 @@ fn override_without_a_terminal_and_without_yes_is_refused_and_logs_nothing() {
             "the finding is cosmetic",
         ],
     );
-    assert!(message.contains("stdin is not a terminal"), "{message}");
-    assert!(message.contains("shprd override"), "{message}");
+    assert!(message.contains("needs_person.confirm"), "{message}");
+    assert!(!message.contains('`'), "{message}");
     assert_eq!(last_event(root), before, "nothing was logged");
     assert!(override_events(root).is_empty());
     // And the work still cannot land, so nothing was set aside either.
@@ -2275,7 +2275,7 @@ fn an_orchestrator_override_is_refused_even_with_yes() {
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     assert!(
-        stderr.contains("only a human overrides a rule"),
+        stderr.contains("needs_person.override"),
         "the refusal says who may: {stderr}"
     );
     assert_eq!(last_event(root), before, "nothing was logged");
@@ -2304,7 +2304,7 @@ fn an_agent_override_is_refused_even_with_yes() {
     );
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(stderr.contains("only a human overrides a rule"), "{stderr}");
+    assert!(stderr.contains("needs_person.override"), "{stderr}");
     assert_eq!(last_event(root), before, "nothing was logged");
 }
 
@@ -2558,7 +2558,12 @@ fn every_human_verb_reads_the_actor_the_same_way() {
         let output = run_with_actor(root, "human", "orchestrator", &args);
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         assert_eq!(output.status.code(), Some(2), "{verb}: {stderr}");
-        assert!(stderr.contains("only a human"), "{verb}: {stderr}");
+        assert!(stderr.contains("needs_person."), "{verb}: {stderr}");
+        // No shell command and no key path reach an agent.
+        assert!(
+            !stderr.contains('`') && !stderr.contains("user.key"),
+            "{verb}: {stderr}"
+        );
         // SHP-15: a refusal names what the agent does next, never a command
         // for the person to run.
         for banned in [
@@ -2578,7 +2583,7 @@ fn every_human_verb_reads_the_actor_the_same_way() {
         // And the environment alone says the same thing.
         let output = run_as(root, "agent:w9", &args);
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-        assert!(stderr.contains("only a human"), "{verb}: {stderr}");
+        assert!(stderr.contains("needs_person."), "{verb}: {stderr}");
     }
 }
 

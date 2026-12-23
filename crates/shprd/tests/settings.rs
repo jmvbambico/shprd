@@ -879,12 +879,12 @@ fn the_merge_mode_needs_the_person_and_their_key_through_the_binary() {
         };
         let bare = fixture.run_with(&["set", name, value], None, None);
         assert_eq!(bare.status.code(), Some(2), "{name}");
-        assert!(String::from_utf8_lossy(&bare.stderr).contains("accept key"));
+        assert!(String::from_utf8_lossy(&bare.stderr).contains("needs_person.settings"));
         let wrong = fixture.run_with(&["set", name, value], Some("nope"), None);
         assert_eq!(wrong.status.code(), Some(2), "{name}");
         let agent = fixture.run_with(&["set", name, value], Some(&secret), Some("worker"));
         assert_eq!(agent.status.code(), Some(2), "{name}");
-        assert!(String::from_utf8_lossy(&agent.stderr).contains("only a human"));
+        assert!(String::from_utf8_lossy(&agent.stderr).contains("needs_person.settings"));
         let unset = fixture.run_with(&["unset", name], None, None);
         assert_eq!(unset.status.code(), Some(2), "{name}");
     }
@@ -902,8 +902,10 @@ fn with_no_accept_key_the_refusal_says_to_set_a_login_password_first() {
     let output = fixture.run_with(&["set", "land.merge", "auto"], None, None);
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("set a login password first"), "{stderr}");
-    assert!(stderr.contains("shprd web password set"), "{stderr}");
+    // The test has no terminal, so the caller reads as an agent: a code and a
+    // board action, no command and no file path.
+    assert!(stderr.contains("needs_person.settings"), "{stderr}");
+    assert!(!stderr.contains("shprd web password set"), "{stderr}");
     assert!(!stderr.contains("user.key"), "{stderr}");
     assert!(!fixture.settings().exists(), "nothing was written");
 }

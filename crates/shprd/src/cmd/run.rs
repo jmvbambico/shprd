@@ -657,11 +657,7 @@ fn end_kind(state: &RunState, end: EndRun) -> Result<EventKind, CliError> {
     if abandoned.is_empty() {
         return Ok(kind);
     }
-    confirm::require_human(
-        &end.actor,
-        "abandons a run",
-        "abandoning work is a button on the board (End keeping branches, or Close run); say so in one line, or when the work is all landed or dropped raise a Confirm card with `shprd agent propose close <task> --reason \"<why>\"`",
-    )?;
+    confirm::require_human(&end.actor, "abandons a run", confirm::NeedsPerson::Abandon)?;
     let question = abandon_question(state, abandoned);
     let answer = if end.confirmed {
         true
@@ -1619,7 +1615,7 @@ mod tests {
         .context("an abandon must refuse a named non-human actor")?;
 
         assert_eq!(err.exit_code(), 2, "{err}");
-        assert!(err.to_string().contains("SHPRD_ACTOR=engine"), "{err}");
+        assert!(err.to_string().contains("needs_person.abandon"), "{err}");
         let after = ctx.state().map_err(failed)?;
         assert!(!after.finished, "the refused abandon wrote nothing");
         assert_eq!(
@@ -1809,7 +1805,7 @@ mod tests {
         )
         .err()
         .context("an agent must not end a run")?;
-        assert!(err.to_string().contains("SHPRD_ACTOR=claude"), "{err}");
+        assert!(err.to_string().contains("needs_person.abandon"), "{err}");
         let after = ctx.state().map_err(failed)?;
         assert!(!after.finished);
         assert_eq!(after.last_seq, before.last_seq, "nothing was written");

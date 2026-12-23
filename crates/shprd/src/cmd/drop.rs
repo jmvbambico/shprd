@@ -40,7 +40,7 @@ pub fn drop_task(
     args: &DropArgs,
     home: Option<&Path>,
 ) -> Result<(), CliError> {
-    ctx.require_human("drops a task", "raise a Confirm card with `shprd agent propose drop <task> --reason \"<why>\"` and the person presses Confirm on the board")?;
+    ctx.require_human("drops a task", confirm::NeedsPerson::Drop)?;
     let state = ctx.state()?;
     let run = state.run.as_ref().ok_or_else(|| {
         CliError::Invalid(anyhow!(
@@ -390,10 +390,7 @@ mod tests {
         .context("an orchestrator may not drop a task")?;
 
         assert_eq!(err.exit_code(), 2, "{err}");
-        assert!(
-            err.to_string().contains("SHPRD_ACTOR=orchestrator"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("needs_person.drop"), "{err}");
         assert_eq!(fixture.log_text()?, before, "nothing was logged");
         Ok(())
     }
@@ -413,7 +410,7 @@ mod tests {
             .context("a drop with no terminal and no --yes must be refused")?;
 
         assert_eq!(err.exit_code(), 2, "{err}");
-        assert!(err.to_string().contains("shprd drop"), "{err}");
+        assert!(err.to_string().contains("needs_person.confirm"), "{err}");
         assert_eq!(fixture.log_text()?, before, "nothing was logged");
         assert_eq!(status(&fixture)?, TaskStatus::Reported, "nothing changed");
         Ok(())
