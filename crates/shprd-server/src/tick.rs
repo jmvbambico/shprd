@@ -1442,6 +1442,18 @@ impl Worker {
         run: &str,
         worktree: &std::path::Path,
     ) -> Vec<(String, Option<String>)> {
+        self.build_cache_env_for(run, worktree, None)
+    }
+
+    /// Like [`Self::build_cache_env`]; with `task`, the folders belong to that
+    /// task's check alone, so a merged-tree build never sees another task's or
+    /// the workers' build output.
+    pub(crate) fn build_cache_env_for(
+        &self,
+        run: &str,
+        worktree: &std::path::Path,
+        task: Option<&str>,
+    ) -> Vec<(String, Option<String>)> {
         use shprd_core::settings::Loaded;
 
         let Ok(loaded) = Loaded::read(&self.home, Some(&self.repo)) else {
@@ -1451,13 +1463,13 @@ impl Worker {
             return Vec::new();
         };
         let layout = Layout::from_settings(&self.home, &self.repo);
-        shprd_git::build_cache::env(
-            &loaded.resolve(None).tasks().build_cache,
-            worktree,
-            &layout,
-            &repo_name,
-            run,
-        )
+        let setting = loaded.resolve(None).tasks().build_cache;
+        match task {
+            Some(task) => shprd_git::build_cache::env_for_task(
+                &setting, worktree, &layout, &repo_name, run, task,
+            ),
+            None => shprd_git::build_cache::env(&setting, worktree, &layout, &repo_name, run),
+        }
     }
 
     /// The janitor's disk cleanup, for a start that found the disk below its
@@ -2548,7 +2560,7 @@ impl Worker {
                     );
                 }
                 let cache_env = match one.state.run.as_ref() {
-                    Some(run) => self.build_cache_env(&run.run_id, worktree),
+                    Some(run) => self.build_cache_env_for(&run.run_id, worktree, Some(&task.id)),
                     None => Vec::new(),
                 };
                 // The gate commands, then the tests of each crate the task

@@ -99,6 +99,42 @@ pub fn env(
         .collect()
 }
 
+/// The environment for a check of one task's tree: like [`env`], but each
+/// variable's folder belongs to that task alone (`<run>/task-<task>/<variable>`).
+///
+/// A check that builds a merged tree (the task with the latest integration
+/// branch) must compile exactly that tree, so it never shares build output with
+/// another task's check or with the run's worker builds, which hold other
+/// trees' artifacts. The folder is under the run's, so closing the run and the
+/// janitor remove it with the rest.
+pub fn env_for_task(
+    setting: &str,
+    worktree: &Path,
+    layout: &Layout,
+    repo_name: &str,
+    run: &str,
+    task: &str,
+) -> Vec<(String, Option<String>)> {
+    let plain: String = task
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let dir = run_dir(layout, repo_name, run).join(format!("task-{plain}"));
+    variables(setting, worktree)
+        .into_iter()
+        .map(|var| {
+            let folder = dir.join(var.to_ascii_lowercase());
+            (var, Some(folder.display().to_string()))
+        })
+        .collect()
+}
+
 /// Deletes one run's shared caches and answers the bytes freed. A run with no
 /// cache frees nothing; a folder outside the worktree root is never touched.
 pub fn remove_run(layout: &Layout, repo_name: &str, run: &str) -> std::io::Result<u64> {
@@ -215,6 +251,25 @@ mod tests {
         let first = env("auto", a.path(), &layout, "repo", "r1");
         assert_eq!(first, env("auto", b.path(), &layout, "repo", "r1"));
         assert_ne!(first, env("auto", a.path(), &layout, "repo", "r2"));
+    }
+
+    #[test]
+    fn a_task_check_gets_a_folder_of_its_own() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let layout = layout(root.path());
+        let wt = tempfile::tempdir().expect("tempdir");
+        std::fs::write(wt.path().join("Cargo.toml"), "").expect("write");
+        let one = env_for_task("auto", wt.path(), &layout, "repo", "r1", "SHP-1");
+        let two = env_for_task("auto", wt.path(), &layout, "repo", "r1", "SHP-2");
+        let shared = env("auto", wt.path(), &layout, "repo", "r1");
+        assert_ne!(one, two);
+        assert_ne!(one, shared);
+        let folder = one[0].1.clone().expect("set");
+        assert!(
+            folder.contains("r1/task-SHP-1/cargo_target_dir"),
+            "{folder}"
+        );
+        assert!(env_for_task("off", wt.path(), &layout, "repo", "r1", "SHP-1").is_empty());
     }
 
     #[test]
