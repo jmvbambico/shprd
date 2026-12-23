@@ -179,8 +179,6 @@ export function GraphScreen({ client, board }: { client: ApiClient; board?: Boar
           <li className="graph-legend-badges">a2 ◆ verified</li>
         </ul>
       </header>
-      {board !== undefined ? <RunStrip client={client} board={board} /> : null}
-
       <div className="graph-body" data-detail={open !== undefined}>
         <GraphCanvas
           layout={layout}
@@ -198,6 +196,7 @@ export function GraphScreen({ client, board }: { client: ApiClient; board?: Boar
           />
         )}
       </div>
+      {board !== undefined ? <RunStrip client={client} board={board} /> : null}
     </section>
   );
 }

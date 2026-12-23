@@ -1482,24 +1482,14 @@ impl Worker {
         ))
     }
 
-    /// The environment that points a build in `worktree` at the run's shared
-    /// build cache (`tasks.build_cache`); empty when nothing is shared.
+    /// The environment that points a build of `task` in `worktree` at that
+    /// task's own build folder (`tasks.build_cache`); empty when nothing is
+    /// shared. No two worktrees build into one folder.
     pub(crate) fn build_cache_env(
         &self,
         run: &str,
         worktree: &std::path::Path,
-    ) -> Vec<(String, Option<String>)> {
-        self.build_cache_env_for(run, worktree, None)
-    }
-
-    /// Like [`Self::build_cache_env`]; with `task`, the folders belong to that
-    /// task's check alone, so a merged-tree build never sees another task's or
-    /// the workers' build output.
-    pub(crate) fn build_cache_env_for(
-        &self,
-        run: &str,
-        worktree: &std::path::Path,
-        task: Option<&str>,
+        task: &str,
     ) -> Vec<(String, Option<String>)> {
         use shprd_core::settings::Loaded;
 
@@ -1511,12 +1501,7 @@ impl Worker {
         };
         let layout = Layout::from_settings(&self.home, &self.repo);
         let setting = loaded.resolve(None).tasks().build_cache;
-        match task {
-            Some(task) => shprd_git::build_cache::env_for_task(
-                &setting, worktree, &layout, &repo_name, run, task,
-            ),
-            None => shprd_git::build_cache::env(&setting, worktree, &layout, &repo_name, run),
-        }
+        shprd_git::build_cache::env(&setting, worktree, &layout, &repo_name, run, task)
     }
 
     /// The janitor's disk cleanup, for a start that found the disk below its
@@ -2607,7 +2592,7 @@ impl Worker {
                     );
                 }
                 let cache_env = match one.state.run.as_ref() {
-                    Some(run) => self.build_cache_env_for(&run.run_id, worktree, Some(&task.id)),
+                    Some(run) => self.build_cache_env(&run.run_id, worktree, &task.id),
                     None => Vec::new(),
                 };
                 // The gate commands, then the tests of each crate the task
@@ -5546,6 +5531,9 @@ pub async fn run(
     let marker = pass_marker(&worker.state_dir, &worker.repo);
     // A marker left by a service that died mid-pass says nothing about this one.
     let _ = std::fs::remove_file(&marker);
+    // A request left by a verb before this service started is answered by the
+    // first pass, which runs at once anyway.
+    take_tick_request(&worker.repo);
     let mut wait = interval;
     tokio::pin!(shutdown);
     loop {
@@ -5590,9 +5578,56 @@ pub async fn run(
             }
         }
         tokio::select! {
-            _ = tokio::time::sleep(wait) => {}
+            _ = wait_for_next_pass(&worker.repo, wait) => {}
             _ = &mut shutdown => return,
         }
+    }
+}
+
+/// The file whose presence asks the service for a pass now.
+fn tick_request_file(repo: &Path) -> PathBuf {
+    repo.join(".shprd").join("tick-request")
+}
+
+/// Asks the service that serves `repo` for a pass at once, instead of at the
+/// end of its interval.
+///
+/// A task added or released by another process (the coordinator's `shprd agent
+/// task add`) should start now, not up to a tick later, and nobody should have
+/// to run `shprd tick` to make it. The request is a file in the repository's
+/// own `.shprd` folder, which the service and every verb already agree on; the
+/// service's wait polls it. It writes nothing when no service has ever served
+/// the repository (no `.shprd/engine.lock`), so a repository with no service
+/// is left as it was. A failure to write is not the caller's: the interval
+/// still starts the task.
+pub fn request_tick(repo: &Path) {
+    let dir = repo.join(".shprd");
+    if !dir.join("engine.lock").exists() {
+        return;
+    }
+    let _ = std::fs::write(tick_request_file(repo), b"");
+}
+
+/// Whether a pass was asked for, clearing the request.
+fn take_tick_request(repo: &Path) -> bool {
+    std::fs::remove_file(tick_request_file(repo)).is_ok()
+}
+
+/// How often the wait between passes looks for a request.
+const REQUEST_POLL: Duration = Duration::from_millis(250);
+
+/// Waits out `wait`, or less when [`request_tick`] is called.
+async fn wait_for_next_pass(repo: &Path, wait: Duration) {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        if take_tick_request(repo) {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        tokio::time::sleep(REQUEST_POLL.min(deadline - now)).await;
     }
 }
 
@@ -5951,6 +5986,41 @@ mod coordinator_nudge_tests {
             })
             .unwrap_or(0);
         assert_eq!(held, 1);
+    }
+}
+
+#[cfg(test)]
+mod tick_request_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_repository_no_service_served_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        request_tick(dir.path());
+        assert!(!dir.path().join(".shprd").exists());
+        assert!(!take_tick_request(dir.path()));
+    }
+
+    #[tokio::test]
+    async fn a_request_ends_the_wait_and_is_spent() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".shprd")).unwrap();
+        std::fs::write(dir.path().join(".shprd").join("engine.lock"), b"").unwrap();
+        request_tick(dir.path());
+        let began = std::time::Instant::now();
+        wait_for_next_pass(dir.path(), Duration::from_secs(30)).await;
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert!(!take_tick_request(dir.path()), "the request is spent");
+    }
+
+    #[tokio::test]
+    async fn without_a_request_the_wait_runs_its_course() {
+        let dir = tempfile::tempdir().unwrap();
+        let began = std::time::Instant::now();
+        wait_for_next_pass(dir.path(), Duration::from_millis(300)).await;
+        assert!(began.elapsed() >= Duration::from_millis(290));
     }
 }
 
