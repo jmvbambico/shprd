@@ -677,9 +677,11 @@ export default class Tasks extends View {
       );
   }
 
-  /** The no-run block: what a run is and a Start run that swaps in place to its confirm. */
+  /**
+   * The no-run block: what a run is and how one opens. There is no Start run
+   * here: the first message to the coordinator, or the first task, opens the run.
+   */
   startBlock(t) {
-    if (this.startProposal !== null) return [this.startConfirm(t)];
     return [
       v_flex()
         .px(12)
@@ -687,15 +689,7 @@ export default class Tasks extends View {
         .gap(6)
         .items_start()
         .child(div().text_size(TEXT.body).text_color(t.foreground).child(RUN_WORDS.noneLead))
-        .child(div().text_size(TEXT.label).text_color(t.muted).child(RUN_WORDS.noneText))
-        .child(
-          h_flex().child(
-            this.button(t, "start-run", "Start run", true, () => {
-              this.startProposal = `r${Math.floor(Date.now() / 1000)}`;
-              this.cx.notify();
-            }),
-          ),
-        ),
+        .child(div().text_size(TEXT.label).text_color(t.muted).child(RUN_WORDS.noneText)),
     ];
   }
 

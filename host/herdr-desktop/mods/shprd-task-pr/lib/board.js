@@ -954,7 +954,7 @@ export function runStrip(state) {
 /** The words of a run's confirms, one list for the desktop and the web app. */
 export const RUN_WORDS = {
   noneLead: "No run yet",
-  noneText: "A run is one batch of work. Start one and shprd begins on your tasks.",
+  noneText: "A run is one batch of work. Message the coordinator or add a task and shprd opens one.",
   startLead: "Start a new run?",
   start: (id) =>
     `shprd makes a fresh working branch (integration/${id}) from your release branch and starts on your tasks. Your release branch changes only when you approve the final pull request.`,
