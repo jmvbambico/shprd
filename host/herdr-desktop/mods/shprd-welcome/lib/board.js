@@ -940,3 +940,40 @@ export function splitIds(text) {
 export function taskIds(state) {
   return (state?.tasks ?? []).filter(isLive).map((task) => task.id);
 }
+
+/** The note under a paused run's strip (the web app draws the same words). */
+export const PAUSED_NOTE = "Paused. No new tasks start and nothing merges. Agents already working keep going.";
+
+/**
+ * What the run strip shows for a board, or null with no run or no board (the
+ * no-run block shows instead). Every run control hangs off
+ * `run !== null && !finished`; a service that sends no `run_end` gets no End or
+ * Close. `tone` names the dot: sky, amber, green or dim. `action` is the one
+ * button: pause, resume, close or start (a finished run's Start new run).
+ */
+export function runStrip(state) {
+  if (!state || state.run === null || state.run === undefined) return null;
+  const id = state.run.id;
+  if (state.finished) return { kind: "finished", id, word: "Finished", tone: "dim", action: "start", canEnd: false, note: null };
+  const end = state.run_end;
+  const canEnd = (end?.leaves ?? []).length > 0;
+  const canClose = end?.can_close === true;
+  if (canClose || state.integration_pr) {
+    return { kind: "landed", id, word: "Ready for you", tone: "green", action: canClose ? "close" : null, canEnd, note: null };
+  }
+  if (state.paused === true) return { kind: "paused", id, word: "Paused", tone: "amber", action: "resume", canEnd, note: PAUSED_NOTE };
+  return { kind: "running", id, word: "Running", tone: "sky", action: "pause", canEnd, note: null };
+}
+
+/** The words of a run's confirms, one list for the desktop and the web app. */
+export const RUN_WORDS = {
+  noneLead: "No run yet",
+  noneText: "A run is one batch of work. Start one and shprd begins on your tasks.",
+  startLead: "Start a new run?",
+  start: (id) =>
+    `shprd makes a fresh working branch (integration/${id}) from your release branch and starts on your tasks. Your release branch changes only when you approve the final pull request.`,
+  close: (id, note) => `Close run ${id}? Every task landed or was dropped. Nothing is thrown away.${note ? ` ${note}.` : ""}`,
+  endLead: (id, n) => `End run ${id}? ${n} ${n === 1 ? "task isn't" : "tasks aren't"} finished:`,
+  endLine: (left) => `${left.task}, ${left.status}`,
+  endTail: "Their work stays on their branches. Nothing is deleted.",
+};

@@ -438,7 +438,7 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
                 ))}
               </div>
               {panel === "graph" ? (
-                <GraphScreen client={client} />
+                <GraphScreen client={client} board={board} />
               ) : (
                 <TasksScreen
                   client={client}
@@ -559,7 +559,7 @@ function Space({ client, reauth, onReauthClose, onSignedOut, layout, directory, 
       </div>
       <div className="panel-body">
         {panel === "graph" ? (
-          <GraphScreen client={client} />
+          <GraphScreen client={client} board={board} />
         ) : thread !== null ? (
           <TaskThread client={client} board={board} taskId={thread} onBack={() => setThread(null)} onReview={review} chatInPane />
         ) : (
