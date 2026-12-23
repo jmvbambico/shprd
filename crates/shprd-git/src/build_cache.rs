@@ -391,6 +391,7 @@ mod tests {
             Err(_) if cfg!(target_os = "macos") => panic!("no clone on macOS"),
             Err(_) => {}
         }
+        std::fs::create_dir_all(&seeded).expect("mkdir");
         std::fs::write(seeded.join("mine"), b"x").expect("write");
         env("auto", wt.path(), &layout, "repo", "r1", "SHP-2");
         assert!(seeded.join("mine").exists());
