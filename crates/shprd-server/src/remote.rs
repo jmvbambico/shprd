@@ -386,9 +386,18 @@ pub(crate) async fn password_write(
     Extension(door): Extension<Door>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiReject> {
-    if !matches!(door, Door::Token) {
+    let first_set = !state.remote.password().is_set_closed()
+        && state.remote.password().state() != shprd_remote::PasswordState::Unreadable;
+    let clearing = body
+        .get("clear")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    // A browser may only set the very first password (the web Accept card's inline
+    // field): with none set there is no credential for it to replace. Changing or
+    // clearing one stays with the desktop's Settings.
+    if !matches!(door, Door::Token) && !(first_set && !clearing) {
         return Err(ApiReject::refused(
-            "the login password is set in the desktop's Settings, not a browser",
+            "the login password is changed in the desktop's Settings, not a browser",
         ));
     }
     let text = |key: &str| {
