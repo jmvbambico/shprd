@@ -699,6 +699,8 @@ pub fn remove_worktree_only(
             return Err(err.into());
         }
     }
+    // The task's own build folder goes with its worktree (`tasks.build_cache`).
+    let _ = crate::build_cache::remove_for_worktree(layout, path);
     Ok(())
 }
 

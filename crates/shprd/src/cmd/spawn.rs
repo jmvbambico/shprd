@@ -1146,14 +1146,15 @@ pub(crate) fn open_agent(
             data: env.data_dir.env_value().map(Path::to_path_buf),
         },
     ));
-    // The run's tasks share one build cache, so this worker's first build
-    // reuses what earlier tasks compiled (`tasks.build_cache`).
+    // The worker builds in a folder of its own (`tasks.build_cache`): cargo
+    // names every worktree's artifacts alike, so a shared folder crosses tasks.
     pairs.extend(shprd_git::build_cache::env(
         &env.settings.resolve(None).tasks().build_cache,
         &worktree.path,
         &env.layout,
         &env.repo_name,
         &env.run,
+        task,
     ));
     // An older coordinator launch left an edit-deny rule in its shell; a worker
     // started from that shell must not inherit it.

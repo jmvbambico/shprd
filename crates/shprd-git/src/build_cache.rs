@@ -5,7 +5,7 @@
 //! beside the sources, so each worktree would compile the whole project again.
 //! `tasks.build_cache` names the environment variables the build tools read a
 //! cache folder from; shprd points each of them at a folder shared by the run
-//! (`<worktree root>/<repo>/.build-cache/<run>/<variable>`) when it starts a
+//! (`<worktree root>/<repo>/.build-cache/<run>/task-<task>/<variable>`) when it starts a
 //! worker or runs the repository's checks. `auto` (the default) finds the tool
 //! from the worktree's files, `off` shares nothing.
 //!
@@ -79,42 +79,8 @@ pub fn run_dir(layout: &Layout, repo_name: &str, run: &str) -> PathBuf {
     root(layout, repo_name).join(run)
 }
 
-/// The environment a process in `worktree` is started with so its build tools
-/// share the run's cache: each variable of `setting` set to its own folder under
-/// the run's. Empty when the setting shares nothing here.
-pub fn env(
-    setting: &str,
-    worktree: &Path,
-    layout: &Layout,
-    repo_name: &str,
-    run: &str,
-) -> Vec<(String, Option<String>)> {
-    let dir = run_dir(layout, repo_name, run);
-    variables(setting, worktree)
-        .into_iter()
-        .map(|var| {
-            let folder = dir.join(var.to_ascii_lowercase());
-            (var, Some(folder.display().to_string()))
-        })
-        .collect()
-}
-
-/// The environment for a check of one task's tree: like [`env`], but each
-/// variable's folder belongs to that task alone (`<run>/task-<task>/<variable>`).
-///
-/// A check that builds a merged tree (the task with the latest integration
-/// branch) must compile exactly that tree, so it never shares build output with
-/// another task's check or with the run's worker builds, which hold other
-/// trees' artifacts. The folder is under the run's, so closing the run and the
-/// janitor remove it with the rest.
-pub fn env_for_task(
-    setting: &str,
-    worktree: &Path,
-    layout: &Layout,
-    repo_name: &str,
-    run: &str,
-    task: &str,
-) -> Vec<(String, Option<String>)> {
+/// The folder one task's build output lives in: `<run>/task-<task>`.
+fn task_dir(layout: &Layout, repo_name: &str, run: &str, task: &str) -> PathBuf {
     let plain: String = task
         .chars()
         .map(|c| {
@@ -125,7 +91,29 @@ pub fn env_for_task(
             }
         })
         .collect();
-    let dir = run_dir(layout, repo_name, run).join(format!("task-{plain}"));
+    run_dir(layout, repo_name, run).join(format!("task-{plain}"))
+}
+
+/// The environment a process of `task` in `worktree` is started with so its
+/// build tools write to a folder of that task alone: each variable of `setting`
+/// set to `<run>/task-<task>/<variable>`.
+///
+/// Cargo hashes a workspace's path packages by their path relative to the
+/// workspace root, so every worktree's `shprd-core` has the same artifact name
+/// and a shared target folder lets one task's build be reused, by modification
+/// time, for another's different source. Every worktree (workers, checks, the
+/// up-to-date check) therefore builds in its own folder. The folder is under the
+/// run's, so closing the run, the janitor and [`remove_for_worktree`] remove it.
+/// Empty when the setting shares nothing here.
+pub fn env(
+    setting: &str,
+    worktree: &Path,
+    layout: &Layout,
+    repo_name: &str,
+    run: &str,
+    task: &str,
+) -> Vec<(String, Option<String>)> {
+    let dir = task_dir(layout, repo_name, run, task);
     variables(setting, worktree)
         .into_iter()
         .map(|var| {
@@ -133,6 +121,33 @@ pub fn env_for_task(
             (var, Some(folder.display().to_string()))
         })
         .collect()
+}
+
+/// Deletes the build folder of the task whose worktree was at `worktree`
+/// (`<root>/<repo>/<run>/<task>`) and answers the bytes freed. Anything that is
+/// not a worktree path under the root frees nothing.
+pub fn remove_for_worktree(layout: &Layout, worktree: &Path) -> std::io::Result<u64> {
+    let name = |p: Option<&Path>| {
+        p.and_then(Path::file_name)
+            .map(|n| n.to_string_lossy().into_owned())
+    };
+    let (Some(task), Some(run), Some(repo)) = (
+        name(Some(worktree)),
+        name(worktree.parent()),
+        name(worktree.parent().and_then(Path::parent)),
+    ) else {
+        return Ok(0);
+    };
+    if worktree
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        != Some(layout.root.as_path())
+        || run.starts_with('.')
+    {
+        return Ok(0);
+    }
+    remove_dir(layout, &task_dir(layout, &repo, &run, &task))
 }
 
 /// Deletes one run's shared caches and answers the bytes freed. A run with no
@@ -218,12 +233,24 @@ mod tests {
     }
 
     #[test]
-    fn env_points_each_variable_at_its_own_folder_of_the_run() {
+    fn env_points_each_variable_at_the_tasks_own_folder() {
         let root = tempfile::tempdir().expect("tempdir");
         let wt = tempfile::tempdir().expect("tempdir");
         let layout = layout(root.path());
-        let pairs = env("GOCACHE,CARGO_TARGET_DIR", wt.path(), &layout, "repo", "r1");
-        let base = root.path().join("repo").join(".build-cache").join("r1");
+        let pairs = env(
+            "GOCACHE,CARGO_TARGET_DIR",
+            wt.path(),
+            &layout,
+            "repo",
+            "r1",
+            "SHP-1",
+        );
+        let base = root
+            .path()
+            .join("repo")
+            .join(".build-cache")
+            .join("r1")
+            .join("task-SHP-1");
         assert_eq!(
             pairs,
             vec![
@@ -237,39 +264,42 @@ mod tests {
                 ),
             ]
         );
+        assert!(env("off", wt.path(), &layout, "repo", "r1", "SHP-1").is_empty());
     }
 
+    /// Two worktrees of one run, and of two runs, never share a target folder:
+    /// cargo names their artifacts alike, so a shared folder crosses their builds.
     #[test]
-    fn two_tasks_of_a_run_get_the_same_folder_and_two_runs_do_not() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let layout = layout(root.path());
-        let a = tempfile::tempdir().expect("tempdir");
-        let b = tempfile::tempdir().expect("tempdir");
-        for wt in [&a, &b] {
-            std::fs::write(wt.path().join("Cargo.toml"), "").expect("write");
-        }
-        let first = env("auto", a.path(), &layout, "repo", "r1");
-        assert_eq!(first, env("auto", b.path(), &layout, "repo", "r1"));
-        assert_ne!(first, env("auto", a.path(), &layout, "repo", "r2"));
-    }
-
-    #[test]
-    fn a_task_check_gets_a_folder_of_its_own() {
+    fn two_worktrees_never_share_a_target_dir() {
         let root = tempfile::tempdir().expect("tempdir");
         let layout = layout(root.path());
         let wt = tempfile::tempdir().expect("tempdir");
         std::fs::write(wt.path().join("Cargo.toml"), "").expect("write");
-        let one = env_for_task("auto", wt.path(), &layout, "repo", "r1", "SHP-1");
-        let two = env_for_task("auto", wt.path(), &layout, "repo", "r1", "SHP-2");
-        let shared = env("auto", wt.path(), &layout, "repo", "r1");
-        assert_ne!(one, two);
-        assert_ne!(one, shared);
+        let one = env("auto", wt.path(), &layout, "repo", "r1", "SHP-1");
+        assert_ne!(one, env("auto", wt.path(), &layout, "repo", "r1", "SHP-2"));
+        assert_ne!(one, env("auto", wt.path(), &layout, "repo", "r2", "SHP-1"));
         let folder = one[0].1.clone().expect("set");
         assert!(
             folder.contains("r1/task-SHP-1/cargo_target_dir"),
             "{folder}"
         );
-        assert!(env_for_task("off", wt.path(), &layout, "repo", "r1", "SHP-1").is_empty());
+    }
+
+    #[test]
+    fn a_landed_tasks_build_folder_goes_and_the_others_stay() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let layout = layout(root.path());
+        let wt = root.path().join("repo").join("r1").join("SHP-1");
+        for task in ["SHP-1", "SHP-2"] {
+            let dir = task_dir(&layout, "repo", "r1", task).join("cargo_target_dir");
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            std::fs::write(dir.join("a.o"), vec![0u8; 2048]).expect("write");
+        }
+        assert!(remove_for_worktree(&layout, &wt).expect("removed") >= 2048);
+        assert!(!task_dir(&layout, "repo", "r1", "SHP-1").exists());
+        assert!(task_dir(&layout, "repo", "r1", "SHP-2").exists());
+        let outside = std::path::Path::new("/x/y/z");
+        assert_eq!(remove_for_worktree(&layout, outside).expect("refused"), 0);
     }
 
     #[test]
