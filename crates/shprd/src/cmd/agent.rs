@@ -878,8 +878,8 @@ fn run_engine_checks(
             args.task
         )));
     };
-    // The checks build in the run's shared cache, as the worker's own builds do.
-    let cache_env = build_cache_env(ctx, home, &worktree);
+    // The checks build in the task's own folder, as the worker's own builds do.
+    let cache_env = build_cache_env(ctx, home, &worktree, &args.task);
     let run_all = || -> Vec<CheckReport> {
         commands
             .iter()
@@ -958,6 +958,7 @@ fn build_cache_env(
     ctx: &Ctx,
     home: Option<&Path>,
     worktree: &Path,
+    task: &str,
 ) -> Vec<(String, Option<String>)> {
     use shprd_core::settings::Loaded;
 
@@ -980,6 +981,7 @@ fn build_cache_env(
         &layout,
         &repo_name,
         &run.run_id,
+        task,
     )
 }
 

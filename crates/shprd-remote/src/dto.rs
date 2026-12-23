@@ -169,8 +169,8 @@ pub struct SessionDto {
 #[cfg_attr(feature = "export-ts", derive(TS))]
 #[cfg_attr(feature = "export-ts", ts(export_to = "TunnelStartRequest.ts"))]
 pub struct TunnelStartRequest {
-    /// The provider's word (`tailscale`, `cloudflared`, `cloudflared-named`,
-    /// `ngrok`, `tunnl`).
+    /// The provider's word (`local`, `cloudflared`, `ngrok`, `tailscale`,
+    /// `tunnl`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "export-ts", ts(optional))]
     pub provider: Option<String>,
@@ -187,9 +187,11 @@ pub struct TunnelStartRequest {
 pub struct TunnelProviderDto {
     /// The word `--tunnel` takes.
     pub id: String,
-    /// Whether its address is on the public internet, which is what makes a
-    /// password a condition of starting it.
+    /// Whether its address is on the public internet.
     pub public_internet: bool,
+    /// Whether a login password is a condition of starting it: every provider
+    /// but Tailscale (the local network address included).
+    pub needs_password: bool,
 }
 
 /// What `GET /api/tunnels` and the start and stop routes answer: the tunnel as
@@ -227,7 +229,7 @@ pub struct TunnelStatusDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "export-ts", ts(optional))]
     pub version: Option<String>,
-    /// Whether a login password is set: without one, no public provider starts.
+    /// Whether a login password is set: without one, only Tailscale starts.
     pub password_set: bool,
     /// The provider `start` uses when none is named.
     pub default_provider: String,

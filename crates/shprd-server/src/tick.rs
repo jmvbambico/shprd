@@ -1482,24 +1482,14 @@ impl Worker {
         ))
     }
 
-    /// The environment that points a build in `worktree` at the run's shared
-    /// build cache (`tasks.build_cache`); empty when nothing is shared.
+    /// The environment that points a build of `task` in `worktree` at that
+    /// task's own build folder (`tasks.build_cache`); empty when nothing is
+    /// shared. No two worktrees build into one folder.
     pub(crate) fn build_cache_env(
         &self,
         run: &str,
         worktree: &std::path::Path,
-    ) -> Vec<(String, Option<String>)> {
-        self.build_cache_env_for(run, worktree, None)
-    }
-
-    /// Like [`Self::build_cache_env`]; with `task`, the folders belong to that
-    /// task's check alone, so a merged-tree build never sees another task's or
-    /// the workers' build output.
-    pub(crate) fn build_cache_env_for(
-        &self,
-        run: &str,
-        worktree: &std::path::Path,
-        task: Option<&str>,
+        task: &str,
     ) -> Vec<(String, Option<String>)> {
         use shprd_core::settings::Loaded;
 
@@ -1511,12 +1501,7 @@ impl Worker {
         };
         let layout = Layout::from_settings(&self.home, &self.repo);
         let setting = loaded.resolve(None).tasks().build_cache;
-        match task {
-            Some(task) => shprd_git::build_cache::env_for_task(
-                &setting, worktree, &layout, &repo_name, run, task,
-            ),
-            None => shprd_git::build_cache::env(&setting, worktree, &layout, &repo_name, run),
-        }
+        shprd_git::build_cache::env(&setting, worktree, &layout, &repo_name, run, task)
     }
 
     /// The janitor's disk cleanup, for a start that found the disk below its
@@ -2607,7 +2592,7 @@ impl Worker {
                     );
                 }
                 let cache_env = match one.state.run.as_ref() {
-                    Some(run) => self.build_cache_env_for(&run.run_id, worktree, Some(&task.id)),
+                    Some(run) => self.build_cache_env(&run.run_id, worktree, &task.id),
                     None => Vec::new(),
                 };
                 // The gate commands, then the tests of each crate the task

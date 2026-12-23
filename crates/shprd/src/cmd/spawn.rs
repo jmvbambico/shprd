@@ -1146,14 +1146,15 @@ pub(crate) fn open_agent(
             data: env.data_dir.env_value().map(Path::to_path_buf),
         },
     ));
-    // The run's tasks share one build cache, so this worker's first build
-    // reuses what earlier tasks compiled (`tasks.build_cache`).
+    // The worker builds in a folder of its own (`tasks.build_cache`): cargo
+    // names every worktree's artifacts alike, so a shared folder crosses tasks.
     pairs.extend(shprd_git::build_cache::env(
         &env.settings.resolve(None).tasks().build_cache,
         &worktree.path,
         &env.layout,
         &env.repo_name,
         &env.run,
+        task,
     ));
     // An older coordinator launch left an edit-deny rule in its shell; a worker
     // started from that shell must not inherit it.
@@ -7777,10 +7778,10 @@ project_dirs = []
         );
     }
 
-    /// A worker starts with its build tools pointed at the run's shared cache,
-    /// and not at all when the setting is `off`.
+    /// A worker starts with its build tools pointed at a folder of its own
+    /// task, and not at all when the setting is `off`.
     #[test]
-    fn spawn_points_the_workers_build_cache_at_the_runs_shared_folder() {
+    fn spawn_points_the_workers_build_cache_at_the_tasks_own_folder() {
         let started_with = |setting: &str| {
             let scratch = Scratch::new();
             let ctx = scratch.ctx();
@@ -7802,6 +7803,7 @@ project_dirs = []
                 .join(&env.repo_name)
                 .join(".build-cache")
                 .join("t1")
+                .join("task-T1")
                 .join("gocache");
             (pairs, shared)
         };
