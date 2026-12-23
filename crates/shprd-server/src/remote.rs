@@ -271,6 +271,41 @@ pub(crate) async fn require_person(state: &AppState, headers: &HeaderMap) -> Res
     }
 }
 
+/// [`require_person`] for Accept and Override, which a click in the person's own
+/// desktop window may also make with no login password: the desktop key
+/// (`X-Shprd-Desktop-Key`) the service wrote for that window is enough. Anything
+/// else falls to [`require_person`], so a bearer token alone still never lands or
+/// overrides a task, and Accept from the web still needs the password.
+pub(crate) async fn require_person_or_desktop(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), ApiReject> {
+    let given = headers
+        .get("x-shprd-desktop-key")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !given.is_empty() && desktop_key(state).is_some_and(|k| k.matches(given)) {
+        return Ok(());
+    }
+    require_person(state, headers).await
+}
+
+/// The desktop key file for this service's person, when it knows its home.
+pub(crate) fn desktop_key(state: &AppState) -> Option<shprd_remote::UserKey> {
+    state
+        .home
+        .as_deref()
+        .map(|home| shprd_remote::UserKey::new(shprd_remote::desktop_key_file(home)))
+}
+
+/// Writes the desktop key when there is none (best effort: a failure leaves the
+/// desktop to fall back to the login password).
+pub(crate) fn ensure_desktop_key(home: &std::path::Path) {
+    if let Err(err) = shprd_remote::UserKey::new(shprd_remote::desktop_key_file(home)).ensure() {
+        tracing::warn!(%err, "could not write the desktop key");
+    }
+}
+
 /// The user key file for this service's person, when it knows its home.
 pub(crate) fn user_key(state: &AppState) -> Option<shprd_remote::UserKey> {
     state

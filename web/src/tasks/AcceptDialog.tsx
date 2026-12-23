@@ -86,6 +86,8 @@ export function AcceptDialog({
   const pending = useRef<{ verb: Verb; extra: { reason?: string } } | null>(null);
   // The verb the service wants the password for, and what the person typed.
   const [askPassword, setAskPassword] = useState(false);
+  // With no login password set at all, Accept offers to set one right here.
+  const [noPassword, setNoPassword] = useState(false);
   const [password, setPassword] = useState("");
   const readAt = useRef(0);
 
@@ -204,6 +206,11 @@ export function AcceptDialog({
         if (failure instanceof ApiError && failure.code === "reauth") {
           // The app's own dialog is asking for the password; the verb goes again after.
           pending.current = { verb, extra };
+          const unset = await client
+            .passwordState()
+            .then((state) => state.set === false)
+            .catch(() => false);
+          setNoPassword(unset);
           setAskPassword(true);
           setError(null);
         } else {
@@ -224,6 +231,9 @@ export function AcceptDialog({
     setBusy(again.verb);
     setError(null);
     try {
+      if (noPassword) {
+        await client.setPassword(password);
+      }
       await client.login(password, false);
     } catch (failure) {
       setBusy(null);
@@ -233,8 +243,9 @@ export function AcceptDialog({
     setBusy(null);
     setPassword("");
     setAskPassword(false);
+    setNoPassword(false);
     void send(again.verb, again.extra);
-  }, [busy, client, password, send]);
+  }, [busy, client, noPassword, password, send]);
 
   const wired = verbs(task, policy, changes);
   const said = words(task);
@@ -430,18 +441,21 @@ export function AcceptDialog({
                 void confirmPassword();
               }}
             >
+              {noPassword ? (
+                <p className="dim small">No login password is set yet. Choose one here to accept from the web.</p>
+              ) : null}
               <input
                 className="input"
                 type="password"
-                aria-label="Your password"
-                placeholder="Your password, to go ahead"
-                autoComplete="current-password"
+                aria-label={noPassword ? "New login password" : "Your password"}
+                placeholder={noPassword ? "Choose a login password (12+ characters)" : "Your password, to go ahead"}
+                autoComplete={noPassword ? "new-password" : "current-password"}
                 autoFocus
                 value={password}
                 onChange={(event) => setPassword(event.target.value)}
               />
               <button type="submit" className="primary-button" disabled={busy !== null || password === ""}>
-                Continue
+                {noPassword ? "Set password and continue" : "Continue"}
               </button>
             </form>
           ) : null}
