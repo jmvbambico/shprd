@@ -5358,7 +5358,3 @@ textarea.input {
   font-size: var(--text-label);
   color: var(--h-muted);
 }
-
-.run-none-start {
-  min-height: 24px;
-}

@@ -122,24 +122,17 @@ test("an old service with no run_end: no End and no Close", () => {
   assert.deepEqual(tasksMenu({ menu: "group", items: [], group: false, end: strip.canEnd }), []);
 });
 
-test("no run: no strip, no Pause, no search or chips; a left-aligned block with Start run", async () => {
+test("no run: no strip, no Pause, no search or chips, and no Start run: the first message or task opens the run", () => {
   const calls = [];
   const view = pane({ run: null }, calls);
   assert.equal(runStrip(view.state), null);
-  let { ids, text } = draw(view);
+  const { ids, text } = draw(view);
   assert.ok(!ids.includes("tasks-run-strip") && !ids.includes("tasks-pause"));
   assert.ok(!text.includes("Filter tasks"), "no search box");
   assert.ok(text.includes("No run yet"));
-  assert.ok(text.includes("A run is one batch of work. Start one and shprd begins on your tasks."));
-  assert.ok(ids.includes("tasks-start-run"));
-  // Pressing it swaps in place to the confirm; a double press sends one run.start.
-  view.startProposal = "r99";
-  ({ text, ids } = draw(view));
-  assert.ok(text.includes("Start a new run?") && text.includes("integration/r99"));
-  assert.ok(text.includes("Your release branch changes only when you approve the final pull request."));
-  assert.ok(ids.includes("tasks-start-run-go") && ids.includes("tasks-start-run-cancel"));
-  await Promise.all([view.startRun(), view.startRun()]);
-  assert.deepEqual(calls, [{ kind: "run.start", run_id: "r99" }]);
+  assert.ok(text.includes("A run is one batch of work. Message the coordinator or add a task and shprd opens one."));
+  assert.ok(!ids.includes("tasks-start-run") && !ids.includes("tasks-start-run-go"));
+  assert.deepEqual(calls, []);
 });
 
 test("Close run confirm sits under the strip and sends run.close; Cancel closes it", async () => {
