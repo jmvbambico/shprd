@@ -276,7 +276,7 @@ fn every_key_is_reported_even_the_ones_nobody_set() {
     assert!(rows.iter().any(|row| row.key == "tasks.tick_secs"));
     assert_eq!(
         rows.last().map(|row| row.key.as_str()),
-        Some("web.cloudflared_host"),
+        Some("web.stable"),
         "the web keys are the last rows a settings page draws"
     );
     assert!(rows.iter().any(|row| row.key == "host"));
@@ -1119,22 +1119,37 @@ fn release_settings_round_trip_per_repository() {
 #[test]
 fn the_web_keys_have_defaults_and_read_back_through_their_accessors() {
     let resolved = resolve(&File::default(), &Request::default());
-    assert_eq!(shown(&resolved, "web.tunnel"), "\"tailscale\"");
+    assert_eq!(shown(&resolved, "web.tunnel"), "\"local\"");
     assert_eq!(shown(&resolved, "web.stable"), "false");
-    assert_eq!(shown(&resolved, "web.cloudflared_name"), "\"\"");
-    assert_eq!(shown(&resolved, "web.cloudflared_host"), "\"\"");
-    assert_eq!(resolved.web_tunnel(), "tailscale");
+    assert_eq!(resolved.web_tunnel(), "local");
     assert!(!resolved.web_stable());
-    assert_eq!(resolved.web_cloudflared_name(), "");
 
-    let file = you("[web]\ntunnel = \"cloudflared-named\"\nstable = true\n\
-         cloudflared_name = \" shprd \"\ncloudflared_host = \"shprd.example.org\"\n");
+    let file = you("[web]\ntunnel = \"tunnl\"\nstable = true\n");
     let resolved = resolve(&file, &Request::default());
-    assert_eq!(resolved.web_tunnel(), "cloudflared-named");
+    assert_eq!(resolved.web_tunnel(), "tunnl");
     assert!(resolved.web_stable());
-    assert_eq!(resolved.web_cloudflared_name(), "shprd");
-    assert_eq!(resolved.web_cloudflared_host(), "shprd.example.org");
     assert_eq!(source_of(&resolved, "web.tunnel"), Some(Source::You));
+}
+
+#[test]
+fn a_file_that_names_the_removed_named_tunnel_falls_back_to_local() {
+    assert_eq!(
+        WEB_TUNNEL_WORDS,
+        ["local", "cloudflared", "ngrok", "tailscale", "tunnl"]
+    );
+    let file = you("[web]\ntunnel = \"cloudflared-named\"\nstable = true\n\
+         cloudflared_name = \"shprd\"\ncloudflared_host = \"shprd.example.org\"\n");
+    let resolved = resolve(&file, &Request::default());
+    assert_eq!(resolved.web_tunnel(), "local");
+    assert!(resolved.web_stable(), "the other keys still read");
+    assert!(Key::parse("web.cloudflared_name").is_err());
+    let key = Key::parse("web.tunnel").expect("the key parses");
+    assert!(key.value_from_text("cloudflared-named").is_err());
+    // A word nothing knows reads as the default too.
+    assert_eq!(
+        resolve(&you("[web]\nstable = false\n"), &Request::default()).web_tunnel(),
+        "local"
+    );
 }
 
 #[test]

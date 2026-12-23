@@ -105,9 +105,10 @@ pub(crate) fn role_titles(state: &AppState) -> std::collections::BTreeMap<String
 /// `web.*` settings, or their built-in values when this service cannot read
 /// them (no home directory, an unreadable file).
 ///
-/// Unreadable settings are not an error here: the answer is the safe default —
-/// Tailscale, the one provider that is not on the public internet — so a
-/// broken settings file can only ever start a *more* private tunnel.
+/// Unreadable settings are not an error here: the answer is the default —
+/// the local network address, which needs nothing installed and, like every
+/// provider but Tailscale, needs the login password — so a broken settings
+/// file can only ever start the narrowest tunnel.
 pub(crate) fn tunnel_defaults(
     state: &AppState,
 ) -> (
@@ -120,11 +121,9 @@ pub(crate) fn tunnel_defaults(
         Err(_) => resolve(&File::default(), &Request::default()),
     };
     let provider = shprd_remote::tunnel::Provider::parse(resolved.web_tunnel())
-        .unwrap_or(shprd_remote::tunnel::Provider::Tailscale);
+        .unwrap_or(shprd_remote::tunnel::Provider::Local);
     let options = shprd_remote::tunnel::Options {
         stable: resolved.web_stable(),
-        cloudflared_name: resolved.web_cloudflared_name().to_owned(),
-        cloudflared_host: resolved.web_cloudflared_host().to_owned(),
     };
     (provider, options)
 }

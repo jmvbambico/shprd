@@ -855,7 +855,7 @@ async fn health(
 ) -> Json<HealthDto> {
     Json(HealthDto {
         ok: true,
-        id: auth::is_local_caller(peer.address, &headers).then(|| state.id.clone()),
+        id: (peer.local && auth::is_local_caller(peer.address, &headers)).then(|| state.id.clone()),
         version: state.version.clone(),
     })
 }

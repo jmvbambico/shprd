@@ -37,13 +37,12 @@ HTTP API work is in [The service](service.md).
 | Command | Does |
 |---|---|
 | `shprd web password set` / `clear` | set or forget the login password every tunnel's browser must enter. `set` asks twice at this terminal with no echo; at least 12 characters, not a very common password, not this machine's name. Both end every session. Local only: no web route can set it |
-| `shprd web up [--tunnel P] [--stable] [--show-url]` | put the web app on a tunnel. `P` is `tailscale`, `cloudflared`, `cloudflared-named`, `ngrok` or `tunnl`; without it the `web.tunnel` setting decides (`tailscale` by default). Every provider but `tailscale` refuses to start until a password is set. The providers are your own programs from `PATH`; nothing is downloaded. The link is masked unless `--show-url` (the link is the address of a login page: do not paste it in a chat) |
+| `shprd web up [--tunnel P] [--stable] [--show-url]` | put the web app on a tunnel. `P` is `local`, `cloudflared`, `ngrok`, `tailscale` or `tunnl`; without it the `web.tunnel` setting decides (`local` by default: this machine's local network IP, nothing to install). Every provider but `tailscale` refuses to start until a password is set. The other providers are your own programs from `PATH`; nothing is downloaded. The link is masked unless `--show-url` (the link is the address of a login page: do not paste it in a chat) |
 | `shprd web down` | stop the tunnel |
 | `shprd web status [--show-url]` | whether a tunnel is up, the provider and the masked link |
 | `shprd web sessions [--revoke ID \| --revoke-all]` | list the signed-in browsers, or end one or all |
 
-The remote settings are `web.tunnel`, `web.stable`, `web.cloudflared_name` and
-`web.cloudflared_host`. A repository's committed settings file cannot set any
+The remote settings are `web.tunnel` and `web.stable`. A repository's committed settings file cannot set any
 `web.*` key: where a shell is exposed is your decision, not a cloned repo's. See
 [Remote access](remote.md).
 

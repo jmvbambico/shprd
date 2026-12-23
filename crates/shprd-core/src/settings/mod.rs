@@ -677,13 +677,15 @@ impl TaskKey {
 ///
 /// `shprd-remote` owns the providers; this list is the words only, because the
 /// settings model sits below it. A test there keeps the two the same.
-pub const WEB_TUNNEL_WORDS: [&str; 5] = [
-    "tailscale",
-    "cloudflared",
-    "cloudflared-named",
-    "ngrok",
-    "tunnl",
-];
+pub const WEB_TUNNEL_WORDS: [&str; 5] = ["local", "cloudflared", "ngrok", "tailscale", "tunnl"];
+
+/// The `[web]` keys a file may still carry from the named-tunnel provider that
+/// was removed: read and ignored, never an error.
+const RETIRED_WEB_KEYS: [&str; 2] = ["cloudflared_name", "cloudflared_host"];
+
+/// The retired `web.tunnel` word: a file that names it reads as unset, so the
+/// default (local) applies.
+const RETIRED_WEB_TUNNEL: &str = "cloudflared-named";
 
 /// A `web.*` key: how remote access is reached.
 ///
@@ -695,28 +697,17 @@ pub enum WebKey {
     Tunnel,
     /// tunnl.gg only: ask for the stable address.
     Stable,
-    /// cloudflared-named: the tunnel's name.
-    CloudflaredName,
-    /// cloudflared-named: the hostname routed to it.
-    CloudflaredHost,
 }
 
 /// Every `web.*` key, in the order a settings UI lists them.
-pub const WEB_KEYS: [WebKey; 4] = [
-    WebKey::Tunnel,
-    WebKey::Stable,
-    WebKey::CloudflaredName,
-    WebKey::CloudflaredHost,
-];
+pub const WEB_KEYS: [WebKey; 2] = [WebKey::Tunnel, WebKey::Stable];
 
 impl WebKey {
-    /// The key's name under `[web]`, e.g. `cloudflared_name`.
+    /// The key's name under `[web]`, e.g. `tunnel`.
     pub fn name(self) -> &'static str {
         match self {
             Self::Tunnel => "tunnel",
             Self::Stable => "stable",
-            Self::CloudflaredName => "cloudflared_name",
-            Self::CloudflaredHost => "cloudflared_host",
         }
     }
 
@@ -854,7 +845,6 @@ impl Key {
             Self::Host => Kind::OneOf(&HOST_WORDS),
             Self::Web(WebKey::Tunnel) => Kind::OneOf(&WEB_TUNNEL_WORDS),
             Self::Web(WebKey::Stable) => Kind::Switch,
-            Self::Web(_) => Kind::Text,
             Self::UpdatesAuto => Kind::Switch,
             Self::SoundsEnabled => Kind::Switch,
         }
@@ -1564,6 +1554,11 @@ fn parse_sections(table: &toml::Table, origin: &str, limit: Limit) -> Result<Lay
                     reason: "must be a table".to_owned(),
                 })?;
                 for (field, value) in section {
+                    if RETIRED_WEB_KEYS.contains(&field.as_str())
+                        || (field == "tunnel" && value.as_str() == Some(RETIRED_WEB_TUNNEL))
+                    {
+                        continue;
+                    }
                     let key =
                         WebKey::parse(field).ok_or_else(|| unknown_key(origin, "web", field))?;
                     store(&mut layer, Key::Web(key), value, origin, limit)?;
@@ -1780,14 +1775,6 @@ pub fn builtin() -> Layer {
         Value::Text(WEB_TUNNEL_WORDS[0].to_owned()),
     );
     layer.set(Key::Web(WebKey::Stable), Value::Switch(false));
-    layer.set(
-        Key::Web(WebKey::CloudflaredName),
-        Value::Text(String::new()),
-    );
-    layer.set(
-        Key::Web(WebKey::CloudflaredHost),
-        Value::Text(String::new()),
-    );
     layer.set(
         Key::RolesOrder,
         Value::List(BUILTIN_ROLES.iter().map(|id| (*id).to_owned()).collect()),
@@ -2639,7 +2626,7 @@ impl Resolved {
     }
 
     /// The tunnel provider `web up` uses when none is named: one of
-    /// [`WEB_TUNNEL_WORDS`], `tailscale` when the value is not one.
+    /// [`WEB_TUNNEL_WORDS`], `local` when the value is not one.
     pub fn web_tunnel(&self) -> &str {
         let word = self.web_text(WebKey::Tunnel);
         WEB_TUNNEL_WORDS
@@ -2653,17 +2640,6 @@ impl Resolved {
         self.get(&Key::Web(WebKey::Stable))
             .and_then(|sourced| sourced.value.switch())
             .unwrap_or(false)
-    }
-
-    /// The named cloudflared tunnel's name; empty when none is set.
-    pub fn web_cloudflared_name(&self) -> &str {
-        self.web_text(WebKey::CloudflaredName)
-    }
-
-    /// The hostname routed to the named cloudflared tunnel; empty when none is
-    /// set.
-    pub fn web_cloudflared_host(&self) -> &str {
-        self.web_text(WebKey::CloudflaredHost)
     }
 
     /// Whether shprd upgrades itself when a newer release exists

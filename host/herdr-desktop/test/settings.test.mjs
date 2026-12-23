@@ -47,6 +47,7 @@ import {
   ago,
   sessionRows,
   tunnelView,
+  providerLabel,
   updatesView,
   AUTO_UPDATE_ABOUT,
   versionLine,
@@ -1204,6 +1205,28 @@ test("the remote page's words: a masked link, ages, devices and the tunnel", () 
   assert.equal(up.word, "On");
   assert.equal(up.link, "https://x.example/y");
   assert.equal(up.why, null);
+});
+
+test("the Remote providers list Default (local) first, then the rest alphabetically, and say when a password is needed", () => {
+  const providers = [
+    { id: "local", public_internet: false, needs_password: true },
+    { id: "cloudflared", public_internet: true, needs_password: true },
+    { id: "ngrok", public_internet: true, needs_password: true },
+    { id: "tailscale", public_internet: false, needs_password: false },
+    { id: "tunnl", public_internet: true, needs_password: true },
+  ];
+  const status = { on: false, starting: false, password_set: false, default_provider: "local", providers };
+  const view = tunnelView(status);
+  assert.equal(view.provider, "local");
+  assert.deepEqual(view.providers.map((entry) => entry.word), ["Default (local)", "Cloudflared", "Ngrok", "Tailscale", "Tunnl"]);
+  assert.equal(providerLabel("local"), "Default (local)");
+  assert.equal(view.needsPassword, true);
+  assert.match(view.note, /local network address, so a phone on the same network can use it/);
+  assert.match(view.note, /needs a login password first/);
+  const withPassword = tunnelView({ ...status, password_set: true });
+  assert.equal(withPassword.needsPassword, false);
+  assert.match(withPassword.note, /they still need the login password/);
+  assert.equal(tunnelView({ ...status, password_set: true }, "tailscale").note, null);
 });
 
 /** A client for the Remote page: what each route answers, and every call made. */

@@ -32,6 +32,7 @@ const ORIGIN: &str = "http://127.0.0.1:18081";
 const PASSWORD: &str = "a long enough password";
 const QUICK: &str = "fake-words-here.trycloudflare.com";
 const TAILNET: &str = "studio.tail1234.ts.net";
+const LAN: &str = "192.168.1.20:18081";
 
 #[derive(Debug, Default)]
 struct FakeClock(AtomicU64);
@@ -58,6 +59,7 @@ impl Tunnel for Fake {
     fn start(&mut self, _: SocketAddr) -> BoxFuture<'_, Result<PublicEndpoint, TunnelError>> {
         let url = match self.0 {
             Provider::Tailscale => format!("https://{TAILNET}/shprd/"),
+            Provider::Local => format!("http://{LAN}"),
             _ => format!("https://{QUICK}"),
         };
         let provider = self.0;
@@ -229,8 +231,8 @@ async fn the_status_says_what_could_be_started_and_that_nothing_is() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["on"], json!(false));
     assert_eq!(body["password_set"], json!(false));
-    assert_eq!(body["default_provider"], json!("tailscale"));
-    let providers: Vec<(&str, bool)> = body["providers"]
+    assert_eq!(body["default_provider"], json!("local"));
+    let providers: Vec<(&str, bool, bool)> = body["providers"]
         .as_array()
         .unwrap()
         .iter()
@@ -238,17 +240,18 @@ async fn the_status_says_what_could_be_started_and_that_nothing_is() {
             (
                 p["id"].as_str().unwrap(),
                 p["public_internet"].as_bool().unwrap(),
+                p["needs_password"].as_bool().unwrap(),
             )
         })
         .collect();
     assert_eq!(
         providers,
         [
-            ("tailscale", false),
-            ("cloudflared", true),
-            ("cloudflared-named", true),
-            ("ngrok", true),
-            ("tunnl", true)
+            ("local", false, true),
+            ("cloudflared", true, true),
+            ("ngrok", true, true),
+            ("tailscale", false, false),
+            ("tunnl", true, true)
         ]
     );
 }
@@ -746,4 +749,53 @@ async fn a_public_tunnel_over_the_token_is_refused_while_no_password_is_set() {
             "the refusal says why: {body}"
         );
     }
+}
+
+/// The default provider: the local network address is refused without a
+/// password, and with one it is an http link and QR code of that address whose
+/// login cookie a browser can keep over plain http.
+#[tokio::test]
+async fn the_local_address_needs_the_password_and_gives_an_http_link_and_a_plain_cookie() {
+    let fixture = Fixture::new();
+    let (status, body, _) = fixture
+        .send(fixture.token_post("/api/tunnels/start", json!({"provider": "local"})))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("no login password"),
+        "{body}"
+    );
+    assert_eq!(fixture.stranger(LAN).await, StatusCode::MISDIRECTED_REQUEST);
+
+    let fixture = fixture.with_password();
+    // No provider named: the default is the local address.
+    let (status, body, _) = fixture
+        .send(fixture.token_post("/api/tunnels/start", json!({})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["provider"], json!("local"));
+    assert_eq!(body["link"], json!(format!("http://{LAN}")));
+    assert!(body["qr_svg"].as_str().unwrap().contains("<svg"));
+    assert_eq!(fixture.stranger(LAN).await, StatusCode::UNAUTHORIZED);
+
+    let login = Request::builder()
+        .method(Method::POST)
+        .uri("/api/login")
+        .header(header::HOST, LAN)
+        .header(header::ORIGIN, format!("http://{LAN}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"password": PASSWORD}).to_string()))
+        .unwrap();
+    let (status, _, cookie) = fixture.send(login).await;
+    assert_eq!(status, StatusCode::OK);
+    let cookie = cookie.unwrap();
+    assert!(cookie.starts_with("shprd="), "{cookie}");
+    assert!(!cookie.contains("Secure"), "{cookie}");
+    fixture
+        .send(fixture.token_post("/api/tunnels/stop", json!({})))
+        .await;
+    assert_eq!(fixture.stranger(LAN).await, StatusCode::MISDIRECTED_REQUEST);
 }

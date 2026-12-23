@@ -175,6 +175,24 @@ pub fn is_loopback_request(host: Option<&str>) -> bool {
     host.map(is_loopback).unwrap_or(false)
 }
 
+/// Whether the request `host` can only be plain http: loopback, or a private
+/// network address typed as an IP (`192.168.x.x`, `10.x`, `172.16-31.x`,
+/// `169.254.x`).
+///
+/// No certificate authority issues for a private IP, so a page there is never
+/// https: the cookie must drop `Secure` and the `__Host-` prefix or the browser
+/// will not keep the login. Unlike [`is_loopback_request`] it never loosens the
+/// bearer token's `Origin` rule.
+pub fn is_plain_http_request(host: Option<&str>) -> bool {
+    let Some(host) = host else { return false };
+    if is_loopback(host) {
+        return true;
+    }
+    host_name(host)
+        .parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| ip.is_private() || ip.is_link_local())
+}
+
 /// The name part of `host[:port]`, lowercase, without a trailing dot.
 ///
 /// `[::1]:8080` keeps its brackets, which is how it appears in a `Host` header
@@ -204,6 +222,23 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn a_private_ip_is_plain_http_and_a_public_name_is_not() {
+        for host in [
+            "192.168.1.20:18080",
+            "10.0.0.5",
+            "172.16.3.4:1",
+            "127.0.0.1:1",
+        ] {
+            assert!(is_plain_http_request(Some(host)), "{host}");
+        }
+        for host in ["8.8.8.8:80", "shprd.example.com", "172.32.0.1"] {
+            assert!(!is_plain_http_request(Some(host)), "{host}");
+        }
+        assert!(!is_plain_http_request(None));
+        assert!(!is_loopback_request(Some("192.168.1.20:18080")));
+    }
 
     #[test]
     fn loopback_names_are_always_allowed_on_any_port() {
