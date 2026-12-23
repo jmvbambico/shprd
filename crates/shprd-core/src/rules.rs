@@ -2103,7 +2103,10 @@ fn check_ask_answered(
     let engine_close = matches!(actor, Actor::Engine)
         && ((ask.starts_with(crate::gate::CHECKS_STUCK_ASK_PREFIX)
             && answer == crate::state::CLOSED_CHECKS_STARTED)
-            || answer == crate::state::CLOSED_PROMPT_GONE);
+            || answer == crate::state::CLOSED_PROMPT_GONE
+            // The engine records what the person answered in the worker's own
+            // terminal: their words, not one of the card's choices.
+            || record.kind == crate::ask::AskKind::Question);
     if provenance == Provenance::Required
         && !engine_close
         && !record.options.is_empty()
@@ -6797,6 +6800,31 @@ mod tests {
             task: "a".to_string(),
             ask: "p1".to_string(),
             answer: crate::state::CLOSED_PROMPT_GONE.to_string(),
+        };
+        assert!(state.check_as(&Actor::Engine, &closing, 2_000).is_ok());
+        assert!(matches!(
+            state.check_as(&Actor::Human, &closing, 2_000),
+            Err(RuleError::AskNotAChoice { .. })
+        ));
+    }
+
+    /// SHP-23: the engine records a person's own words, answered in the worker's
+    /// terminal, on a question card; nobody else may answer outside its choices.
+    #[test]
+    fn only_the_engine_records_a_terminal_answer_on_a_question() {
+        let mut raised = ask_raised(3, "a", "q1");
+        if let EventKind::AskRaised {
+            options, ask_kind, ..
+        } = &mut raised.kind
+        {
+            *options = vec!["Yes".to_string(), "No".to_string()];
+            *ask_kind = crate::ask::AskKind::Question;
+        }
+        let state = folded(&[started(1), added(2, "a", &["src/a"], &[]), raised]);
+        let closing = EventKind::AskAnswered {
+            task: "a".to_string(),
+            ask: "q1".to_string(),
+            answer: "something else entirely".to_string(),
         };
         assert!(state.check_as(&Actor::Engine, &closing, 2_000).is_ok());
         assert!(matches!(
