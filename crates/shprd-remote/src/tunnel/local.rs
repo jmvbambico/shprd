@@ -6,7 +6,9 @@
 //! network can open `http://192.168.x.x:<port>` and sign in with the login
 //! password. The forwarder is a task of this process: it dies with the service.
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::Mutex;
 
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -47,12 +49,42 @@ pub(crate) fn lan_address() -> Option<Ipv4Addr> {
     }
 }
 
+/// The loopback source ports of the connections this forwarder has open.
+///
+/// A forwarded connection reaches the service from loopback, so its peer
+/// address alone cannot tell a visitor on the network from the person's own
+/// client. The service asks [`is_forwarded`] instead.
+static FORWARDED: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+
+fn forwarded() -> std::sync::MutexGuard<'static, BTreeSet<u16>> {
+    FORWARDED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether `peer` is a connection the local network forwarder opened to the
+/// service, so a visitor from the network and never the person's own client.
+pub fn is_forwarded(peer: SocketAddr) -> bool {
+    peer.ip().is_loopback() && forwarded().contains(&peer.port())
+}
+
+/// Takes a port out of [`FORWARDED`] when the connection ends.
+struct Forwarded(u16);
+
+impl Drop for Forwarded {
+    fn drop(&mut self) {
+        forwarded().remove(&self.0);
+    }
+}
+
 /// Accepts on `listener` and forwards every connection to `local`, until the
 /// task is dropped.
 async fn forward(listener: TcpListener, local: SocketAddr) {
     while let Ok((mut visitor, _)) = listener.accept().await {
         tokio::spawn(async move {
             if let Ok(mut service) = TcpStream::connect(local).await {
+                let _mark = service.local_addr().ok().map(|addr| {
+                    forwarded().insert(addr.port());
+                    Forwarded(addr.port())
+                });
                 let _ = tokio::io::copy_bidirectional(&mut visitor, &mut service).await;
             }
         });
@@ -168,5 +200,32 @@ mod tests {
         tunnel.stop().await.unwrap();
         assert_eq!(tunnel.status().await, TunnelState::Down);
         tunnel.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_connection_is_known_to_the_service_by_its_source_port() {
+        let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = service.local_addr().unwrap();
+        let (seen, peer) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, from) = service.accept().await.unwrap();
+            let mut buffer = [0u8; 4];
+            let _ = socket.read_exact(&mut buffer).await;
+            let _ = seen.send((from, is_forwarded(from)));
+            let _ = socket.write_all(b"pong").await;
+        });
+        let mut tunnel = LocalTunnel::new(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        let endpoint = tunnel.start(local).await.unwrap();
+        let mut visitor = TcpStream::connect(endpoint.host.as_str()).await.unwrap();
+        visitor.write_all(b"ping").await.unwrap();
+        let mut reply = [0u8; 4];
+        visitor.read_exact(&mut reply).await.unwrap();
+        let (from, forwarded_then) = peer.await.unwrap();
+        assert!(forwarded_then, "a forwarded connection reads as forwarded");
+        // A direct connection to the service is not one.
+        assert!(!is_forwarded("127.0.0.1:1".parse().unwrap()));
+        drop(visitor);
+        tunnel.stop().await.unwrap();
+        let _ = from;
     }
 }
