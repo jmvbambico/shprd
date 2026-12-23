@@ -169,7 +169,19 @@ pub(crate) fn close_stale_asks(
         // is the person's: it stays open so their answer is recorded and the
         // next attempt's brief carries it. It closes when it expires, or when
         // its task lands or is dropped.
+        // The one exception: the person answered it in the worker's own
+        // terminal (or the coordinator relayed an answer there) and the
+        // worker carried on. The worker's record holds that answer, so the
+        // card closes with it instead of staying a stale Needs you.
         if record.kind == shprd_core::ask::AskKind::Question {
+            let Some(answer) = state
+                .tasks
+                .get(task)
+                .and_then(|task| terminal_answer(env, task, &record.text))
+            else {
+                continue;
+            };
+            close_with_answer(&queue, &engine, task, ask, answer, now_ms, lines);
             continue;
         }
         // A card with an owner closes only when that process has gone: a live
@@ -192,20 +204,63 @@ pub(crate) fn close_stale_asks(
         // The card closes with its own reason, never a refusal or choice nobody
         // made; nothing is committed when the queue write fails.
         let answer = shprd_core::state::CLOSED_PROMPT_GONE.to_string();
-        if let Err(err) = queue.close(task, ask, &answer, now_ms) {
-            eprintln!("warning: could not close the card {ask} of {task}: {err}");
-            continue;
-        }
-        match engine.commit(EventKind::AskAnswered {
-            task: task.clone(),
-            ask: ask.clone(),
-            answer,
-        }) {
-            Ok(_) => lines.push(format!(
-                "closed the card {ask} of {task}: its prompt is gone"
-            )),
-            Err(err) => eprintln!("warning: could not close the card {ask} of {task}: {err}"),
-        }
+        close_with_answer(&queue, &engine, task, ask, answer, now_ms, lines);
+    }
+}
+
+/// How much of the end of a worker's record is read for an answer.
+const RECORD_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+
+/// What the person answered to the question `text` in the worker's own
+/// terminal, read from its Claude Code record, or `None` when the record shows
+/// no answer (or no record is readable).
+fn terminal_answer(env: &SpawnEnv<'_>, task: &Task, text: &str) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let attempt = task.attempts.last()?;
+    let slug = cwd_slug(TranscriptFormat::ClaudeJsonl, Path::new(&attempt.worktree));
+    let dir = env
+        .transcript_roots
+        .claude_dir()
+        .join("projects")
+        .join(slug);
+    let mut file = std::fs::File::open(newest_jsonl(&dir)?).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(RECORD_TAIL_BYTES)))
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    shprd_agents::transcript::claude_answered_question(&bytes, text)
+}
+
+/// Closes one card in the queue and the log with `answer`, as the engine.
+///
+/// Nothing is committed when the queue write fails.
+fn close_with_answer(
+    queue: &shprd_core::ask::AskQueue,
+    engine: &Ctx,
+    task: &str,
+    ask: &str,
+    answer: String,
+    now_ms: u64,
+    lines: &mut Vec<String>,
+) {
+    if let Err(err) = queue.close(task, ask, &answer, now_ms) {
+        eprintln!("warning: could not close the card {ask} of {task}: {err}");
+        return;
+    }
+    let closed_by_pane = answer == shprd_core::state::CLOSED_PROMPT_GONE;
+    match engine.commit(EventKind::AskAnswered {
+        task: task.to_string(),
+        ask: ask.to_string(),
+        answer,
+    }) {
+        Ok(_) if closed_by_pane => lines.push(format!(
+            "closed the card {ask} of {task}: its prompt is gone"
+        )),
+        Ok(_) => lines.push(format!(
+            "closed the card {ask} of {task}: answered in the worker's terminal"
+        )),
+        Err(err) => eprintln!("warning: could not close the card {ask} of {task}: {err}"),
     }
 }
 
@@ -5815,6 +5870,88 @@ project_dirs = []
             .unwrap_or_else(|err| panic!("{err}"))
             .unwrap_or_else(|| panic!("the landed task's card has an answer file: {lines:?}"));
         assert_eq!(closed.text, "a");
+    }
+
+    /// SHP-23: a question the person answered in the worker's own terminal (or
+    /// the coordinator relayed there) closes its card with that answer once the
+    /// worker's record shows it; a question still waiting stays open.
+    #[test]
+    fn a_question_answered_in_the_workers_terminal_closes_its_card() {
+        use shprd_core::ask::{Ask, AskKind, AskQueue};
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = scratch.env(&ctx, &["sh", "pi"]);
+        env.transcript_roots = shprd_agents::transcript::Roots::new(scratch.home.path(), None);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+        let worktree = state.tasks["T1"].attempts[0].worktree.clone();
+        let queue = AskQueue::for_repo(&ctx.root);
+        for (id, text) in [("answered", "Which host?"), ("waiting", "Which port?")] {
+            let ask = Ask::new(id, "T1", AskKind::Question, text, 1_000)
+                .with_options(vec!["a".to_string(), "b".to_string()])
+                .expires_at(4_102_444_800_000);
+            queue.raise(&ask).unwrap_or_else(|err| panic!("{err}"));
+            ctx.commit(EventKind::AskRaised {
+                task: "T1".to_string(),
+                ask: id.to_string(),
+                ask_kind: AskKind::Question,
+                text: text.to_string(),
+                options: vec!["a".to_string(), "b".to_string()],
+                created_at_ms: 1_000,
+                expires_at_ms: Some(4_102_444_800_000),
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+        }
+        // The worker's record: both questions asked, only the first answered
+        // (in words that are not one of the card's choices).
+        let call = |id: &str, question: &str| {
+            serde_json::json!({"type": "assistant", "message": {"role": "assistant",
+                "content": [{"type": "tool_use", "id": id, "name": "AskUserQuestion",
+                "input": {"questions": [{"header": "Q", "question": question,
+                    "multiSelect": false, "options": [{"label": "a", "description": ""}]}]}}]}})
+        };
+        let result = serde_json::json!({"type": "user", "message": {"role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content":
+            "User has answered your questions: \"Which host?\"=\"use the second one\". You can now continue with the user's answers in mind."}]}});
+        let slug = cwd_slug(TranscriptFormat::ClaudeJsonl, Path::new(&worktree));
+        let dir = env
+            .transcript_roots
+            .claude_dir()
+            .join("projects")
+            .join(slug);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|err| panic!("{err}"));
+        std::fs::write(
+            dir.join("s.jsonl"),
+            format!(
+                "{}\n{}\n{}\n",
+                call("t1", "Which host?"),
+                call("t2", "Which port?"),
+                result
+            ),
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
+
+        let mut watcher = Watcher::new(Policy::default());
+        let lines = watcher.sweep(&mux, &env, 1_700_000_000_000);
+        let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+        let answer_of = |id: &str| {
+            state.asks[&("T1".to_string(), id.to_string())]
+                .answer
+                .as_ref()
+                .map(|a| a.text.clone())
+        };
+        assert_eq!(
+            answer_of("answered").as_deref(),
+            Some("use the second one"),
+            "{lines:?}"
+        );
+        assert_eq!(answer_of("waiting"), None, "a waiting question stays open");
+        let closed = queue
+            .answer_of("T1", "answered")
+            .unwrap_or_else(|err| panic!("{err}"))
+            .unwrap_or_else(|| panic!("the queue holds the answer too"));
+        assert_eq!(closed.text, "use the second one");
     }
 
     /// NS24: only the lines under the last marker count, so an answered prompt
