@@ -2985,6 +2985,7 @@ impl Worker {
         let (live, idle, odd) = (&reading.live, &reading.idle, &reading.odd);
         let written = &reading.written;
         let index = shprd_views::cards::EscalationIndex::new(state);
+        let (config, _) = self.pass_config();
         state
             .tasks
             .keys()
@@ -2997,6 +2998,14 @@ impl Worker {
                 )
                 .unwrap_or_default();
                 signal.provider_cut = retries.get(id).cloned();
+                signal.going_back = state.tasks.get(id).is_some_and(|task| {
+                    shprd_core::tick::going_back(
+                        state,
+                        task,
+                        config.review.rounds,
+                        config.review.must_fix,
+                    )
+                });
                 signal.started_ms = started.and_then(|at| at.get(id).copied());
                 let agents = if live.contains(id) {
                     // An agent seen idle is quiet since it was first seen so: the
