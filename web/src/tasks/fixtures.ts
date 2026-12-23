@@ -119,6 +119,7 @@ export function board(state: SnapshotDto | null, extra: Partial<Board> = {}): Bo
     toasts: [],
     dismissed: new Set(),
     dismissToast: () => undefined,
+    tell: () => undefined,
     ...extra,
   };
 }

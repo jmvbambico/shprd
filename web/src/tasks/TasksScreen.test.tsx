@@ -387,7 +387,8 @@ describe("TasksScreen add a task", () => {
     for (const how of ["start", "only", "key"] as const) {
       const { api, calls } = scripted({ "POST /api/tasks": json(200, { ok: true, seq: 6 }) });
       const reload = vi.fn(async () => undefined);
-      const view = render(<TasksScreen client={api} board={board(snapshot([]), { reload })} onOpen={vi.fn()} onReview={vi.fn()} />);
+      const tell = vi.fn();
+      const view = render(<TasksScreen client={api} board={board(snapshot([]), { reload, tell })} onOpen={vi.fn()} onReview={vi.fn()} />);
       fireEvent.click(screen.getByRole("button", { name: "Add a task" }));
       const form = screen.getByRole("form", { name: "New task" });
       const primary = within(form).getByRole("button", { name: /Enter/ });
@@ -406,6 +407,10 @@ describe("TasksScreen add a task", () => {
       }
       await waitFor(() => expect(reload).toHaveBeenCalled());
       expect((calls.find((c) => c.method === "POST")?.body as { start: boolean }).start).toBe(how === "start");
+      // The toast says which: the same words whichever way the task was added.
+      expect(tell).toHaveBeenCalledWith(
+        expect.objectContaining({ title: expect.stringContaining(how === "start" ? "Added and started" : "Added, waiting for Start") }),
+      );
       view.unmount();
     }
   });
