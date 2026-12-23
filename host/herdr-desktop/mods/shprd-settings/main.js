@@ -35,6 +35,7 @@ import { Input, InputState, Textarea, TextareaState, h_flex, v_flex } from "gpui
 import {
   appHome,
   closeOverlay,
+  exec,
   knownAgents,
   layout as layoutTree,
   layoutOptions,
@@ -42,6 +43,7 @@ import {
   playSound,
   props,
   readTextFile,
+  run,
   settings as herdrSettings,
   shared,
   theme,
@@ -141,6 +143,7 @@ import {
   toggleSwitch,
 } from "./lib/panel.js";
 import { H, RADIUS, SPACE, TEXT, tone } from "./lib/tokens.js";
+import { FIRST_RUN_WORDS, ghSignedIn, openGhLogin, sameVendorLine } from "./lib/firstrun.js";
 
 /**
  * One compact grid for every line of every role: a gutter, a button just wide enough
@@ -199,6 +202,9 @@ export default class Settings extends View {
     this.scope = scopeOf(p.scope).id;
     this.settings = null;
     this.roster = null;
+    // `gh` signed in: true, false, or null when not told (not installed, or not asked yet).
+    this.ghIn = null;
+    this.readGh();
     this.live = null;
     this.restarting = null;
     this.prompts = null;
@@ -450,6 +456,7 @@ export default class Settings extends View {
       if (prompts) this.prompts = prompts;
       if (this.page === "remote") await this.readRemote();
       if (this.page === "updates") await this.readUpdates();
+      if (this.page === "tasks" && this.ghIn !== true) await this.readGh();
       if (this.wantFirst) {
         this.wantFirst = false;
         const rows = promptRows(this.prompts);
@@ -1886,6 +1893,32 @@ export default class Settings extends View {
     return this.agentsPage(t, colors);
   }
 
+  /** Asks `gh` whether it is signed in; a sign-in made in a pane shows up the next time this is asked. */
+  async readGh() {
+    const next = await ghSignedIn(exec);
+    if (next !== this.ghIn) {
+      this.ghIn = next;
+      this.cx?.notify?.();
+    }
+  }
+
+  /** The "No GitHub sign-in" line with its Sign in button, or nothing when signed in or not told. */
+  ghRow(t) {
+    if (this.ghIn !== false) return [];
+    return [
+      this.row(t, {
+        title: FIRST_RUN_WORDS.ghOut,
+        about: "Sign in to GitHub and tasks merge through pull requests.",
+        control: button(t, "gh-sign-in", FIRST_RUN_WORDS.signIn, {
+          onClick: () => {
+            openGhLogin(run);
+            this.cx.timer.after(5000, () => this.readGh());
+          },
+        }),
+      }),
+    ];
+  }
+
   /**
    * The level switch, at the top of each page a repository can own: Shepherdr's
    * `Applies to` and a dropdown (Everywhere, This repo), and under it what the
@@ -2028,6 +2061,9 @@ export default class Settings extends View {
     const list = roles(this.settings, this.roster);
     return [
       this.title(t, "Agents"),
+      ...(sameVendorLine(this.roster)
+        ? [div().id("same-vendor").pb(8).text_size(TEXT.label).line_height("17px").text_color(t.dim).child(sameVendorLine(this.roster))]
+        : []),
       ...list.map((role) => this.roleRow(t, colors, role)),
       this.addRoleRow(t),
       div().id("chain-note").pt(12).text_size(TEXT.label).line_height("17px").text_color(t.dim).child(CHAIN_NOTE),
@@ -2473,7 +2509,7 @@ export default class Settings extends View {
    */
   tasksPage(t) {
     const rows = workflowRows(this.settings);
-    return [this.title(t, "Tasks"), ...rows.map((row) => this.workflowRow(t, row))];
+    return [this.title(t, "Tasks"), ...this.ghRow(t), ...rows.map((row) => this.workflowRow(t, row))];
   }
 
   /** One workflow row, with the control its kind asks for. */

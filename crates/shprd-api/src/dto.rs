@@ -2370,6 +2370,12 @@ pub struct ProgramDto {
     /// that would start a program dims the ones it cannot find; a service that
     /// was told no `PATH` answers `false` rather than guessing.
     pub installed: bool,
+    /// The command that signs the CLI in, e.g. `claude auth login`, for a
+    /// "Sign in" button that opens a pane running it. Absent when the harness
+    /// table names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub signin_hint: Option<String>,
     /// The vendor that ships the CLI, e.g. `anthropic`.
     pub vendor: String,
     /// Whether the CLI runs other vendors' models, so a model names its own.

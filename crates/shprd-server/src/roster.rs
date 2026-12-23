@@ -229,6 +229,8 @@ fn program(
         id: spec.id.clone(),
         name: spec.name.clone(),
         installed,
+        signin_hint: Some(spec.detect.signin_hint.trim().to_owned())
+            .filter(|hint| !hint.is_empty()),
         vendor: vendor_name(spec.vendor).to_string(),
         multi_model: spec.multi_model,
         needs_provider: spec.models.provider_qualified,

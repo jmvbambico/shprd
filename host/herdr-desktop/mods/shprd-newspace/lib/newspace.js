@@ -14,6 +14,8 @@
 // Shared: the source is `mods/lib/newspace.js`; `bin/sync-shared` copies it into
 // every mod folder that imports it. Edit the source, never a copy.
 
+import { FIRST_COMMIT } from "./firstrun.js";
+
 /** The dialog's words. */
 export const WORDS = {
   title: "New space",
@@ -35,12 +37,7 @@ export const WORDS = {
 /** A new repo, as Shepherdr's: `main`, one empty commit, no hooks or signing in the way. */
 export const NEW_REPO = [
   ["init", "-q", "--initial-branch=main"],
-  [
-    "-c", "user.useConfigOnly=false",
-    "-c", "core.hooksPath=/dev/null",
-    "-c", "commit.gpgsign=false",
-    "commit", "-q", "--allow-empty", "-m", "First commit",
-  ],
+  FIRST_COMMIT,
 ];
 
 /** A path as the dialog shows it: from home as `~`. */
