@@ -83,7 +83,7 @@ describe("run status bar states", () => {
 
   it("ready with no pull request: Close run is the button", () => {
     render(<RunStrip client={api()} board={board(snapshot([], { run_end: { can_close: true, leaves: [] } }))} />);
-    expect(screen.getByTestId("run-strip").textContent).toContain("All 0 landed");
+    expect(screen.getByTestId("run-strip").textContent).toContain("Nothing left to land");
     expect(screen.getByRole("button", { name: "Close run" })).toBeDefined();
     expect(screen.queryByRole("button", { name: "More run actions" })).toBeNull();
   });

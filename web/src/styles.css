@@ -5372,6 +5372,11 @@ textarea.input {
   color: var(--h-background);
 }
 
+.run-button.solid:hover:not(:disabled) {
+  background: var(--h-foreground);
+  opacity: 0.9;
+}
+
 .run-button:disabled {
   opacity: 0.5;
   cursor: default;

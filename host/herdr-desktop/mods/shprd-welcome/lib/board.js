@@ -958,7 +958,7 @@ export function runStrip(state) {
     const landed = pr?.landed ?? done;
     const url = typeof pr?.url === "string" && pr.url.startsWith("http") ? pr.url : null;
     const action = pr ? "review" : "close";
-    return { ...base, kind: "landed", word: `All ${landed} landed`, tone: "green", action, canEnd, canClose: canClose && action !== "close", url, fill: 1 };
+    return { ...base, kind: "landed", word: landed === 0 ? "Nothing left to land" : `All ${landed} landed`, tone: "green", action, canEnd, canClose: canClose && action !== "close", url, fill: 1 };
   }
   if (state.paused === true) return { ...base, kind: "paused", word: progress("Paused"), tone: "amber", action: "resume", canEnd, fill };
   return { ...base, kind: "running", word: progress("Running"), tone: "sky", action: "pause", canEnd, fill };
