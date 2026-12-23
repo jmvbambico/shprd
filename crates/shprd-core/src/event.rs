@@ -327,6 +327,18 @@ pub fn is_proof_file(path: &str) -> bool {
     }
 }
 
+/// Whether a proof path names a picture, by its extension.
+///
+/// The review packet and the run's pull request body both ask this one
+/// predicate, so the screenshots a reviewer could not see are the ones the
+/// pull request lists for the person.
+pub fn is_image_proof(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"]
+        .iter()
+        .any(|ext| lower.ends_with(&format!(".{ext}")))
+}
+
 /// The extensions a review packet copies as proof: the pictures and notes a
 /// reviewer can read.
 pub const PACKET_PROOF_EXTENSIONS: [&str; 7] = ["png", "jpg", "jpeg", "gif", "webp", "md", "txt"];
