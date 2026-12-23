@@ -20,6 +20,7 @@ import * as herdr from "herdr";
 import { NEW_REPO, WORDS, assistantTabArgs, base, madeOf, offersRepo, pathOf, spaceNewArgs, tilde } from "./lib/newspace.js";
 import { H, RADIUS, TEXT } from "./lib/tokens.js";
 import { ensureClient } from "./lib/client.js";
+import { FIRST_RUN_WORDS, createGithubRepo, ghSignedIn, offersGithub } from "./lib/firstrun.js";
 
 const { closeOverlay, exec, home, props, run, spaces, theme } = herdr;
 
@@ -30,6 +31,9 @@ export default class NewSpace extends View {
     this.exists = new Map();
     this.repo = new Map();
     this.makeRepo = true;
+    // "Create GitHub repo": off until asked, and offered only once `gh` is known to be signed in.
+    this.makeGithub = false;
+    this.ghIn = null;
     this.busy = false;
     this.error = "";
     this.input = InputState.new({ placeholder: WORDS.placeholder, value: tilde(String(props()?.folder ?? this.home), this.home) });
@@ -51,6 +55,10 @@ export default class NewSpace extends View {
     this.input.focus();
     cx.timer.after(300, () => this.input.focus());
     this.check(cx);
+    cx.spawn(async (cx) => {
+      this.ghIn = await ghSignedIn(exec);
+      cx.notify();
+    });
   }
 
   /** The folder the field names, once it is known whether it exists. */
@@ -77,6 +85,14 @@ export default class NewSpace extends View {
       this.repo.set(path, git ? git.code === 0 && git.stdout.trim() === "true" : null);
       cx.notify();
     });
+  }
+
+  /** Whether "Create GitHub repo" shows: the folder is or is about to be a repo, and `gh` is signed in. */
+  githubOffered(folder) {
+    if (!folder) return false;
+    const isRepo = this.repo.get(folder) === true;
+    const willBe = offersRepo(folder, this.repo.get(folder), this.home) && this.makeRepo;
+    return offersGithub(isRepo || willBe, this.ghIn);
   }
 
   /** Browse…: the system's folder picker, into the field. */
@@ -126,6 +142,10 @@ export default class NewSpace extends View {
             if (done.code !== 0) throw new Error(WORDS.cantRepo(done.stderr.trim().split("\n").pop()));
           }
           this.repo.set(folder, true);
+        }
+        if (this.githubOffered(folder) && this.makeGithub) {
+          await createGithubRepo(exec, folder);
+          this.makeGithub = false;
         }
         // A folder that already has a space is selected, not given a second one.
         // Compared as the folders they are (symlinks resolved), not as strings (ND18).
@@ -239,9 +259,9 @@ export default class NewSpace extends View {
     const folder = this.folder();
     const note = field && this.exists.get(field) === false ? WORDS.missing : "";
     const offered = offersRepo(folder, this.repo.get(folder), this.home);
-    const line = h_flex().h(20).flex_none().gap(8).items_center().text_size(TEXT.label);
+    const line = () => h_flex().h(20).flex_none().gap(8).items_center().text_size(TEXT.label);
     const repoLine = offered
-      ? line
+      ? line()
           .id("make-repo")
           .cursor_pointer()
           .on_click((_e, cx) => {
@@ -251,8 +271,19 @@ export default class NewSpace extends View {
           .child(div().flex_none().text_color(t.foreground).child(`${this.makeRepo ? "☑" : "☐"} ${WORDS.makeRepo}`))
           .child(div().min_w(0).truncate().text_color(t.dim).child(WORDS.makeRepoWhy))
       : folder && this.repo.get(folder) === true
-        ? line.text_color(t.dim).child(div().min_w(0).truncate().child(WORDS.isRepo))
-        : line;
+        ? line().text_color(t.dim).child(div().min_w(0).truncate().child(WORDS.isRepo))
+        : line();
+    const githubLine = this.githubOffered(folder)
+      ? line()
+          .id("make-github")
+          .cursor_pointer()
+          .on_click((_e, cx) => {
+            this.makeGithub = !this.makeGithub;
+            cx.notify();
+          })
+          .child(div().flex_none().text_color(t.foreground).child(`${this.makeGithub ? "☑" : "☐"} ${FIRST_RUN_WORDS.createRepo}`))
+          .child(div().min_w(0).truncate().text_color(t.dim).child(FIRST_RUN_WORDS.createRepoWhy))
+      : line();
     return v_flex()
       .id("newspace")
       .track_focus(this.handle)
@@ -292,6 +323,7 @@ export default class NewSpace extends View {
       )
       .child(div().h(18).flex_none().text_size(TEXT.label).text_color(t.dim).child(note))
       .child(repoLine)
+      .child(githubLine)
       .child(div().flex_1())
       .child(
         h_flex()

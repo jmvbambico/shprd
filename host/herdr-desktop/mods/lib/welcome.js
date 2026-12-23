@@ -11,6 +11,7 @@
 
 import { foreignTab, shprdCoordinatorTab } from "./tabstrip.js";
 import { keyText } from "./keybinds.js";
+import { FIRST_RUN_WORDS, detectedVendors, sameVendorLine } from "./firstrun.js";
 
 /** The shared key the tab bar publishes the verdict under: `{space, folder}` or null. */
 export const WELCOME_KEY = "shprd.welcome";
@@ -80,4 +81,45 @@ export function welcomeRows(list, { layout = "shprd", mac = false } = {}) {
       : null;
     return { ...button, keys: found ? keyText(found.keys ?? "", mac) : "" };
   });
+}
+
+/**
+ * The first-run checklist the card shows above its buttons: what is ready and what
+ * is not, each not-ready line with the button that fixes it. `facts` is what the
+ * card read: `ghIn` (true, false, or null when unknown), `roster` (`GET /api/roster`
+ * or null before it answers) and `noCommit` (the space's repository has no commit).
+ *
+ * A row is `{id, done, text, action}`; `action` is `{id, label}` or null. Rows for
+ * what is not known yet are left out rather than guessed.
+ */
+export function checklistRows({ ghIn = null, roster = null, noCommit = null } = {}) {
+  const rows = [];
+  if (ghIn === true) rows.push({ id: "gh", done: true, text: FIRST_RUN_WORDS.ghIn, action: null });
+  else if (ghIn === false) {
+    rows.push({ id: "gh", done: false, text: FIRST_RUN_WORDS.ghOut, action: { id: "gh-login", label: FIRST_RUN_WORDS.signIn } });
+  }
+  if (noCommit === true) {
+    rows.push({
+      id: "commit",
+      done: false,
+      text: FIRST_RUN_WORDS.noCommit,
+      action: { id: "first-commit", label: FIRST_RUN_WORDS.makeCommit },
+    });
+  }
+  if (roster) {
+    const installed = (roster.programs ?? []).filter((program) => program?.installed === true);
+    if (installed.length === 0) rows.push({ id: "agents", done: false, text: FIRST_RUN_WORDS.noAgent, action: null });
+    for (const program of installed) {
+      const hint = String(program.signin_hint ?? "").trim();
+      rows.push({
+        id: `agent-${program.id}`,
+        done: false,
+        text: `${program.name ?? program.id} found`,
+        action: hint ? { id: `agent-login:${program.id}`, label: FIRST_RUN_WORDS.signIn } : null,
+      });
+    }
+    const line = sameVendorLine(roster);
+    if (line && detectedVendors(roster).length === 1) rows.push({ id: "vendor", done: false, text: line, action: null });
+  }
+  return rows;
 }

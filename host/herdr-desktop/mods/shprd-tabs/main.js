@@ -361,7 +361,7 @@ export default class Tabs extends View {
       // The centre's empty screen: published only when the verdict changes.
       const want = welcomeWanted(space, panes(), servedRows);
       const now = shared(WELCOME_KEY)?.space ?? null;
-      if (want !== now) setShared(WELCOME_KEY, want ? { space: want } : null);
+      if (want !== now) setShared(WELCOME_KEY, want ? { space: want, folder: space?.folder ?? null } : null);
     } catch {
       // A window that cannot answer now is asked again on the next draw.
     }
