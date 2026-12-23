@@ -16,6 +16,7 @@ import Chat from "../mods/shprd-chat/main.js";
 import { empty as emptyChat } from "../mods/lib/chat.js";
 import { RepoCache } from "../mods/lib/client.js";
 import { paneState } from "../mods/lib/board.js";
+import { tasksMenu } from "../mods/lib/menu.js";
 
 // The window's space list is shared module state: leave it empty for the next file.
 afterEach(() => herdr.setSpaces([]));
@@ -34,7 +35,8 @@ function pane() {
   return view;
 }
 
-const board = (...ids) => ({ seq: 1, tasks: ids.map((id) => ({ id, status: "queued", derived: { status: "to_do" } })) });
+const RUN = { id: "r1", repo: "/work/shop", base_branch: "main", integration_branch: "integration/r1" };
+const board = (...ids) => ({ seq: 1, run: RUN, finished: false, tasks: ids.map((id) => ({ id, status: "queued", derived: { status: "to_do" } })) });
 
 test("the pane's body: cached list, loading only where tasks exist, empty at once, neutral while unknown", () => {
   assert.equal(paneState({ cached: true, count: 0 }), "list", "a cached board is shown whatever the count says");
@@ -316,11 +318,12 @@ test("End run names the tasks it leaves and sends run.end with them on the perso
   record(true);
   try {
     let nodes = walk(view.render());
-    assert.ok(nodes.some((n) => n.idv === "tasks-end-run"), "End run is offered with tasks unfinished");
     assert.ok(!nodes.some((n) => n.idv === "tasks-close-run"), "Close run is not");
-    view.beginEndRun("end");
+    assert.deepEqual(tasksMenu({ menu: "group", items: [], group: false, end: true }).map((r) => r.label ?? r.heading), ["Run", "End run…"], "End run is in the ⋯ menu");
+    herdr.setShared("tasks.choice", { menu: "run", key: "end", at: Date.now() });
+    view.takeChoice();
     nodes = walk(view.render());
-    assert.match(JSON.stringify(nodes), /T1 \(working, branch shprd\/r1\/T1\)/, "the confirm names what it leaves");
+    assert.match(JSON.stringify(nodes), /T1, working/, "the confirm names what it leaves");
     assert.deepEqual(calls, [], "nothing is sent before the confirm");
   } finally {
     record(false);

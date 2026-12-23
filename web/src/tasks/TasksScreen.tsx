@@ -20,6 +20,7 @@ import type { NewTaskDto, TaskDto, TaskModeDto } from "../gen";
 import { counts, filterChips, isLive, listView, look, modeLabel, newTask, progressOf, ref, rowActions, secondLine, STATUS } from "./board";
 import { InlinePassword } from "../screens/InlinePassword";
 import { Glyph } from "./Glyph";
+import { RunStrip, StartRunBlock } from "./RunStrip";
 import { reason, type Board } from "./useBoard";
 
 /** What the screen needs. */
@@ -64,6 +65,8 @@ function save(key: string, value: unknown): void {
 /** The Tasks screen. */
 export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, onDrop, reauthed = 0, reauthCancelled = 0 }: TasksScreenProps) {
   const { state } = board;
+  // No run: no search box or chips, just the block that starts one.
+  const noRun = state !== null && state.run === null;
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<string>(() => load("filter", "all"));
   const [shut, setShut] = useState<ReadonlySet<string>>(() => new Set(load<string[]>("shut", [])));
@@ -73,9 +76,6 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
   const [adding, setAdding] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [olderOpen, setOlderOpen] = useState(false);
-  // Start run: the id proposed to the person, set while their confirm is awaited.
-  const [proposed, setProposed] = useState<string | null>(null);
-  const [starting, setStarting] = useState(false);
   // A row verb in flight: a second click on the same task posts nothing.
   const sending = useRef(new Set<string>());
 
@@ -156,58 +156,6 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
     }
   }
 
-  /** The person's click on Start run's confirm: the service cuts the branch and starts the run. */
-  async function startRun(runId: string) {
-    setStarting(true);
-    setActionError(null);
-    try {
-      await client.action({ kind: "run.start", run_id: runId });
-      setProposed(null);
-      await board.reload();
-    } catch (failure) {
-      setActionError(`run.start ${runId}: ${reason(failure)}`);
-    } finally {
-      setStarting(false);
-    }
-  }
-
-  const [pausing, setPausing] = useState(false);
-  async function togglePause(paused: boolean) {
-    setPausing(true);
-    setActionError(null);
-    try {
-      await client.action({ kind: paused ? "run.resume" : "run.pause" });
-      await board.reload();
-    } catch (failure) {
-      setActionError(`${paused ? "Resume" : "Pause"}: ${reason(failure)}`);
-    } finally {
-      setPausing(false);
-    }
-  }
-
-  // Close run / End run: which confirm is open, and whether its verb is running.
-  const [ending, setEnding] = useState<"close" | "end" | null>(null);
-  const [ended, setEnded] = useState(false);
-  const runEnd = board.state?.run_end;
-  async function endRun() {
-    if (ending === null) {
-      return;
-    }
-    setEnded(true);
-    setActionError(null);
-    try {
-      await client.action(
-        ending === "close" ? { kind: "run.close" } : { kind: "run.end", tasks: (runEnd?.leaves ?? []).map((left) => left.task) },
-      );
-      setEnding(null);
-      await board.reload();
-    } catch (failure) {
-      setActionError(`${ending === "close" ? "Close run" : "End run"}: ${reason(failure)}`);
-    } finally {
-      setEnded(false);
-    }
-  }
-
   return (
     <section className="card tasks" aria-labelledby="screen-heading">
       <header className="tasks-head">
@@ -224,42 +172,7 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
             {tally.ready}
           </span>
         ) : null}
-        {board.state?.paused ? (
-          <span className="count-badge" data-tone="amber" role="status">
-            Paused
-          </span>
-        ) : null}
         <span className="grow" />
-        {board.state !== null && !board.state.finished ? (
-          <button
-            type="button"
-            className="quiet-text"
-            disabled={pausing}
-            title={
-              board.state.paused
-                ? "Start and land tasks again"
-                : "Stop starting new tasks and landing; running workers keep going"
-            }
-            onClick={() => void togglePause(board.state?.paused === true)}
-          >
-            {board.state.paused ? "Resume" : "Pause"}
-          </button>
-        ) : null}
-        {runEnd?.can_close ? (
-          <button type="button" className="quiet-text" onClick={() => setEnding("close")}>
-            Close run
-          </button>
-        ) : null}
-        {runEnd && runEnd.leaves.length > 0 ? (
-          <button
-            type="button"
-            className="quiet-text"
-            title="End the run now and keep the branches of what it leaves"
-            onClick={() => setEnding("end")}
-          >
-            End run (keep branches)
-          </button>
-        ) : null}
         {!adding ? (
           <button type="button" className="icon-button" aria-label="Add a task" onClick={() => setAdding(true)}>
             +
@@ -267,34 +180,10 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
         ) : null}
       </header>
 
-      {ending !== null && runEnd ? (
-        <div className="note" data-testid="end-run">
-          {ending === "close" ? (
-            <p>
-              Close run {board.state?.run?.id}? Every task landed or was dropped, so nothing is left behind.
-              {runEnd.close_note ? ` ${runEnd.close_note}.` : ""}
-            </p>
-          ) : (
-            <>
-              <p>End run {board.state?.run?.id} and leave these tasks? Their branches are kept.</p>
-              <ul>
-                {runEnd.leaves.map((left) => (
-                  <li key={left.task}>
-                    {left.task} ({left.status}, {left.branch ? `branch ${left.branch}` : "no branch: it never started"})
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
-          <button type="button" className="quiet-text" disabled={ended} onClick={() => void endRun()}>
-            {ending === "close" ? "Confirm close run" : "Confirm end run"}
-          </button>
-          <button type="button" className="quiet-text" disabled={ended} onClick={() => setEnding(null)}>
-            Cancel
-          </button>
-        </div>
-      ) : null}
+      <RunStrip client={client} board={board} />
 
+      {noRun ? null : (
+      <>
       <div className="tasks-search">
         <span aria-hidden="true" className="tasks-search-glyph">
           ⌕
@@ -351,6 +240,9 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
         </ul>
       ) : null}
 
+      </>
+      )}
+
       <div className="tasks-body">
         {board.stale && board.state !== null ? (
           <p className="tasks-stale" role="status">
@@ -390,26 +282,7 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
             </button>
           </div>
         ) : state !== null && state.run === null ? (
-          <div className="note" data-testid="start-run">
-            <p>No run is open.</p>
-            {proposed === null ? (
-              <button type="button" className="quiet-text" onClick={() => setProposed(`r${Math.floor(Date.now() / 1000)}`)}>
-                Start run
-              </button>
-            ) : (
-              <>
-                <p className="dim">
-                  Start run {proposed}? It cuts integration/{proposed} from the release target, pushes it and starts the run on it.
-                </p>
-                <button type="button" className="quiet-text" disabled={starting} onClick={() => void startRun(proposed)}>
-                  Confirm start run
-                </button>
-                <button type="button" className="quiet-text" disabled={starting} onClick={() => setProposed(null)}>
-                  Cancel
-                </button>
-              </>
-            )}
-          </div>
+          <StartRunBlock client={client} board={board} />
         ) : (state?.tasks ?? []).length === 0 && view.groups.length === 0 && !searching ? (
           <div className="note">
             <p>No tasks yet.</p>
