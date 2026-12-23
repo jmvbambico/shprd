@@ -244,7 +244,14 @@ pub fn readings(
         if live.contains(id) {
             last = last.max(written.get(id).copied().unwrap_or(now_ms));
         }
-        let mut one = reading(&space, task, row, signal, last);
+        let mut one = reading(
+            &space,
+            task,
+            question_of(state, id, now_ms),
+            row,
+            signal,
+            last,
+        );
         one.live = live.contains(id);
         one.stop_confirmed = signal.stopped || exit_recorded(events, id);
         snapshot.insert(id.clone(), one);
@@ -277,6 +284,7 @@ fn exit_recorded(events: &[impl std::borrow::Borrow<Event>], task: &str) -> bool
 fn reading(
     space: &str,
     task: &Task,
+    question: Option<Mark>,
     row: &Derived,
     signal: &TaskSignal,
     last_activity_ms: u64,
@@ -292,11 +300,43 @@ fn reading(
         outcome: outcome(task),
         review_failed: review_failed(task),
         backup: backup(task),
+        question,
         last_activity_ms,
         attempt: task.latest_attempt().map(|attempt| attempt.n),
         stop_confirmed: false,
         live: false,
     }
+}
+
+/// The oldest question of `task` still waiting on the coordinator, as news.
+///
+/// The words carry the verbs to answer it, so the coordinator needs nothing
+/// else to act: answer it, or hand it to the person when it is theirs to decide.
+fn question_of(state: &RunState, task: &str, now_ms: u64) -> Option<Mark> {
+    let ask = state
+        .asks
+        .values()
+        .filter(|ask| ask.task == task && ask.is_open_at(now_ms))
+        .filter(|ask| state.awaits_coordinator(&ask.task, &ask.id))
+        .min_by_key(|ask| ask.raised_seq)?;
+    let choices = if ask.options.is_empty() {
+        String::new()
+    } else {
+        format!(" Choices: {}.", ask.options.join(" | "))
+    };
+    let kind = match ask.kind {
+        shprd_core::ask::AskKind::Plan => "offers a plan",
+        _ => "asks",
+    };
+    Some(Mark {
+        id: format!("{}:{}", ask.id, ask.raised_seq),
+        words: format!(
+            "{kind} \"{}\".{choices} Answer it yourself with `shprd agent answer --task {task} \"<answer>\"`, \
+             unless it is the person's decision (product direction, money, credentials, anything irreversible): \
+             then pass it on with `shprd agent answer --task {task} --escalate` and tell the person in one line",
+            ask.text.trim().chars().take(400).collect::<String>()
+        ),
+    })
 }
 
 /// The space a pass serves: the repository, by the directory name that also

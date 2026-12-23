@@ -97,6 +97,9 @@ pub enum NewsEvent {
     WorkingAgain,
     /// A backup program took over from a cut-off agent.
     Backup,
+    /// A worker asked a question or offered a plan: the coordinator answers it,
+    /// or passes it to the person.
+    Question,
 }
 
 impl NewsEvent {
@@ -112,12 +115,13 @@ impl NewsEvent {
             Self::Stalled => "stalled",
             Self::WorkingAgain => "working-again",
             Self::Backup => "backup",
+            Self::Question => "question",
         }
     }
 
     /// Every kind of news, the one list [`NewsEvent::reaches_coordinator`] is
     /// tested against.
-    pub const ALL: [NewsEvent; 9] = [
+    pub const ALL: [NewsEvent; 10] = [
         Self::Started,
         Self::NeedsYou,
         Self::HandedIn,
@@ -127,6 +131,7 @@ impl NewsEvent {
         Self::Stalled,
         Self::WorkingAgain,
         Self::Backup,
+        Self::Question,
     ];
 
     /// Whether this kind is typed into the coordinator's chat.
@@ -138,7 +143,7 @@ impl NewsEvent {
     /// a review round the tick answers itself) stays on the board and in the log.
     pub fn reaches_coordinator(self) -> bool {
         match self {
-            Self::NeedsYou | Self::Failed | Self::Stalled => true,
+            Self::NeedsYou | Self::Failed | Self::Stalled | Self::Question => true,
             Self::Started
             | Self::HandedIn
             | Self::ReviewFailed
@@ -160,6 +165,7 @@ impl NewsEvent {
             Self::Stalled => "went quiet",
             Self::WorkingAgain => "its agent is at work again",
             Self::Backup => "a backup took over",
+            Self::Question => "a worker asked",
         }
     }
 }
@@ -202,6 +208,9 @@ pub struct Reading {
     pub review_failed: Option<Mark>,
     /// A backup program that took over, when one did and nobody was told.
     pub backup: Option<Mark>,
+    /// The oldest worker question still waiting on the coordinator, when one is.
+    /// Its id is the ask's, so the same question is told once.
+    pub question: Option<Mark>,
     /// When anything last happened to it, ms since the epoch: what the quiet
     /// half of the stall rule counts from. `0` when nothing is known.
     ///
@@ -246,6 +255,7 @@ impl Reading {
             outcome: None,
             review_failed: None,
             backup: None,
+            question: None,
             last_activity_ms: 0,
             attempt: None,
             stop_confirmed: false,
@@ -303,6 +313,9 @@ struct Seen {
     review_failed: Option<String>,
     /// The last backup mark it carried.
     backup: Option<String>,
+    /// The last worker question it carried.
+    #[serde(default)]
+    question: Option<String>,
     /// The attempt whose agent was read as stopped on the pass before, when it
     /// was: a stop is told only when a second pass reads it the same way, so a
     /// worker missing for a single pass (a send-back or a retry starting its
@@ -347,6 +360,11 @@ impl Seen {
                 .as_ref()
                 .map(|mark| mark.id.clone())
                 .or_else(|| prev.and_then(|seen| seen.backup.clone())),
+            question: reading
+                .question
+                .as_ref()
+                .map(|mark| mark.id.clone())
+                .or_else(|| prev.and_then(|seen| seen.question.clone())),
             stop_seen: None,
             stop_since_ms: None,
             stop_activity_ms: None,
@@ -365,6 +383,8 @@ enum Holds {
     Stalled(String),
     /// The newest failed review is still this one.
     ReviewFailed(String),
+    /// The worker's question is still waiting on the coordinator.
+    Question(String),
     /// The task still reads as stopped, and this is still its newest attempt.
     Stopped(u32),
     /// The task still reads as stopped on this attempt and nothing has happened
@@ -424,6 +444,10 @@ impl Item {
                     && stop_key(reading) == *attempt
                     && reading.last_activity_ms <= *activity_ms
             }),
+            Holds::Question(mark) => current
+                .get(&self.task)
+                .and_then(|reading| reading.question.as_ref())
+                .is_some_and(|question| question.id == *mark),
             Holds::ReviewFailed(mark) => current
                 .get(&self.task)
                 .and_then(|reading| reading.review_failed.as_ref())
@@ -553,6 +577,15 @@ impl News {
                     NewsEvent::Backup,
                     line(task, reading, NewsEvent::Backup, Some(&backup.words)),
                     Holds::Always,
+                ));
+            }
+            if let Some(question) = &reading.question
+                && prev.question.as_deref() != Some(question.id.as_str())
+            {
+                lines.push((
+                    NewsEvent::Question,
+                    line(task, reading, NewsEvent::Question, Some(&question.words)),
+                    Holds::Question(question.id.clone()),
                 ));
             }
             if let Some(failed) = &reading.review_failed
@@ -864,7 +897,10 @@ fn stop_key(reading: &Reading) -> u32 {
 /// nobody was told it yet, and the worker taking it up in the same moment does
 /// not make it untrue.
 fn stands_apart(event: NewsEvent) -> bool {
-    matches!(event, NewsEvent::Backup | NewsEvent::ReviewFailed)
+    matches!(
+        event,
+        NewsEvent::Backup | NewsEvent::ReviewFailed | NewsEvent::Question
+    )
 }
 
 /// Which line a status change is, if any (Shepherdr's `news_state()` and the
@@ -955,6 +991,7 @@ fn line(task: &str, reading: &Reading, event: NewsEvent, words: Option<&str>) ->
         NewsEvent::Stalled => format!("{task} {} ({title})", why()),
         NewsEvent::WorkingAgain => format!("{task} is working again: {} ({title})", why()),
         NewsEvent::Backup => format!("{task} backup: {} ({title})", why()),
+        NewsEvent::Question => format!("{task} asks you: {} ({title})", why()),
     };
     let body = match settle_choices(task, reading, event) {
         Some(choices) => format!(
@@ -1670,6 +1707,45 @@ mod tests {
         );
     }
 
+    /// A worker's question reaches the coordinator as its own line, once, and
+    /// stops being told when the question is answered or passed on.
+    #[test]
+    fn a_workers_question_is_told_to_the_coordinator_once() {
+        let mut asking = reading("repo", DerivedStatus::Working);
+        asking.question = Some(Mark {
+            id: String::from("q1:7"),
+            words: String::from("asks \"Keep two arguments?\". Answer it yourself"),
+        });
+        let mut news = after_first_look(snapshot(vec![(
+            "T1",
+            reading("repo", DerivedStatus::Working),
+        )]));
+        let current = snapshot(vec![("T1", asking.clone())]);
+        news.observe(NOW + 1_000, &current);
+        news.observe(NOW + 2_000, &current);
+        let batches = settled_at(&mut news, NOW + 20_000, &current);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].items.len(), 1, "told once, not every pass");
+        assert_eq!(batches[0].items[0].event, NewsEvent::Question);
+        assert!(NewsEvent::Question.reaches_coordinator());
+        let text = batches[0].text();
+        assert!(text.contains("event=\"question\""), "{text}");
+        assert!(
+            text.contains("T1 asks you: asks \"Keep two arguments?\""),
+            "{text}"
+        );
+
+        // Answered before it was told: the line is dropped.
+        let mut news = after_first_look(snapshot(vec![(
+            "T1",
+            reading("repo", DerivedStatus::Working),
+        )]));
+        news.observe(NOW + 1_000, &snapshot(vec![("T1", asking)]));
+        let answered = snapshot(vec![("T1", reading("repo", DerivedStatus::Working))]);
+        news.observe(NOW + 2_000, &answered);
+        assert!(settled_at(&mut news, NOW + 20_000, &answered).is_empty());
+    }
+
     /// A task's title in an agent's words can never close the line's tag.
     #[test]
     fn a_title_can_never_close_the_tag() {
@@ -2047,9 +2123,9 @@ mod tests {
 
     #[test]
     fn every_kind_is_in_the_list() {
-        assert_eq!(NewsEvent::ALL.len(), 9);
+        assert_eq!(NewsEvent::ALL.len(), 10);
         let names: std::collections::BTreeSet<_> =
             NewsEvent::ALL.iter().map(|kind| kind.name()).collect();
-        assert_eq!(names.len(), 9);
+        assert_eq!(names.len(), 10);
     }
 }

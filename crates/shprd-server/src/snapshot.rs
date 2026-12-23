@@ -779,6 +779,9 @@ pub(crate) fn open_asks(state: &RunState, now_ms: u64) -> Vec<AskDto> {
         .asks
         .values()
         .filter(|ask| ask.is_open_at(now_ms))
+        // A worker's question waits on the coordinator first: no card until the
+        // coordinator passes it on.
+        .filter(|ask| !state.awaits_coordinator(&ask.task, &ask.id))
         // A finished task has nothing left to decide, except a proposal to
         // close the run: that card is the run's, and hangs on a landed task
         // exactly when the run's work is done.
@@ -881,6 +884,7 @@ fn task_of_indexed(
             progress: status.progress,
             seq: status.seq,
         }),
+        coordinator_ask: coordinator_ask(state, &task.id),
         attempts: task.attempts.iter().map(attempt).collect(),
         pr: task.pr.as_ref().map(|pr| task_pr(state, task, pr)),
         space: None,
@@ -906,6 +910,26 @@ fn task_of_indexed(
         added_at_ms: task.added_at_ms,
         touched_at_ms: task.touched_at_ms,
     }
+}
+
+/// The newest question of `task` that sits with the coordinator: still waiting
+/// on it, or answered by it. A question passed on to the person is a card, not
+/// this.
+fn coordinator_ask(state: &RunState, task: &str) -> Option<shprd_api::dto::CoordinatorAskDto> {
+    state
+        .asks
+        .values()
+        .filter(|ask| ask.task == task)
+        .filter(|ask| {
+            state.awaits_coordinator(&ask.task, &ask.id)
+                || state.answered_by_coordinator(&ask.task, &ask.id)
+        })
+        .max_by_key(|ask| ask.raised_seq)
+        .map(|ask| shprd_api::dto::CoordinatorAskDto {
+            id: ask.id.clone(),
+            question: ask.text.clone(),
+            answer: ask.answer.as_ref().map(|answer| answer.text.clone()),
+        })
 }
 
 /// Why landing would refuse a live task now, in the rule's own words.

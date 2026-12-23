@@ -104,6 +104,7 @@ import {
   hasArtifacts,
   mustLeavePr,
   reportLine,
+  coordinatorLine,
   terminalChild,
   terminalReachable,
   threadAgent,
@@ -1053,6 +1054,18 @@ test("the head's Review is the Ready row's Review, and its status line is the ag
   assert.equal(reportLine({ last_status: { message: " Fixing the tests ", progress: 40 } }), "Fixing the tests · 40%");
   assert.equal(reportLine({ last_status: { message: "Done" } }), "Done");
   assert.equal(reportLine({}), null);
+});
+
+test("the head shows the worker's question to the coordinator and its answer", () => {
+  assert.equal(
+    coordinatorLine({ coordinator_ask: { id: "q", question: "Keep two arguments?", answer: "Keep two arguments" } }),
+    "Coordinator answered: Keep two arguments (asked: Keep two arguments?)",
+  );
+  assert.equal(
+    coordinatorLine({ coordinator_ask: { id: "q", question: "Keep two arguments?" } }),
+    "Asked the coordinator: Keep two arguments?",
+  );
+  assert.equal(coordinatorLine({}), null);
 });
 
 test("the changed files are the biggest first, and a binary file says so", () => {

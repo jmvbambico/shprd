@@ -1429,3 +1429,58 @@ const TERMINAL_COMMAND_PHRASES: &[&str] = &[
     "run this in a terminal",
     "in their terminal",
 ];
+
+/// SHP-26: a worker's question goes to the coordinator first, and a permission
+/// for a destructive or out-of-worktree action still goes to the person. The
+/// old "never answer a plan in the worker's place" rule is replaced by it.
+#[test]
+fn the_prompts_say_a_workers_question_goes_to_the_coordinator_first() {
+    assert_eq!(
+        digest(ASSISTANT_M14_PRE_COORDINATOR_ASKS.as_bytes()),
+        ASSISTANT_M14_PRE_COORDINATOR_ASKS_DIGEST
+    );
+    assert_eq!(
+        digest(WORKER_M14_PRE_COORDINATOR_ASKS.as_bytes()),
+        WORKER_M14_PRE_COORDINATOR_ASKS_DIGEST
+    );
+    let assistant = shipped_prompt("assistant").expect("shipped");
+    assert!(
+        assistant
+            .old
+            .contains(&ASSISTANT_M14_PRE_COORDINATOR_ASKS_DIGEST)
+    );
+    for needle in [
+        "shprd agent answer --task <ID>",
+        "--escalate",
+        "product direction, money, credentials, or anything irreversible",
+        "A permission prompt for a destructive or out-of-worktree action never comes to you",
+    ] {
+        assert!(
+            assistant.text.contains(needle),
+            "the coordinator lacks {needle:?}"
+        );
+    }
+    assert!(
+        !assistant
+            .text
+            .contains("never answer a permission or a plan in the worker's place"),
+        "the old rule is replaced"
+    );
+    let worker = shipped_prompt("worker").expect("shipped");
+    assert!(worker.old.contains(&WORKER_M14_PRE_COORDINATOR_ASKS_DIGEST));
+    for needle in [
+        "Your question goes to the coordinator first",
+        "permission prompts for a destructive or out-of-worktree action always go to the person",
+    ] {
+        assert!(worker.text.contains(needle), "the worker lacks {needle:?}");
+    }
+    for (role, old) in [
+        ("assistant", ASSISTANT_M14_PRE_COORDINATOR_ASKS),
+        ("worker", WORKER_M14_PRE_COORDINATOR_ASKS),
+    ] {
+        let temp = dir();
+        std::fs::write(path_of(temp.path(), role), old).expect("an old install");
+        let installed = ensure(temp.path(), role).expect("the upgrade runs");
+        assert_eq!(installed.change, Change::Upgraded, "{role}: {installed:?}");
+    }
+}

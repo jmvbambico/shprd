@@ -823,6 +823,15 @@ pub enum AgentCommand {
     ReviewVerdict(ReviewVerdictArgs),
     /// Escalate something to a human.
     Escalate(EscalateArgs),
+    /// Answer a worker's question yourself, or pass it to the person.
+    ///
+    /// A worker's question or plan comes to the coordinator first; no card
+    /// shows for the person. `shprd agent answer --task <ID> "<answer>"`
+    /// answers the task's oldest waiting question and reaches the worker at
+    /// once; `--escalate` instead hands the question to the person (product
+    /// direction, money, credentials, anything irreversible), and only then does
+    /// a needs-you card appear.
+    Answer(AnswerArgs),
     /// Record a human overriding a rule.
     ///
     /// Kept as a hidden alias of `shprd override`, which is the verb a human
@@ -911,9 +920,11 @@ pub enum AskCommand {
     Hook(AskHookArgs),
     /// Raise one ask yourself, for a program whose CLI has no ask hook.
     ///
-    /// This is the agent-facing form: it writes the card into the run's queue,
-    /// records it in the ledger and blocks until the person answers, then
-    /// prints the answer on stdout for the agent to carry on with. A timeout
+    /// This is the agent-facing form: it writes the ask into the run's queue,
+    /// records it in the ledger and blocks until it is answered, then prints
+    /// the answer on stdout for the agent to carry on with. A question or plan
+    /// goes to the coordinator first (`shprd agent answer`), which answers it or
+    /// passes it to the person; a permission goes to the person. A timeout
     /// prints nothing, leaves the card open and exits non-zero, because nobody
     /// answered. A worker's brief names this verb only for a program whose
     /// harness says it has no ask hook (`[asks] supported = false`).
@@ -1303,6 +1314,24 @@ pub struct ReviewVerdictArgs {
     /// Attempt number.
     #[arg(long, value_name = "N")]
     pub attempt: u32,
+}
+
+/// Arguments for `agent answer`.
+#[derive(Debug, Args)]
+pub struct AnswerArgs {
+    /// The task whose worker asked.
+    #[arg(long, value_name = "ID")]
+    pub task: String,
+    /// The ask, when the task has more than one waiting; the oldest otherwise.
+    #[arg(long, value_name = "ID")]
+    pub ask: Option<String>,
+    /// Pass the question to the person instead of answering it.
+    #[arg(long, conflicts_with = "text")]
+    pub escalate: bool,
+    /// The answer, in the words the worker reads. When the question offers
+    /// choices, one of them.
+    #[arg(value_name = "ANSWER")]
+    pub text: Option<String>,
 }
 
 /// Arguments for `agent escalate`.

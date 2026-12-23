@@ -800,6 +800,19 @@ pub enum EventKind {
         /// What the person answered.
         answer: String,
     },
+    /// The coordinator judged a worker's question to be the person's decision
+    /// and passed it on: from now on it is a needs-you card.
+    ///
+    /// Until then a worker's question or plan is the coordinator's to answer
+    /// (see [`crate::state::RunState::awaits_coordinator`]) and no card shows.
+    /// The ask itself stays as it was: the person's answer reaches the waiting
+    /// worker exactly as before.
+    AskEscalated {
+        /// The task it belongs to.
+        task: TaskId,
+        /// The ask.
+        ask: AskId,
+    },
     /// A gate passed for an attempt.
     GatePassed {
         /// The task.
@@ -1392,6 +1405,7 @@ impl EventKind {
             | Self::ChecksFailed { task, .. }
             | Self::AskRaised { task, .. }
             | Self::AskAnswered { task, .. }
+            | Self::AskEscalated { task, .. }
             | Self::GatePassed { task, .. }
             | Self::GateFailed { task, .. }
             | Self::Integrated { task, .. }

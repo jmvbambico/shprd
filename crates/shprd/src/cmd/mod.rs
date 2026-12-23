@@ -2,6 +2,7 @@
 
 pub mod adopt;
 pub mod agent;
+pub mod answer;
 pub mod approve;
 pub mod ask;
 pub mod confirm;
@@ -291,6 +292,7 @@ pub fn kind_name(kind: &EventKind) -> &'static str {
         EventKind::ChecksFailed { .. } => "checks_failed",
         EventKind::AskRaised { .. } => "ask_raised",
         EventKind::AskAnswered { .. } => "ask_answered",
+        EventKind::AskEscalated { .. } => "ask_escalated",
         EventKind::GatePassed { .. } => "gate_passed",
         EventKind::GateFailed { .. } => "gate_failed",
         EventKind::Integrated { .. } => "integrated",
