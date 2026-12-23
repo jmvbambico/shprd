@@ -108,7 +108,9 @@ fn fixture() -> TempDir {
             "w1",
             "--worktree",
             // Not a real folder: a fixed `/tmp/wt` is one on a machine that has it.
-            root.join("unmade-worktree").to_str().unwrap_or("unmade-worktree"),
+            root.join("unmade-worktree")
+                .to_str()
+                .unwrap_or("unmade-worktree"),
             "--branch",
             "feature/x",
         ],
