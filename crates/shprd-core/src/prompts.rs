@@ -503,6 +503,17 @@ const ASSISTANT_M14_PRE_STALL_GUARD: &str =
 const ASSISTANT_M14_PRE_STALL_GUARD_DIGEST: &str =
     "e4fd27e82e42bffde601cde430a3b6d81fcffe876078c41f7da7d88bb5d50eec";
 
+/// The coordinator wording that did not say a refused step is redone with the
+/// coordinator's own verbs or raised as a board card, never handed to the
+/// person as a terminal command.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_NO_COMMANDS: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-no-commands.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_NO_COMMANDS`].
+const ASSISTANT_M14_PRE_NO_COMMANDS_DIGEST: &str =
+    "8d275b5cff8a184a9e4f1782637fcd9b65b1360724de43df73dd38722438cd1b";
+
 /// The coordinator's retired defaults.
 #[cfg(test)]
 const ASSISTANT_OLD: &[&str] = &[
@@ -527,6 +538,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_AUTO_SYNC_DIGEST,
     ASSISTANT_M14_PRE_ACCEPT_ANYWAY_DIGEST,
     ASSISTANT_M14_PRE_STALL_GUARD_DIGEST,
+    ASSISTANT_M14_PRE_NO_COMMANDS_DIGEST,
 ];
 
 /// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
@@ -542,6 +554,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_AUTO_SYNC_DIGEST,
     ASSISTANT_M14_PRE_ACCEPT_ANYWAY_DIGEST,
     ASSISTANT_M14_PRE_STALL_GUARD_DIGEST,
+    ASSISTANT_M14_PRE_NO_COMMANDS_DIGEST,
 ];
 
 /// The reviewer wording M9.6 shipped, which did not name the asks the packet
