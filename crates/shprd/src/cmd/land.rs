@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::anyhow;
 use shprd_core::config::{self, Config, MergePolicy};
-use shprd_core::event::{Event, EventKind, LandOutcome, ResourceAction, ResourceKind};
+use shprd_core::event::{Actor, Event, EventKind, LandOutcome, ResourceAction, ResourceKind};
 use shprd_core::rules;
 use shprd_core::state::{RunState, Task, TaskStatus};
 #[cfg(any(test, debug_assertions))]
@@ -63,6 +63,9 @@ const SHORT_SHA: usize = 7;
 
 /// Lands one task, or with no task opens the run's pull request.
 pub fn land_verb(ctx: &Ctx, args: &LandArgs, home: Option<&Path>) -> Result<(), CliError> {
+    // Before anything slow: a landing an agent may not record is refused in
+    // seconds, not after the long pre-push check.
+    require_may_record(ctx)?;
     if let Some(task) = &args.task {
         return land_task(ctx, args, home, task);
     }
@@ -139,6 +142,27 @@ pub fn land_verb(ctx: &Ctx, args: &LandArgs, home: Option<&Path>) -> Result<(), 
         return merge(ctx, &config, &home, &worktree, &head);
     }
     open(ctx, &home, &state, &events, &worktree, &integrated)
+}
+
+/// Refuses at once unless the actor may record a landing and its pull request:
+/// a human, the orchestrator (a coordinator session) or the engine.
+///
+/// The log refuses the same record after the pre-push check and the push, so
+/// asking here keeps a refusal from costing minutes.
+fn require_may_record(ctx: &Ctx) -> Result<(), CliError> {
+    if matches!(
+        ctx.actor,
+        Actor::Human | Actor::Orchestrator | Actor::Engine
+    ) {
+        return Ok(());
+    }
+    let name = crate::ctx::actor_name(&ctx.actor);
+    Err(CliError::Invalid(anyhow!(
+        "`shprd land` records the pull request, and only the person, the run's coordinator or \
+         shprd itself may do that; this session acts as {name}. Ask the coordinator to land it, \
+         or have the person run `shprd land` from their own terminal. Nothing was checked or \
+         pushed."
+    )))
 }
 
 /// Where the run's work stands against the forge and the release target.
