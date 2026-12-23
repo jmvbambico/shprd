@@ -36,8 +36,6 @@ export function needsUserKey(kind) {
     kind === "task.accept" ||
     kind === "task.override" ||
     kind === "run.start" ||
-    kind === "run.close" ||
-    kind === "run.end" ||
     kind === "run.approve_pr"
   );
 }

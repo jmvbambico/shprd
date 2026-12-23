@@ -1900,9 +1900,9 @@ test("the integration pull request is the one card For you adds once every task 
   assert.equal(row.approve_head, "", "no checked head: no Approve & merge");
 });
 
-test("Close run, End run and Approve & merge carry the user key", async () => {
+test("Approve & merge carries the user key", async () => {
   const { needsUserKey } = await import("../mods/lib/userkey.js");
-  for (const kind of ["run.close", "run.end", "run.approve_pr"]) assert.ok(needsUserKey(kind), kind);
+  assert.ok(needsUserKey("run.approve_pr"));
 });
 
 // SHP-124: Accept and Override over the token carry the user key the service writes to
