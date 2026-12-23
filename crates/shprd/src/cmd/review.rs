@@ -477,10 +477,7 @@ const IMAGES_WITHHELD_NOTE: &str = shprd_core::review::SCREENSHOTS_UNSEEN_NOTE;
 
 /// Whether a proof path names an image by its extension.
 fn is_image_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"]
-        .iter()
-        .any(|ext| lower.ends_with(&format!(".{ext}")))
+    shprd_core::event::is_image_proof(path)
 }
 
 /// Whether `model` reads images: the program's own catalog column first (pi's
@@ -525,8 +522,9 @@ fn withheld_section(withheld: &[String]) -> String {
         "\n## Screenshots you cannot see\n\nYour model does not read images, so these proof \
          images are not in the packet. They were named, so the proof is present: that is not a \
          finding, and neither is your not seeing them. Do not judge a claim that rests only on \
-         them and raise no finding for it; the person checks them when they accept, and the \
-         verdict records that no reviewer saw them. A proof that is missing altogether is still \
+         them and raise no finding for it; the screenshots exist under these names and the person \
+         checks them on the run's pull request, whose body lists them, and the verdict \
+         records that no reviewer saw them. A proof that is missing altogether is still \
          a finding:\n\n",
     );
     for name in withheld {
@@ -7651,6 +7649,8 @@ project_dirs = []
         );
         let text = withheld_section(&[".shprd/proof/ui.png".to_string()]);
         assert!(text.contains("that is not a finding"), "{text}");
+        assert!(text.contains("run's pull request"), "{text}");
+        assert!(text.contains("`.shprd/proof/ui.png`"), "{text}");
         assert!(
             text.contains("missing altogether is still a finding"),
             "{text}"
