@@ -1371,3 +1371,61 @@ fn the_pre_stall_guard_coordinator_words_are_retired_and_upgrade() {
     let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
     assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
 }
+
+/// SHP-15: a coordinator never hands the person a terminal command. A refused
+/// step is redone with its own verbs or becomes a card with a button.
+#[test]
+fn the_coordinator_prompt_never_hands_the_person_a_command() {
+    let shipped = shipped_prompt("assistant").expect("shipped");
+    assert_eq!(
+        digest(ASSISTANT_M14_PRE_NO_COMMANDS.as_bytes()),
+        ASSISTANT_M14_PRE_NO_COMMANDS_DIGEST
+    );
+    assert!(shipped.old.contains(&ASSISTANT_M14_PRE_NO_COMMANDS_DIGEST));
+    assert!(
+        shipped
+            .text
+            .contains("Never tell the person to run a command in a terminal")
+    );
+    assert!(shipped.text.contains("--as orchestrator"));
+    assert!(shipped.text.contains("shprd agent propose <verb>"));
+    assert!(
+        shipped
+            .text
+            .contains("only actions are board buttons and approving the run's pull request")
+    );
+    // The rule itself names the forbidden act, so it is the one thing set aside.
+    let text = shipped
+        .text
+        .to_lowercase()
+        .replace("never tell the person to run", "");
+    for phrase in TERMINAL_COMMAND_PHRASES {
+        assert!(
+            !text.contains(phrase),
+            "the coordinator prompt tells the person to run a command: {phrase:?}"
+        );
+    }
+    let temp = dir();
+    std::fs::create_dir_all(temp.path()).expect("dir");
+    std::fs::write(
+        temp.path().join("assistant.md"),
+        ASSISTANT_M14_PRE_NO_COMMANDS,
+    )
+    .expect("an old install");
+    let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+}
+
+/// Wording that hands the person a shell command; no coordinator prompt may
+/// carry any of it, and the shipped-text test fails when one does.
+const TERMINAL_COMMAND_PHRASES: &[&str] = &[
+    "ask the person to run",
+    "tell the person to run",
+    "ask the maintainer to run",
+    "the maintainer runs",
+    "the person runs `",
+    "in their own terminal",
+    "run it in a terminal",
+    "run this in a terminal",
+    "in their terminal",
+];

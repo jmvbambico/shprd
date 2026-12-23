@@ -1176,6 +1176,13 @@ async fn build_snapshot(state: &AppState) -> Result<SnapshotDto, ApiReject> {
     snapshot.last_tick = last.as_ref().map(crate::dto::LastTickDto::from);
     snapshot.layout_updated = crate::layout_update::LayoutUpdate::read(&state.state_dir)
         .and_then(|record| record.updated_to);
+    // A failed task the engine sends back by itself waits for a slot: it is
+    // Queued, not the person's.
+    {
+        let (repo, home) = (state.repo.clone(), state.home.clone());
+        let config = crate::snapshot::board_config(&repo, home.as_deref());
+        crate::snapshot::apply_going_back(&mut snapshot, &folded, &config);
+    }
     // A Ready task the engine lands by itself is Landing, never the person's.
     let landing = {
         let (repo, home) = (state.repo.clone(), state.home.clone());

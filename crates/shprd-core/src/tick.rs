@@ -857,32 +857,15 @@ fn after_failed_review(
     {
         return None;
     }
+    let attempt = task.latest_attempt()?.n;
     // A landing that clashed with work that landed after the task was cut is
     // not a review failure: it goes back at once and spends no review round.
-    let conflict = rules::landing_conflict(task) || rules::ci_failed(task);
-    if !conflict {
-        gate::latest_failed_review(task)?;
-    }
-    let attempt = task.latest_attempt()?.n;
-    // The allowance is the configured one plus every round a person granted by
-    // answering this task's card, so one answer buys one attempt.
-    let allowed = gate::allowance(state, task, input.config.review.rounds);
-    let next = if conflict {
-        // A landing send-back spends a worker and a reviewer run too, so it is
-        // capped like a review round: once the allowance is spent a person
-        // decides, with the same card and the same choices.
-        if gate::failed_landing_rounds(task) >= allowed {
-            Next::Escalate
-        } else {
-            Next::SendBack
-        }
-    } else {
-        match gate::after_failure(task, allowed, input.config.review.must_fix) {
-            // A stall the coordinator answered with another round goes back.
-            Next::Escalate if gate::retry_granted_for(state, task, attempt) => Next::SendBack,
-            next => next,
-        }
-    };
+    let (next, conflict, allowed) = failed_next(
+        state,
+        task,
+        input.config.review.rounds,
+        input.config.review.must_fix,
+    )?;
     match next {
         // A send-back is a spawn, so it takes a slot. An agent still listed as
         // live on the task does not hold it back: the attempt ended on a
@@ -952,6 +935,73 @@ fn after_failed_review(
             })
         }
     }
+}
+
+/// What a failed task is owed next: the step, whether the failure was a landing
+/// clash, and the rounds allowed. `None` when no failure is owed anything.
+fn failed_next(
+    state: &RunState,
+    task: &Task,
+    rounds: u32,
+    must_fix: crate::event::Severity,
+) -> Option<(Next, bool, u32)> {
+    let attempt = task.latest_attempt()?.n;
+    let conflict = rules::landing_conflict(task) || rules::ci_failed(task);
+    if !conflict {
+        gate::latest_failed_review(task)?;
+    }
+    // The allowance is the configured one plus every round a person granted by
+    // answering this task's card, so one answer buys one attempt.
+    let allowed = gate::allowance(state, task, rounds);
+    let next = if conflict {
+        // A landing send-back spends a worker and a reviewer run too, so it is
+        // capped like a review round: once the allowance is spent a person
+        // decides, with the same card and the same choices.
+        if gate::failed_landing_rounds(task) >= allowed {
+            Next::Escalate
+        } else {
+            Next::SendBack
+        }
+    } else {
+        match gate::after_failure(task, allowed, must_fix) {
+            // A stall the coordinator answered with another round goes back.
+            Next::Escalate if gate::retry_granted_for(state, task, attempt) => Next::SendBack,
+            next => next,
+        }
+    };
+    Some((next, conflict, allowed))
+}
+
+/// Whether a failed task is queued to go back by itself: the engine owes it a
+/// send-back (rounds left, nobody stopped or accepted it, no "did not start"
+/// card) and the run is not paused. Such a task waits for a free worker slot and
+/// is nobody's to act on, so a board reads it as going back, never Needs you.
+pub fn going_back(
+    state: &RunState,
+    task: &Task,
+    rounds: u32,
+    must_fix: crate::event::Severity,
+) -> bool {
+    if state.paused || task.status != TaskStatus::Failed || rules::accepted_after_failure(task) {
+        return false;
+    }
+    let Some(attempt) = task.latest_attempt() else {
+        return false;
+    };
+    if attempt.stopped && attempt.report.is_none() {
+        return false;
+    }
+    if already_told(
+        state,
+        &task.id,
+        &gate::send_back_failure_prefix(&task.id, attempt.n),
+    ) {
+        return false;
+    }
+    matches!(
+        failed_next(state, task, rounds, must_fix),
+        Some((Next::SendBack, _, _))
+    )
 }
 
 /// Whether an escalation for `task` whose body begins with `marker` is recorded.
@@ -3917,6 +3967,53 @@ mod tests {
         );
         let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 2));
         assert_eq!(steps.len(), 2, "a second slot frees B: {steps:?}");
+    }
+
+    #[test]
+    fn a_failed_review_waiting_for_a_slot_is_going_back_and_starts_when_one_frees() {
+        // Two failed reviews, one slot: A goes back now; B waits and is "going
+        // back" (nobody's to act on) until A's spawn frees nothing and A hands
+        // in again. B is never escalated while it waits.
+        let mut log = review_failed_log("A");
+        log.push(added(7, "B", &[]));
+        log.push(spawned(8, "B", 1));
+        log.push(reported(9, "B", 1));
+        log.push(review_requested(10, "B", 1));
+        log.push(review_failed(11, "B", 1, 10));
+        let state = folded(&log);
+        let cfg = config(MergePolicy::Auto, 1);
+        assert!(super::going_back(
+            &state,
+            &state.tasks["B"],
+            cfg.review.rounds,
+            cfg.review.must_fix
+        ));
+        let steps = plan_for(&state, &Facts::default(), &cfg);
+        assert!(
+            steps.iter().all(|s| !matches!(s, Step::Escalate { .. })),
+            "{steps:?}"
+        );
+        assert_eq!(steps.len(), 1, "only A takes the one slot: {steps:?}");
+        // A slot frees (the cap grows): B goes back by itself.
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Auto, 2));
+        assert!(
+            steps.contains(&Step::SendBack {
+                task: String::from("B"),
+                attempt: 1
+            }),
+            "{steps:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_review_with_its_rounds_spent_is_not_going_back() {
+        let state = folded(&review_failed_log("A"));
+        assert!(!super::going_back(
+            &state,
+            &state.tasks["A"],
+            0,
+            crate::event::Severity::Major
+        ));
     }
 
     #[test]

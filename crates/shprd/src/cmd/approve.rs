@@ -36,7 +36,7 @@ use crate::ctx::{CliError, Ctx, resolve_home, resolve_layout};
 pub fn approve_verb(ctx: &Ctx, args: &ApproveArgs, home: Option<&Path>) -> Result<(), CliError> {
     ctx.require_human(
         "approves a pull request",
-        "ask the maintainer to run `shprd approve`",
+        "the person approves the run's pull request, so say it is ready for their approval and carry on with other work; never ask them for a command",
     )?;
     if let Some(task) = &args.task {
         return approve_task(ctx, args, task);

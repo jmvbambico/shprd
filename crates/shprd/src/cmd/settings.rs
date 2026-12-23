@@ -325,7 +325,7 @@ fn require_person_for(
     confirm::require_human(
         actor,
         &format!("writes `{name}`"),
-        "ask the person to run it in their own terminal with their accept key",
+        "the person changes it in Settings on the board; tell them the setting and the value you want, and carry on",
     )?;
     let user_key = shprd_remote::UserKey::new(shprd_remote::user_key_file(home));
     if !user_key.exists() {
