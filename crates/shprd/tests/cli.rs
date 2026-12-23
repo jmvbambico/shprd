@@ -441,7 +441,8 @@ fn overlapping_scopes_start_side_by_side_and_add_warns() {
             "--agent",
             "w2",
             "--worktree",
-            unmade_worktree(root).as_str(),
+            // A second path, so the two side-by-side tasks do not share a folder.
+            format!("{}2", unmade_worktree(root)).as_str(),
             "--branch",
             "feature/y",
         ],
