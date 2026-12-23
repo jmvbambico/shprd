@@ -62,7 +62,7 @@ describe("run strip states", () => {
 
   it("an integration PR set: Ready for you, End run… for what is left", () => {
     const state = snapshot([], {
-      integration_pr: { base: "main", branch: "integration/r1", landed: 2 },
+      integration_pr: { base: "main", branch: "integration/r1", landed: 2, summary: { tasks: ["T1", "T2"], reviewed: 2, overrides: 0, checks_passed: true } },
       run_end: { can_close: false, leaves },
     });
     render(<RunStrip client={api()} board={board(state)} />);
