@@ -217,7 +217,7 @@ export function RunStrip({ client, board }: { client: ApiClient; board: Board })
               disabled={working}
               onClick={() => void send("Close run", { kind: "run.close" }).then((ok) => ok && setConfirm(null))}
             >
-              Close run
+              {busy === "Close run" ? "Closing…" : "Close run"}
             </button>
             <button type="button" className="plain-button" disabled={working} onClick={() => setConfirm(null)}>
               Cancel
@@ -247,7 +247,7 @@ export function RunStrip({ client, board }: { client: ApiClient; board: Board })
                 void send("End run", { kind: "run.end", tasks: leaves.map((left) => left.task) }).then((ok) => ok && setConfirm(null))
               }
             >
-              End run
+              {busy === "End run" ? "Ending…" : "End run"}
             </button>
             <button type="button" className="plain-button" disabled={working} onClick={() => setConfirm(null)}>
               Cancel
