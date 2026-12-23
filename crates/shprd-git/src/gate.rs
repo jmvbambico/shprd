@@ -366,8 +366,8 @@ pub struct GateRun {
 /// Each command is run with `/bin/sh -c` and `timeout_per_step` to finish. A
 /// step that takes longer is killed, with the whole process group it leads, and
 /// counts as a failure: its `exit_code` is `None`. `env` starts from this
-/// process's environment without its `HERDR_*` and `HC_*`
-/// variables (the service's own Herdr and core), where a [`Some`] entry sets a
+/// process's environment without its `HERDR_*`, `HC_*` and `SHPRD_*`
+/// variables (the service's own Herdr, core and session), where a [`Some`] entry sets a
 /// variable and a [`None`] entry removes one.
 pub fn run_gate(
     worktree: &Path,
@@ -445,13 +445,15 @@ fn run_step(
         }
     }
     // The service runs inside the person's Herdr, so its environment names the
-    // real desktop's socket and core. A gate must not see them: a test that
-    // reads `HERDR_SOCKET_PATH` would talk to the live desktop.
+    // real desktop's socket and core, and carries its own `SHPRD_*` session
+    // variables. A gate must not see them: a test that reads
+    // `HERDR_SOCKET_PATH` would talk to the live desktop, and one that reads
+    // `SHPRD_HOME` or `SHPRD_REPO` would use the service's data, as a worker's
+    // own clean run does not.
     for (key, _) in std::env::vars_os() {
-        if key
-            .to_str()
-            .is_some_and(|name| name.starts_with("HERDR_") || name.starts_with("HC_"))
-        {
+        if key.to_str().is_some_and(|name| {
+            name.starts_with("HERDR_") || name.starts_with("HC_") || name.starts_with("SHPRD_")
+        }) {
             shell.env_remove(&key);
         }
     }
@@ -866,13 +868,13 @@ mod tests {
     }
 
     #[test]
-    fn a_gate_does_not_see_the_services_herdr_or_hc_variables() {
+    fn a_gate_does_not_see_the_services_herdr_hc_or_shprd_variables() {
         if std::env::var_os("SHPRD_GATE_CHILD").is_some() {
             let dir = worktree();
             let run = run_gate(
                 dir.path(),
                 &commands(&[
-                    "test -z \"$HERDR_SOCKET_PATH\" && test -z \"$HC_SESSION\" && test \"$KEEP_ME\" = yes",
+                    "test -z \"$HERDR_SOCKET_PATH\" && test -z \"$HC_SESSION\" && test -z \"$SHPRD_HOME\" && test -z \"$SHPRD_REPO\" && test -z \"$SHPRD_TASK\" && test \"$KEEP_ME\" = yes",
                 ]),
                 Duration::from_secs(10),
                 &[],
@@ -886,11 +888,14 @@ mod tests {
         let status = Command::new(exe)
             .args([
                 "--exact",
-                "gate::tests::a_gate_does_not_see_the_services_herdr_or_hc_variables",
+                "gate::tests::a_gate_does_not_see_the_services_herdr_hc_or_shprd_variables",
             ])
             .env("SHPRD_GATE_CHILD", "1")
             .env("HERDR_SOCKET_PATH", "/nonexistent/desktop.sock")
             .env("HC_SESSION", "desktop")
+            .env("SHPRD_HOME", "/nonexistent/home")
+            .env("SHPRD_REPO", "/nonexistent/repo")
+            .env("SHPRD_TASK", "T1")
             .env("KEEP_ME", "yes")
             .status();
         assert!(status.is_ok_and(|status| status.success()));
