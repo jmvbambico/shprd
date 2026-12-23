@@ -372,7 +372,10 @@ pub fn create(
         return Err(WorktreeError::BranchExists { branch });
     }
     if path.exists() {
-        return Err(WorktreeError::PathExists { path });
+        if !is_stale_folder(&path) {
+            return Err(WorktreeError::PathExists { path });
+        }
+        move_stale_aside(&git, &path)?;
     }
     let base_sha = git.rev_parse(&fresh_start(&git, base))?;
     if let Some(parent) = path.parent()
@@ -398,6 +401,37 @@ pub fn create(
         path,
         branch,
         base_sha,
+    })
+}
+
+/// Whether `path` is a leftover folder where a worktree used to be: git no
+/// longer finds a repository there (its `.git` file points at a pruned
+/// `.git/worktrees` entry, or it has none). A live worktree answers `false`.
+fn is_stale_folder(path: &Path) -> bool {
+    path.is_dir() && Git::new(path).run(&["rev-parse", "--git-dir"]).is_err()
+}
+
+/// Moves a stale worktree folder next to itself as `<name>.stale-<n>` (its
+/// files may hold work, so nothing is deleted) and prunes git's dead worktree
+/// records, so a fresh worktree can take the path.
+fn move_stale_aside(git: &Git, path: &Path) -> Result<(), WorktreeError> {
+    let _ = git.run(&["worktree", "prune"]);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for n in 1..1000 {
+        let aside = path.with_file_name(format!("{name}.stale-{n}"));
+        if aside.exists() {
+            continue;
+        }
+        return std::fs::rename(path, &aside).map_err(|source| WorktreeError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Err(WorktreeError::PathExists {
+        path: path.to_path_buf(),
     })
 }
 
@@ -998,6 +1032,38 @@ mod tests {
         git.run(&["add", "--", "calc.py"]).expect("git add");
         git.run(&["commit", "-m", "seed"]).expect("git commit");
         (repo, home)
+    }
+
+    /// A worktree folder whose `.git` file points at a pruned entry is moved
+    /// aside and the attempt starts; a live worktree is still refused.
+    #[test]
+    fn a_stale_worktree_folder_is_moved_aside_and_the_attempt_starts() {
+        let (repo, home) = fixture();
+        let layout = Layout::from_settings(home.path(), repo.path());
+        let name = repo_name(repo.path()).expect("name");
+        let path = layout.path(&name, "r1", "SHP-1");
+        std::fs::create_dir_all(&path).expect("mkdir");
+        std::fs::write(
+            path.join(".git"),
+            "gitdir: /nonexistent/.git/worktrees/SHP-1\n",
+        )
+        .expect("gitfile");
+        std::fs::write(path.join("notes.txt"), "keep me").expect("file");
+        let made = create(repo.path(), &layout, "r1", "SHP-1", "main").expect("created");
+        assert_eq!(made.path, path);
+        assert!(path.join("calc.py").is_file());
+        let aside = path.with_file_name("SHP-1.stale-1");
+        assert_eq!(
+            std::fs::read_to_string(aside.join("notes.txt")).expect("kept"),
+            "keep me"
+        );
+        // A live worktree is not stale: a second create is refused.
+        let again = create(repo.path(), &layout, "r1", "SHP-1", "main");
+        assert!(matches!(
+            again,
+            Err(WorktreeError::BranchExists { .. } | WorktreeError::PathExists { .. })
+        ));
+        assert!(!is_stale_folder(&path));
     }
 
     /// One service serves several repositories, and a run id and a task id are
