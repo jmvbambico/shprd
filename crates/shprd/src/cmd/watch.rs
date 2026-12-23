@@ -177,7 +177,7 @@ pub(crate) fn close_stale_asks(
             let Some(answer) = state
                 .tasks
                 .get(task)
-                .and_then(|task| terminal_answer(env, task, &record.text))
+                .and_then(|task| terminal_answer(env, task, &record.text, record.created_at_ms))
             else {
                 continue;
             };
@@ -208,13 +208,18 @@ pub(crate) fn close_stale_asks(
     }
 }
 
-/// How much of the end of a worker's record is read for an answer.
-const RECORD_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+/// The most of the end of a worker's record read for an answer.
+const RECORD_TAIL_BYTES: u64 = 64 * 1024 * 1024;
 
 /// What the person answered to the question `text` in the worker's own
 /// terminal, read from its Claude Code record, or `None` when the record shows
 /// no answer (or no record is readable).
-fn terminal_answer(env: &SpawnEnv<'_>, task: &Task, text: &str) -> Option<String> {
+fn terminal_answer(
+    env: &SpawnEnv<'_>,
+    task: &Task,
+    text: &str,
+    raised_at_ms: u64,
+) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let attempt = task.attempts.last()?;
     let slug = cwd_slug(TranscriptFormat::ClaudeJsonl, Path::new(&attempt.worktree));
@@ -224,12 +229,21 @@ fn terminal_answer(env: &SpawnEnv<'_>, task: &Task, text: &str) -> Option<String
         .join("projects")
         .join(slug);
     let mut file = std::fs::File::open(newest_jsonl(&dir)?).ok()?;
+    // A record not written since the card was raised holds no answer to it.
+    let written = file.metadata().ok()?.modified().ok()?;
+    let written_ms = written
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|since| since.as_millis() as u64)?;
+    if written_ms < raised_at_ms {
+        return None;
+    }
     let len = file.metadata().ok()?.len();
     file.seek(SeekFrom::Start(len.saturating_sub(RECORD_TAIL_BYTES)))
         .ok()?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).ok()?;
-    shprd_agents::transcript::claude_answered_question(&bytes, text)
+    shprd_agents::transcript::claude_answered_question(&bytes, text, raised_at_ms)
 }
 
 /// Closes one card in the queue and the log with `answer`, as the engine.
@@ -5887,8 +5901,14 @@ project_dirs = []
         let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
         let worktree = state.tasks["T1"].attempts[0].worktree.clone();
         let queue = AskQueue::for_repo(&ctx.root);
-        for (id, text) in [("answered", "Which host?"), ("waiting", "Which port?")] {
-            let ask = Ask::new(id, "T1", AskKind::Question, text, 1_000)
+        // "late" has the words of an old, answered dialog but was raised long
+        // after it (by `ask raise`, with no dialog of its own): it stays open.
+        for (id, text, at) in [
+            ("answered", "Which host?", 1_000),
+            ("waiting", "Which port?", 1_000),
+            ("late", "Which host?", 1_000_000_000_000),
+        ] {
+            let ask = Ask::new(id, "T1", AskKind::Question, text, at)
                 .with_options(vec!["a".to_string(), "b".to_string()])
                 .expires_at(4_102_444_800_000);
             queue.raise(&ask).unwrap_or_else(|err| panic!("{err}"));
@@ -5898,7 +5918,7 @@ project_dirs = []
                 ask_kind: AskKind::Question,
                 text: text.to_string(),
                 options: vec!["a".to_string(), "b".to_string()],
-                created_at_ms: 1_000,
+                created_at_ms: at,
                 expires_at_ms: Some(4_102_444_800_000),
             })
             .unwrap_or_else(|err| panic!("{err}"));
@@ -5906,7 +5926,8 @@ project_dirs = []
         // The worker's record: both questions asked, only the first answered
         // (in words that are not one of the card's choices).
         let call = |id: &str, question: &str| {
-            serde_json::json!({"type": "assistant", "message": {"role": "assistant",
+            serde_json::json!({"type": "assistant", "timestamp": "1970-01-01T00:00:01Z",
+                "message": {"role": "assistant",
                 "content": [{"type": "tool_use", "id": id, "name": "AskUserQuestion",
                 "input": {"questions": [{"header": "Q", "question": question,
                     "multiSelect": false, "options": [{"label": "a", "description": ""}]}]}}]}})
@@ -5947,6 +5968,11 @@ project_dirs = []
             "{lines:?}"
         );
         assert_eq!(answer_of("waiting"), None, "a waiting question stays open");
+        assert_eq!(
+            answer_of("late"),
+            None,
+            "an older dialog's answer is not its"
+        );
         let closed = queue
             .answer_of("T1", "answered")
             .unwrap_or_else(|err| panic!("{err}"))

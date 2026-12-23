@@ -240,7 +240,17 @@ pub fn claude_pending_question(bytes: &[u8]) -> Option<PendingQuestion> {
 /// answer is the person's choice or words for that question, taken out of the
 /// tool's `User has answered your questions: "Q"="A"` result; a result in
 /// another shape is returned whole. Lines that do not parse are skipped.
-pub fn claude_answered_question(bytes: &[u8], question: &str) -> Option<String> {
+pub fn claude_answered_question(bytes: &[u8], question: &str, raised_at_ms: u64) -> Option<String> {
+    // Cheap pre-check on the raw text: a card no dialog in the record asks
+    // (one the server or `shprd ask raise` made) costs no JSON parsing.
+    let needle = serde_json::to_string(question.trim()).ok()?;
+    let needle = needle.trim_matches('"').as_bytes().to_vec();
+    if !bytes
+        .windows(needle.len().max(1))
+        .any(|window| window == needle.as_slice())
+    {
+        return None;
+    }
     let mut call: Option<String> = None;
     let mut answer: Option<String> = None;
     for raw in bytes.split(|byte| *byte == b'\n') {
@@ -271,7 +281,19 @@ pub fn claude_answered_question(bytes: &[u8], question: &str) -> Option<String> 
                             .is_some_and(|first| first.question == question.trim())
                     });
                     if asks_it {
-                        call = block.get("id").and_then(Value::as_str).map(str::to_owned);
+                        // A dialog is the card's own only when it was asked
+                        // about when the card was raised; an older, already
+                        // answered dialog of the same words is not.
+                        let near = value
+                            .get("timestamp")
+                            .and_then(Value::as_str)
+                            .and_then(iso_ms)
+                            .is_none_or(|at| {
+                                at.abs_diff(raised_at_ms as i64) <= ASK_RAISE_WINDOW_MS
+                            });
+                        call = near
+                            .then(|| block.get("id").and_then(Value::as_str).map(str::to_owned))
+                            .flatten();
                         answer = None;
                     }
                 }
@@ -296,6 +318,9 @@ pub fn claude_answered_question(bytes: &[u8], question: &str) -> Option<String> 
     answer
 }
 
+/// How far apart, in ms, a dialog and the card raised for it may be.
+const ASK_RAISE_WINDOW_MS: u64 = 120_000;
+
 /// The words of a question tool's result: the answer to `question` when the
 /// result names it, else the whole text.
 fn answer_text(content: Option<&Value>, question: &str) -> Option<String> {
@@ -312,11 +337,15 @@ fn answer_text(content: Option<&Value>, question: &str) -> Option<String> {
     let picked = match text.find(&marker) {
         Some(at) => {
             let rest = &text[at + marker.len()..];
-            let end = rest
-                .find("\", \"")
-                .or_else(|| rest.find("\". You can"))
-                .or_else(|| rest.rfind('"'))
-                .unwrap_or(rest.len());
+            // The next question's entry starts `", "Q"="`; an answer's own
+            // `", "` is not that.
+            let end = match rest.find("\"=\"") {
+                Some(next) => rest[..next].rfind("\", \"").unwrap_or(next),
+                None => rest
+                    .find("\". You can")
+                    .or_else(|| rest.rfind('"'))
+                    .unwrap_or(rest.len()),
+            };
             rest[..end].to_owned()
         }
         None => text,

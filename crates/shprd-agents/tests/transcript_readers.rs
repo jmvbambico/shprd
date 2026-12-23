@@ -1600,7 +1600,8 @@ fn antigravity_shprds_own_news_is_not_the_persons_bubble() {
 #[test]
 fn claude_reads_the_answer_given_in_the_terminal() {
     let call = |id: &str, question: &str| {
-        serde_json::json!({"type": "assistant", "message": {"role": "assistant", "content": [{
+        serde_json::json!({"type": "assistant", "timestamp": "2099-01-01T00:00:00Z",
+            "message": {"role": "assistant", "content": [{
             "type": "tool_use", "id": id, "name": "AskUserQuestion",
             "input": {"questions": [{"header": "H", "question": question,
                 "multiSelect": false, "options": [{"label": "x", "description": ""}]}]}}]}})
@@ -1622,7 +1623,11 @@ fn claude_reads_the_answer_given_in_the_terminal() {
             .join("\n")
             .into_bytes()
     };
-    let read = shprd_agents::transcript::claude_answered_question;
+    // 2099-01-01T00:00:00Z
+    let at: u64 = 4_070_908_800_000;
+    let read = |bytes: &[u8], question: &str| {
+        shprd_agents::transcript::claude_answered_question(bytes, question, at)
+    };
     let bytes = lines(&[&call("t1", "Which?"), &answered]);
     assert_eq!(read(&bytes, "Which?").as_deref(), Some("the second"));
     assert_eq!(read(&bytes, "Another?"), None);
@@ -1633,4 +1638,18 @@ fn claude_reads_the_answer_given_in_the_terminal() {
     // A declined dialog is no answer.
     let declined = lines(&[&call("t1", "Which?"), &result("t1", "declined", true)]);
     assert_eq!(read(&declined, "Which?"), None);
+    // A card raised long after the dialog (no tool_use of its own) is not
+    // closed by that older answer.
+    let late = shprd_agents::transcript::claude_answered_question(&bytes, "Which?", at + 3_600_000);
+    assert_eq!(late, None);
+    // An answer holding `", "` is kept whole.
+    let commas = lines(&[
+        &call("t1", "Which?"),
+        &result(
+            "t1",
+            "User has answered your questions: \"Which?\"=\"use \"a\", \"b\"\". You can now continue.",
+            false,
+        ),
+    ]);
+    assert_eq!(read(&commas, "Which?").as_deref(), Some("use \"a\", \"b\""));
 }
