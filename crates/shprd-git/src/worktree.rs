@@ -377,6 +377,8 @@ pub fn create(
         }
         move_stale_aside(&git, &path)?;
     }
+    // A new worktree at this path never inherits a dead attempt's build output.
+    let _ = crate::build_cache::remove_for_worktree(layout, &path);
     let base_sha = git.rev_parse(&fresh_start(&git, base))?;
     if let Some(parent) = path.parent()
         && let Err(source) = std::fs::create_dir_all(parent)

@@ -1,17 +1,24 @@
-//! One build cache for the tasks of a run, so a second task's first build
-//! reuses what the first one compiled.
+//! Build folders for the tasks of a run.
 //!
 //! Every task works in a worktree of its own, and a build tool keeps its output
-//! beside the sources, so each worktree would compile the whole project again.
-//! `tasks.build_cache` names the environment variables the build tools read a
-//! cache folder from; shprd points each of them at a folder shared by the run
-//! (`<worktree root>/<repo>/.build-cache/<run>/task-<task>/<variable>`) when it starts a
-//! worker or runs the repository's checks. `auto` (the default) finds the tool
-//! from the worktree's files, `off` shares nothing.
+//! beside the sources. `tasks.build_cache` names the environment variables the
+//! build tools read a folder from; shprd points each at a folder of the task's
+//! own (`<worktree root>/<repo>/.build-cache/<run>/task-<task>/<variable>`) when
+//! it starts a worker or runs the repository's checks. `auto` (the default)
+//! finds the tool from the worktree's files, `off` sets nothing.
 //!
-//! The folder belongs to the run: [`remove_run`] deletes it when the run closes,
-//! and the janitor deletes past runs' folders and, under the disk floor, the
-//! current run's while nothing is building.
+//! Folders are never shared between tasks: cargo names the artifacts of a
+//! workspace's path packages alike in every worktree. To spare a new task a full
+//! build, its folder is *seeded* once from a copy of a landed task's build
+//! (`<worktree root>/<repo>/.build-seed/<variable>`), cloned copy-on-write
+//! (`cp -c`, no disk used until files change) and left empty off APFS. A fresh
+//! checkout's sources are newer than the seed's artifacts, so cargo rebuilds the
+//! workspace's own crates and reuses the dependencies.
+//!
+//! The folders belong to the run: [`remove_run`] deletes them when the run
+//! closes, [`remove_for_worktree`] a task's own when its worktree goes, and the
+//! janitor deletes past runs' folders and, under the disk floor, the current
+//! run's while nothing is building.
 
 use std::path::{Path, PathBuf};
 
@@ -19,6 +26,9 @@ use crate::worktree::{Layout, inside_root};
 
 /// The folder a run's shared caches live in, under the worktree root.
 const CACHE_DIR: &str = ".build-cache";
+
+/// The folder, beside [`CACHE_DIR`], holding the seed builds new tasks start from.
+const SEED_DIR: &str = ".build-seed";
 
 /// Build tools `auto` recognises: a file in the worktree, and the variable the
 /// tool reads its build folder from.
@@ -96,7 +106,8 @@ fn task_dir(layout: &Layout, repo_name: &str, run: &str, task: &str) -> PathBuf 
 
 /// The environment a process of `task` in `worktree` is started with so its
 /// build tools write to a folder of that task alone: each variable of `setting`
-/// set to `<run>/task-<task>/<variable>`.
+/// set to `<run>/task-<task>/<variable>`. A folder that does not exist yet is
+/// seeded from [`seed_dir`] when that holds a build (see [`seed`]).
 ///
 /// Cargo hashes a workspace's path packages by their path relative to the
 /// workspace root, so every worktree's `shprd-core` has the same artifact name
@@ -104,7 +115,7 @@ fn task_dir(layout: &Layout, repo_name: &str, run: &str, task: &str) -> PathBuf 
 /// time, for another's different source. Every worktree (workers, checks, the
 /// up-to-date check) therefore builds in its own folder. The folder is under the
 /// run's, so closing the run, the janitor and [`remove_for_worktree`] remove it.
-/// Empty when the setting shares nothing here.
+/// Empty when the setting names nothing here.
 pub fn env(
     setting: &str,
     worktree: &Path,
@@ -117,10 +128,65 @@ pub fn env(
     variables(setting, worktree)
         .into_iter()
         .map(|var| {
-            let folder = dir.join(var.to_ascii_lowercase());
+            let name = var.to_ascii_lowercase();
+            let folder = dir.join(&name);
+            seed(layout, repo_name, &name, &folder);
             (var, Some(folder.display().to_string()))
         })
         .collect()
+}
+
+/// The folder holding the seed build of variable folder `name`.
+pub fn seed_dir(layout: &Layout, repo_name: &str, name: &str) -> PathBuf {
+    layout.root.join(repo_name).join(SEED_DIR).join(name)
+}
+
+/// Copies `from` to `to` as a copy-on-write clone (`cp -c`); false when the
+/// filesystem cannot clone (not APFS) or the copy failed, leaving nothing at `to`.
+fn clone_dir(from: &Path, to: &Path) -> bool {
+    let done = to
+        .parent()
+        .is_some_and(|p| std::fs::create_dir_all(p).is_ok())
+        && std::process::Command::new("cp")
+            .arg("-cR")
+            .arg(from)
+            .arg(to)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+    if !done {
+        let _ = std::fs::remove_dir_all(to);
+    }
+    done
+}
+
+/// Seeds the task folder `folder` from the seed build of `name`, when `folder`
+/// does not exist yet and a seed does. Off APFS (or with no seed) nothing is
+/// made and the build starts empty.
+fn seed(layout: &Layout, repo_name: &str, name: &str, folder: &Path) {
+    let from = seed_dir(layout, repo_name, name);
+    if !folder.exists() && from.is_dir() && inside_root(&layout.root, folder) {
+        clone_dir(&from, folder);
+    }
+}
+
+/// Keeps `folder`, a task's finished build, as the seed of `name`, replacing the
+/// earlier seed. Does nothing when it cannot be cloned.
+fn publish_seed(layout: &Layout, repo_name: &str, name: &str, folder: &Path) {
+    if !folder.is_dir() || crate::janitor::dir_size(folder) == 0 {
+        return;
+    }
+    let seed = seed_dir(layout, repo_name, name);
+    let staging = seed.with_extension("new");
+    let _ = std::fs::remove_dir_all(&staging);
+    if clone_dir(folder, &staging) {
+        let _ = std::fs::remove_dir_all(&seed);
+        if std::fs::rename(&staging, &seed).is_err() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+    }
 }
 
 /// Deletes the build folder of the task whose worktree was at `worktree`
@@ -147,7 +213,13 @@ pub fn remove_for_worktree(layout: &Layout, worktree: &Path) -> std::io::Result<
     {
         return Ok(0);
     }
-    remove_dir(layout, &task_dir(layout, &repo, &run, &task))
+    let dir = task_dir(layout, &repo, &run, &task);
+    // A finished build becomes the seed the next tasks start from.
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        publish_seed(layout, &repo, &name, &entry.path());
+    }
+    remove_dir(layout, &dir)
 }
 
 /// Deletes one run's shared caches and answers the bytes freed. A run with no
@@ -283,6 +355,45 @@ mod tests {
             folder.contains("r1/task-SHP-1/cargo_target_dir"),
             "{folder}"
         );
+        // An artifact one task's build leaves is not in the other's folder.
+        let other = env("auto", wt.path(), &layout, "repo", "r1", "SHP-2");
+        let (mine, theirs) = (
+            PathBuf::from(&folder),
+            PathBuf::from(other[0].1.clone().expect("set")),
+        );
+        std::fs::create_dir_all(&mine).expect("mkdir");
+        std::fs::write(mine.join("libshprd_core.rlib"), b"SHP-1 build").expect("write");
+        assert!(!theirs.join("libshprd_core.rlib").exists());
+    }
+
+    /// A landed task's build seeds the next task's folder (a clone), the other
+    /// folders stay apart, and a task whose folder exists is never re-seeded.
+    #[test]
+    fn a_seeded_task_dir_is_used() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let layout = layout(root.path());
+        let wt = tempfile::tempdir().expect("tempdir");
+        std::fs::write(wt.path().join("Cargo.toml"), "").expect("write");
+        let first_wt = root.path().join("repo").join("r1").join("SHP-1");
+        let first = env("auto", wt.path(), &layout, "repo", "r1", "SHP-1");
+        let built = PathBuf::from(first[0].1.clone().expect("set"));
+        std::fs::create_dir_all(built.join("debug")).expect("mkdir");
+        std::fs::write(built.join("debug/dep.rlib"), vec![7u8; 4096]).expect("write");
+        remove_for_worktree(&layout, &first_wt).expect("landed");
+        assert!(!built.exists());
+        let second = env("auto", wt.path(), &layout, "repo", "r1", "SHP-2");
+        let seeded = PathBuf::from(second[0].1.clone().expect("set"));
+        assert_ne!(seeded, built);
+        let got = std::fs::read(seeded.join("debug/dep.rlib"));
+        // `cp -c` clones on APFS; where it cannot the folder is simply empty.
+        match got {
+            Ok(bytes) => assert_eq!(bytes.len(), 4096),
+            Err(_) if cfg!(target_os = "macos") => panic!("no clone on macOS"),
+            Err(_) => {}
+        }
+        std::fs::write(seeded.join("mine"), b"x").expect("write");
+        env("auto", wt.path(), &layout, "repo", "r1", "SHP-2");
+        assert!(seeded.join("mine").exists());
     }
 
     #[test]
