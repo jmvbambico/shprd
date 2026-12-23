@@ -3665,7 +3665,6 @@ impl Worker {
         let reran = self.forge().rerun_cancelled(number).map_err(|err| {
             format!("{task}: could not rerun the cancelled checks ({names}): {err}")
         })?;
-        tracing::info!(task = %task, attempt, checks = %names, "reran cancelled checks");
         let line = if reran.is_empty() {
             format!(
                 "{task}: checks {names} were cancelled and the forge reran none (rerun {attempt} of {})",
@@ -3678,7 +3677,21 @@ impl Worker {
                 shprd_core::gate::MAX_CHECKS_RERUNS
             )
         };
-        Ok(StepReport::done(step, line, None))
+        // A progress record in the run's log (it never moves the task's status),
+        // so the rerun shows in the task's history, not only in a tracing line.
+        let message: String = line
+            .strip_prefix(&format!("{task}: "))
+            .unwrap_or(&line)
+            .chars()
+            .take(shprd_core::event::TASK_STATUS_MAX_CHARS)
+            .collect();
+        let seq = self.commit(EventKind::TaskStatus {
+            task: task.to_string(),
+            message,
+            progress: None,
+        })?;
+        self.notify(Some(seq));
+        Ok(StepReport::done(step, line, Some(seq)))
     }
 
     /// Closes a stuck-checks card that says "no checks" now that checks exist.

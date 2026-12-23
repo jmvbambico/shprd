@@ -6245,6 +6245,13 @@ fn a_cancelled_no_runner_check_is_rerun_a_bounded_number_of_times_without_a_card
         .filter(|call| call.starts_with("rerun_cancelled 7"))
         .count();
     assert_eq!(calls, bound, "bounded");
+    let logged = fixture
+        .state()
+        .tasks
+        .values()
+        .filter_map(|t| t.last_status.as_ref())
+        .any(|status| status.message.contains("reran cancelled checks ci"));
+    assert!(logged, "the rerun is recorded in the run's log");
     assert!(
         fixture.state().asks.is_empty(),
         "a runner shortage raises no card"

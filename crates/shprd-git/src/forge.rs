@@ -619,8 +619,7 @@ impl GhForge {
                 continue;
             }
             let entry = seen.entry(text("name").to_string()).or_default();
-            let cancelled = text("status") == "COMPLETED"
-                && matches!(text("conclusion"), "CANCELLED" | "STALE");
+            let cancelled = text("status") == "COMPLETED" && text("conclusion") == "CANCELLED";
             if cancelled {
                 entry.0 = true;
             } else {
@@ -676,8 +675,14 @@ impl GhForge {
         );
         unfinished.sort();
         unfinished.dedup();
+        // Cancelled with nothing else of that name running or finished: a rerun
+        // already in flight (a pending or queued row) is not a runner shortage.
         let mut cancelled: Vec<String> = Self::rows_in_state(&stdout, &["cancel", "cancelled"])
             .filter(|name| unfinished.iter().any(|other| other == name))
+            .filter(|name| {
+                !Self::rows_in_state(&stdout, &["pending", "queued", "in_progress", "waiting"])
+                    .any(|other| other == *name)
+            })
             .map(str::to_string)
             .collect();
         cancelled.sort();
@@ -1954,6 +1959,18 @@ mod tests {
             run("fmt", "COMPLETED", "FAILURE"),
         ]);
         assert_eq!(cancelled, ["lint"]);
+        // STALE is the forge's own supersede, not a runner shortage.
+        assert!(GhForge::rollup_cancelled(&[run("lint", "COMPLETED", "STALE")]).is_empty());
+    }
+
+    #[test]
+    fn checks_text_with_a_rerun_in_flight_is_not_cancelled() {
+        let script = Script::new("1");
+        script.write(
+            "checks.txt",
+            "test\tcancel\t1m\thttps://x/1\ntest\tpending\t0\thttps://x/2\n",
+        );
+        assert!(status_of(&script).checks_detail.cancelled.is_empty());
     }
 
     #[test]
