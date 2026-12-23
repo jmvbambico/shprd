@@ -279,6 +279,10 @@ impl Forge for SharedFake {
         self.with(|forge| forge.failure_link(number, check))
     }
 
+    fn rerun_cancelled(&self, number: u64) -> Result<Vec<String>, ForgeError> {
+        self.with(|forge| forge.rerun_cancelled(number))
+    }
+
     fn close(&self, number: u64, comment: &str) -> Result<(), ForgeError> {
         self.with(|forge| forge.close(number, comment))
     }
@@ -6171,6 +6175,86 @@ fn a_pass_closes_the_no_checks_card_once_checks_start() {
         again.steps.iter().all(|s| s.action != "checks_stuck_close"),
         "{:?}",
         again.steps
+    );
+    drop(guard);
+}
+
+/// SHP-16: a check that was only ever cancelled (no runner picked the job up)
+/// is rerun by the engine itself, a bounded number of times, each one recorded in
+/// the pass; no card is raised for the runner shortage while the reruns last.
+#[test]
+fn a_cancelled_no_runner_check_is_rerun_a_bounded_number_of_times_without_a_card() {
+    let (guard, work, tip) = real_tip_on_branch();
+    let mut log = vec![started()];
+    log.extend(ready_task(2, "A", &tip, &work, "shprd/r1/A", 7));
+    let fixture = Fixture::new(log);
+    let forge = Arc::new(SharedFake::new(Vec::new()));
+    forge.with(|f| {
+        f.add_open(Pr {
+            number: 7,
+            url: String::from("https://example.invalid/pull/7"),
+            head: String::from("shprd/r1/A"),
+        });
+        f.set_status(
+            7,
+            PrStatus {
+                approved: false,
+                checks_passed: None,
+                merged: false,
+                head_sha: tip.clone(),
+                checks_detail: shprd_git::forge::ChecksDetail {
+                    unfinished: vec![String::from("ci")],
+                    cancelled: vec![String::from("ci")],
+                    ..Default::default()
+                },
+            },
+        );
+    });
+    let probe = forge.clone();
+    let shared: SharedForge = forge;
+    let facts: Arc<dyn FactsSource> = Arc::new(shprd_server::LiveFacts::new(
+        shared.clone(),
+        Arc::new(|_state| BTreeSet::new()),
+    ));
+    let worker = fixture.worker(
+        facts,
+        shared,
+        config(shprd_core::config::MergePolicy::Checks),
+        recording_start(Arc::new(Mutex::new(Vec::new()))),
+    );
+    let bound = shprd_core::gate::MAX_CHECKS_RERUNS as usize;
+    for round in 1..=bound + 2 {
+        let report = worker.tick().expect("the pass ran");
+        assert!(report.steps.iter().all(|s| s.ok), "{:?}", report.steps);
+        let reran = report
+            .steps
+            .iter()
+            .filter(|s| s.action == "rerun_checks")
+            .count();
+        assert_eq!(reran, usize::from(round <= bound), "round {round}");
+        if let Some(step) = report.steps.iter().find(|s| s.action == "rerun_checks") {
+            assert!(
+                step.detail.contains("reran cancelled checks ci"),
+                "{step:?}"
+            );
+        }
+    }
+    let calls = probe
+        .calls()
+        .iter()
+        .filter(|call| call.starts_with("rerun_cancelled 7"))
+        .count();
+    assert_eq!(calls, bound, "bounded");
+    let logged = fixture
+        .state()
+        .tasks
+        .values()
+        .filter_map(|t| t.last_status.as_ref())
+        .any(|status| status.message.contains("reran cancelled checks ci"));
+    assert!(logged, "the rerun is recorded in the run's log");
+    assert!(
+        fixture.state().asks.is_empty(),
+        "a runner shortage raises no card"
     );
     drop(guard);
 }

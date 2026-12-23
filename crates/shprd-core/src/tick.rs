@@ -121,6 +121,14 @@ pub struct PrFacts {
     /// The checks that have not finished, by name.
     #[serde(default)]
     pub checks_unfinished: Vec<String>,
+    /// The checks whose only runs were cancelled (a job no runner picked up):
+    /// the engine reruns these itself before any card.
+    #[serde(default)]
+    pub checks_cancelled: Vec<String>,
+    /// How many times the engine has already rerun cancelled checks at this
+    /// commit.
+    #[serde(default)]
+    pub checks_reruns: u32,
     /// The forge says the pull request conflicts with its base. It never
     /// merges as it is, and the forge runs no checks for it, so the land step
     /// treats it as a clash (send back) rather than a wait for checks.
@@ -315,6 +323,23 @@ pub enum Step {
         /// What the card says, naming the checks.
         body: String,
     },
+    /// Rerun the checks of a pull request that were cancelled with no other run
+    /// (no runner picked the job up), instead of raising a card.
+    ///
+    /// Bounded by [`gate::MAX_CHECKS_RERUNS`] per commit; a card follows only
+    /// once the reruns are spent and the checks still do not settle.
+    RerunChecks {
+        /// The task whose pull request has the cancelled checks.
+        task: String,
+        /// The pull request's number.
+        number: u64,
+        /// The commit the checks belong to.
+        head: String,
+        /// The cancelled checks, by name.
+        checks: Vec<String>,
+        /// Which rerun this is (1-based).
+        attempt: u32,
+    },
     /// Send a task whose review failed back for another attempt.
     ///
     /// The attempt is started by the same spawn path a person's
@@ -360,6 +385,7 @@ impl Step {
             | Self::DepDropped { task, .. }
             | Self::ChecksStuck { task, .. }
             | Self::ChecksStuckClose { task, .. }
+            | Self::RerunChecks { task, .. }
             | Self::SendBack { task, .. }
             | Self::Escalate { task, .. } => task,
         }
@@ -378,6 +404,7 @@ impl Step {
             Self::DepDropped { .. } => "dep_dropped",
             Self::ChecksStuck { .. } => "checks_stuck",
             Self::ChecksStuckClose { .. } => "checks_stuck_close",
+            Self::RerunChecks { .. } => "rerun_checks",
             Self::SendBack { .. } => "send_back",
             Self::Escalate { .. } => "escalate",
         }
@@ -701,6 +728,8 @@ fn step_for(
                     // A person who said `land anyway` released the wait.
                     if gate::checks_land_anyway(state, task) {
                         Some(land)
+                    } else if let Some(rerun) = rerun_checks_step(facts, task, pr) {
+                        Some(rerun)
                     } else {
                         checks_stuck_step(state, facts, task, pr)
                     }
@@ -1181,6 +1210,25 @@ fn checks_overdue(state: &RunState, facts: &Facts, task: &Task, pr: &PrFacts) ->
         gate::CHECKS_WAIT_MS
     };
     facts.now_ms.saturating_sub(since) >= bound
+}
+
+/// The rerun owed for a pull request whose checks were only cancelled (a job
+/// no runner picked up), while the bound lasts.
+///
+/// A runner shortage is not the person's to settle, so no card is raised for it
+/// until [`gate::MAX_CHECKS_RERUNS`] reruns at this commit are spent.
+fn rerun_checks_step(facts: &Facts, task: &Task, pr: &PrFacts) -> Option<Step> {
+    if pr.checks_cancelled.is_empty() || pr.checks_reruns >= gate::MAX_CHECKS_RERUNS {
+        return None;
+    }
+    let head = landing_head(facts, task).or(pr.head.as_deref())?;
+    Some(Step::RerunChecks {
+        task: task.id.clone(),
+        number: pr.number?,
+        head: head.to_string(),
+        checks: pr.checks_cancelled.clone(),
+        attempt: pr.checks_reruns + 1,
+    })
 }
 
 /// The card owed for a pull request whose checks have had no verdict for too
@@ -4371,6 +4419,7 @@ mod tests {
                 vec!["ci".to_string(), "lint".to_string()]
             },
             conflicting: false,
+            ..PrFacts::default()
         }
     }
 
@@ -4438,6 +4487,73 @@ mod tests {
         // Said once: an open card plans nothing more.
         let state = folded(&stuck_card_log(1, None));
         assert!(plan_for(&state, &facts, &cfg).is_empty(), "card is open");
+    }
+
+    /// A pull request whose only checks were cancelled with no other run.
+    fn cancelled_pr(reruns: u32) -> PrFacts {
+        PrFacts {
+            // Long overdue: only the reruns hold the card back.
+            checks_since_ms: Some(0),
+            checks_unfinished: vec!["ci".to_string()],
+            checks_cancelled: vec!["ci".to_string()],
+            checks_reruns: reruns,
+            ..open_pr(Some(0), false)
+        }
+    }
+
+    #[test]
+    fn a_cancelled_check_is_rerun_not_carded_until_the_reruns_are_spent() {
+        let state = folded(&ready_log("A"));
+        let cfg = config(MergePolicy::Checks, 4);
+        let mut facts = Facts {
+            now_ms: 100_000_000,
+            ..Facts::default()
+        };
+        for spent in 0..gate::MAX_CHECKS_RERUNS {
+            facts.prs.insert("A".to_string(), cancelled_pr(spent));
+            let steps = plan_for(&state, &facts, &cfg);
+            assert!(
+                matches!(
+                    steps.as_slice(),
+                    [Step::RerunChecks { task, number: 7, head, checks, attempt }]
+                        if task == "A" && head == "A-commit" && checks == &["ci"]
+                            && *attempt == spent + 1
+                ),
+                "rerun {spent}: {steps:?}"
+            );
+        }
+        facts
+            .prs
+            .insert("A".to_string(), cancelled_pr(gate::MAX_CHECKS_RERUNS));
+        let steps = plan_for(&state, &facts, &cfg);
+        assert!(
+            matches!(steps.as_slice(), [Step::ChecksStuck { .. }]),
+            "spent: the card is raised: {steps:?}"
+        );
+    }
+
+    #[test]
+    fn a_real_failing_check_is_landed_for_its_send_back_and_never_rerun() {
+        let state = folded(&ready_log("A"));
+        let cfg = config(MergePolicy::Checks, 4);
+        let mut facts = Facts {
+            now_ms: 100_000_000,
+            ..Facts::default()
+        };
+        facts.prs.insert(
+            "A".to_string(),
+            PrFacts {
+                checks: Some(false),
+                checks_since_ms: None,
+                checks_unfinished: Vec::new(),
+                ..open_pr(None, false)
+            },
+        );
+        let steps = plan_for(&state, &facts, &cfg);
+        assert!(
+            matches!(steps.as_slice(), [Step::Land { .. }]),
+            "the landing records the red check, which sends the task back: {steps:?}"
+        );
     }
 
     #[test]
