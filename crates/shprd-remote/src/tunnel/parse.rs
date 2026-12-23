@@ -220,14 +220,6 @@ pub fn cloudflared_quick(line: &str) -> Option<String> {
     None
 }
 
-/// Whether a cloudflared line says a connection to the edge is up.
-///
-/// A named tunnel prints no address of its own (the hostname is the person's),
-/// so this line is how "it is running" is known.
-pub fn cloudflared_registered(line: &str) -> bool {
-    strip_ansi(line).contains("Registered tunnel connection")
-}
-
 /// The tunnl.gg address in one line of its output, if there is one.
 ///
 /// With `output=json` the line is `{"event":"tunnel","url":"https://…"}`; without
@@ -433,12 +425,6 @@ mod tests {
         ] {
             assert_eq!(cloudflared_quick(line), None, "{line}");
         }
-    }
-
-    #[test]
-    fn cloudflared_ready_line_is_found() {
-        assert!(CLOUDFLARED.lines().any(cloudflared_registered));
-        assert!(!cloudflared_registered("INF Starting metrics server"));
     }
 
     #[test]

@@ -1,12 +1,14 @@
 //! Tunnels: how the loopback listener is reached from somewhere else.
 //!
-//! A [`Tunnel`] is one provider's way of putting `127.0.0.1:<port>` at a public
-//! address: Tailscale serve (a private tailnet name), a Cloudflare quick or
-//! named tunnel, ngrok, or tunnl.gg over `ssh -R`. They differ in everything
+//! A [`Tunnel`] is one provider's way of putting `127.0.0.1:<port>` somewhere
+//! else: the machine's own local network address (the default, nothing to
+//! install), a Cloudflare quick tunnel, ngrok, Tailscale serve (a private
+//! tailnet name), or tunnl.gg over `ssh -R`. They differ in everything
 //! that matters for safety — who can reach the address, whether it is on the
 //! public internet, what the address looks like — and agree on one rule, which
-//! the [`TunnelManager`] enforces for all of them: **a provider on the public
-//! internet does not start unless a login password is set.** There is no flag
+//! the [`TunnelManager`] enforces for all of them: **a provider that is not
+//! Tailscale (the local network address included) does not start unless a login
+//! password is set.** There is no flag
 //! around it (M7d §4.3 rule 3, threat row 1).
 //!
 //! The researched design is M7d §4.3 (`_research/m7/M7d-web-remote.md`). Its
@@ -25,6 +27,7 @@
 
 mod child;
 mod edge;
+mod local;
 mod manager;
 mod parse;
 mod process;
@@ -48,24 +51,25 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Which provider a tunnel is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Provider {
-    /// `tailscale serve`: a private name on the tailnet. Never Funnel.
-    Tailscale,
+    /// The machine's own local network address (`http://192.168.x.x:<port>`):
+    /// a phone on the same network opens it. Nothing to install.
+    Local,
     /// `cloudflared tunnel --url`: a random `trycloudflare.com` name, no account.
     CloudflaredQuick,
-    /// `cloudflared tunnel run <name>`: the person's own hostname.
-    CloudflaredNamed,
     /// `ngrok http <port>`.
     Ngrok,
+    /// `tailscale serve`: a private name on the tailnet. Never Funnel.
+    Tailscale,
     /// `ssh -R 80:… proxy.tunnl.gg`.
     Tunnl,
 }
 
 /// The providers, in the order a settings page lists them.
 pub const PROVIDERS: [Provider; 5] = [
-    Provider::Tailscale,
+    Provider::Local,
     Provider::CloudflaredQuick,
-    Provider::CloudflaredNamed,
     Provider::Ngrok,
+    Provider::Tailscale,
     Provider::Tunnl,
 ];
 
@@ -73,10 +77,10 @@ impl Provider {
     /// The word `--tunnel` and the `web.tunnel` setting use.
     pub fn word(self) -> &'static str {
         match self {
-            Self::Tailscale => "tailscale",
+            Self::Local => "local",
             Self::CloudflaredQuick => "cloudflared",
-            Self::CloudflaredNamed => "cloudflared-named",
             Self::Ngrok => "ngrok",
+            Self::Tailscale => "tailscale",
             Self::Tunnl => "tunnl",
         }
     }
@@ -89,10 +93,16 @@ impl Provider {
     }
 
     /// Whether the address is reachable from the whole internet.
-    ///
-    /// It is a gate input, not a warning: every provider but Tailscale serve is
-    /// public, and a public one needs a password to start.
     pub fn public_internet(self) -> bool {
+        !matches!(self, Self::Tailscale | Self::Local)
+    }
+
+    /// Whether a login password is a condition of starting.
+    ///
+    /// It is a gate input, not a warning: every provider but Tailscale serve
+    /// puts the login page where people other than its owner can reach it (the
+    /// whole internet, or everyone on the same network), so it needs a password.
+    pub fn needs_password(self) -> bool {
         !matches!(self, Self::Tailscale)
     }
 
@@ -108,7 +118,8 @@ impl Provider {
     pub fn program(self) -> &'static str {
         match self {
             Self::Tailscale => "tailscale",
-            Self::CloudflaredQuick | Self::CloudflaredNamed => "cloudflared",
+            Self::Local => "shprd",
+            Self::CloudflaredQuick => "cloudflared",
             Self::Ngrok => "ngrok",
             Self::Tunnl => "ssh",
         }
@@ -150,10 +161,15 @@ pub struct PublicEndpoint {
 impl PublicEndpoint {
     /// An endpoint at `url`, whose host is the URL's own authority.
     ///
-    /// `None` when the URL is not a plain `https://` name: an address that
-    /// cannot be an allowlist entry cannot be a tunnel.
+    /// `None` when the URL is not a plain `https://` name (`http://` for the
+    /// local network provider, whose address is an IP): an address that cannot
+    /// be an allowlist entry cannot be a tunnel.
     pub fn new(url: &str, provider: Provider) -> Option<Self> {
-        let host = authority_of(url)?;
+        let host = if provider == Provider::Local {
+            authority_of(&format!("https://{}", url.strip_prefix("http://")?))?
+        } else {
+            authority_of(url)?
+        };
         Some(Self {
             url: url.to_owned(),
             host,
@@ -231,10 +247,15 @@ pub trait Tunnel: Send {
     /// Which provider this is.
     fn provider(&self) -> Provider;
 
-    /// Whether the address is on the public internet. A manager refuses to start
-    /// a tunnel that says `true` unless a password is set.
+    /// Whether the address is on the public internet.
     fn public_internet(&self) -> bool {
         self.provider().public_internet()
+    }
+
+    /// Whether a login password must be set to start. A manager refuses to
+    /// start a tunnel that says `true` unless one is.
+    fn needs_password(&self) -> bool {
+        self.provider().needs_password() || self.public_internet()
     }
 
     /// How the provider's headers are treated.
@@ -279,10 +300,37 @@ mod tests {
     }
 
     #[test]
-    fn only_tailscale_is_private() {
+    fn the_providers_are_listed_default_first_then_alphabetically() {
+        let words: Vec<&str> = PROVIDERS.iter().map(|provider| provider.word()).collect();
+        assert_eq!(
+            words,
+            ["local", "cloudflared", "ngrok", "tailscale", "tunnl"]
+        );
+        let mut rest = words[1..].to_vec();
+        rest.sort_unstable();
+        assert_eq!(rest, words[1..]);
+        assert_eq!(Provider::parse("cloudflared-named"), None);
+    }
+
+    #[test]
+    fn only_tailscale_skips_the_password_and_only_local_and_tailscale_are_not_public() {
         for provider in PROVIDERS {
-            assert_eq!(provider.public_internet(), provider != Provider::Tailscale);
+            assert_eq!(provider.needs_password(), provider != Provider::Tailscale);
+            assert_eq!(
+                provider.public_internet(),
+                !matches!(provider, Provider::Tailscale | Provider::Local)
+            );
         }
+    }
+
+    #[test]
+    fn a_local_endpoint_is_a_plain_http_ip_address() {
+        let endpoint = PublicEndpoint::new("http://192.168.1.20:18080", Provider::Local)
+            .expect("a LAN address");
+        assert_eq!(endpoint.host, "192.168.1.20:18080");
+        assert!(!endpoint.public_internet);
+        assert!(PublicEndpoint::new("https://192.168.1.20:18080", Provider::Local).is_none());
+        assert!(PublicEndpoint::new("http://192.168.1.20:18080", Provider::Ngrok).is_none());
     }
 
     #[test]

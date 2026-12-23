@@ -9,7 +9,11 @@ export type TunnelProviderDto = {
  */
 id: string, 
 /**
- * Whether its address is on the public internet, which is what makes a
- * password a condition of starting it.
+ * Whether its address is on the public internet.
  */
-public_internet: boolean, };
+public_internet: boolean, 
+/**
+ * Whether a login password is a condition of starting it: every provider
+ * but Tailscale (the local network address included).
+ */
+needs_password: boolean, };

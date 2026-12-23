@@ -16,24 +16,27 @@ with its bearer token, as before.
 
 One tunnel runs at a time, as a child of `shprd serve`. It ends when the service
 does, on `shprd web down`, and after a storm of failed sign-ins (the global
-login limit or the account lock below). The providers are your own programs, from
-`PATH`: shprd downloads and installs nothing, and prints the version of the one
-it runs.
+login limit or the account lock below). Apart from the default, the providers are
+your own programs, from `PATH`: shprd downloads and installs nothing, and prints
+the version of the one it runs. They are listed in this order in Settings ›
+Remote: the default first, the rest alphabetically.
 
 | Provider | Word | Runs | Reached by |
 |---|---|---|---|
-| Tailscale serve | `tailscale` | `tailscale serve` | a private name on your tailnet; never Funnel |
-| Cloudflare quick tunnel | `cloudflared` | `cloudflared tunnel --url` | a new random `trycloudflare.com` name each run; no account |
-| Cloudflare named tunnel | `cloudflared-named` | `cloudflared tunnel run <name>` | your own hostname; set `web.cloudflared_name` and `web.cloudflared_host` first |
-| ngrok | `ngrok` | `ngrok http <port>` | the address ngrok's local agent reports |
-| tunnl.gg | `tunnl` | `ssh -R 80:… proxy.tunnl.gg` | a random address, or with `--stable` / `web.stable` one tied to your SSH key |
+| Default (local) | `local` | nothing: shprd itself listens | this machine's local network IP (`http://192.168.x.x:<port>`), so a phone on the same network can open it; the QR code is that address. Nothing to install |
+| Cloudflared | `cloudflared` | `cloudflared tunnel --url` | a new random `trycloudflare.com` name each run; no account |
+| Ngrok | `ngrok` | `ngrok http <port>` | the address ngrok's local agent reports |
+| Tailscale | `tailscale` | `tailscale serve` | a private name on your tailnet; never Funnel |
+| Tunnl | `tunnl` | `ssh -R 80:… proxy.tunnl.gg` | a random address, or with `--stable` / `web.stable` one tied to your SSH key |
 
 `shprd web up --tunnel <word>` starts one; without `--tunnel` the `web.tunnel`
-setting decides (`tailscale` unless you changed it). The same is on Settings ›
+setting decides (`local` unless you changed it). A config that still names the removed `cloudflared-named` provider (or has `web.cloudflared_name` / `web.cloudflared_host`) reads as the default; nothing errors. The same is on Settings ›
 Remote in the web app (`POST /api/tunnels/start`).
 
-**A provider on the public internet does not start unless a login password is
-set.** That is every provider but `tailscale`. There is no flag around it.
+**A provider does not start unless a login password is set.** That is every
+provider but `tailscale`: the internet-facing ones, and `local`, whose address
+anyone on the same network can open. There is no flag around it, and the board
+says so in plain words when the password is still missing.
 Tailscale is private to your tailnet, so it may start without one, but the
 login still guards the app: a request through it has no credential of its own,
 and the tailnet's identity (`Tailscale-User-Login`, believed only on the
