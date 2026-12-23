@@ -15,11 +15,6 @@ use support::isolate;
 /// The binary under test, built by cargo for this integration test.
 const BIN: &str = env!("CARGO_BIN_EXE_shprd");
 
-/// A worktree folder that never exists. A shared path such as `/tmp/wt` can be
-/// left behind by another run, and a hand-in reads a real folder (proofs,
-/// uncommitted work) when there is one.
-const NO_WORKTREE: &str = "/private/tmp/shprd-test-no-such-worktree";
-
 /// A throwaway repo root that acts as `--repo`.
 fn repo() -> TempDir {
     match TempDir::new() {
@@ -106,6 +101,14 @@ fn add_task(root: &Path, id: &str, scope: &str) {
     );
 }
 
+/// A worktree path that does not exist, private to this test's repo. The tests
+/// that record an attempt need a path, not a folder: a fixed `/tmp/wt` would be
+/// a real folder on a machine that has one, and the hand-in checks would then
+/// read it instead of the fixture.
+fn unmade_worktree(root: &Path) -> String {
+    root.join("unmade-worktree").display().to_string()
+}
+
 /// Spawns an attempt for `id`.
 fn spawn(root: &Path, id: &str) {
     ok(
@@ -121,7 +124,7 @@ fn spawn(root: &Path, id: &str) {
             "--agent",
             "w1",
             "--worktree",
-            NO_WORKTREE,
+            unmade_worktree(root).as_str(),
             "--branch",
             "feature/x",
         ],
@@ -179,7 +182,7 @@ fn happy_path_reaches_integrated() {
             "--agent",
             "w1/claude-opus-5-5",
             "--worktree",
-            NO_WORKTREE,
+            unmade_worktree(root).as_str(),
             "--branch",
             "feature/x",
             "--json",
@@ -438,7 +441,8 @@ fn overlapping_scopes_start_side_by_side_and_add_warns() {
             "--agent",
             "w2",
             "--worktree",
-            "/tmp/wt2",
+            // A second path, so the two side-by-side tasks do not share a folder.
+            format!("{}2", unmade_worktree(root)).as_str(),
             "--branch",
             "feature/y",
         ],
@@ -723,7 +727,7 @@ fn a_scripted_run_writes_the_document_and_the_views() {
             "--agent",
             "w1",
             "--worktree",
-            NO_WORKTREE,
+            unmade_worktree(root).as_str(),
             "--branch",
             "feature/x",
         ],
@@ -1287,7 +1291,7 @@ fn integrated_task(root: &Path, branch: &str) {
             "--agent",
             "w1",
             "--worktree",
-            NO_WORKTREE,
+            unmade_worktree(root).as_str(),
             "--branch",
             branch,
         ],
@@ -2042,6 +2046,7 @@ fn a_human_re_admits_a_dry_agent_and_the_run_may_use_it_again() {
     mark_dry(root, "w1");
 
     // The dry mark holds the run back, and the status says how to lift it.
+    let worktree = unmade_worktree(root);
     let spawn = [
         "agent",
         "spawn",
@@ -2053,7 +2058,7 @@ fn a_human_re_admits_a_dry_agent_and_the_run_may_use_it_again() {
         "--agent",
         "w1",
         "--worktree",
-        NO_WORKTREE,
+        worktree.as_str(),
         "--branch",
         "feature/x",
     ];

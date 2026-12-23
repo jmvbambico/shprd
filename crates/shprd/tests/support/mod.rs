@@ -14,23 +14,17 @@
 #[path = "../../../shprd-mux-herdr/tests/support/herdr_env.rs"]
 pub mod herdr;
 
-/// Shprd's own session variables: a test run from inside a shprd session (a
-/// worker, the coordinator) inherits them, and the binary under test would
-/// then read the person's repo, actor or home instead of its fixture.
-const SESSION_VARS: &[&str] = &[
-    "SHPRD_REPO",
-    "SHPRD_ACTOR",
-    "SHPRD_BIN",
-    "SHPRD_HOME",
-    "SHPRD_TASK",
-];
-
-/// [`herdr::isolate`], plus removal of shprd's own session variables. `SHPRD_HOME`
+/// [`herdr::isolate`], plus removal of every `SHPRD_*` variable the test inherits
+/// (a worker, the coordinator or the service sets session ones such as
+/// `SHPRD_REPO`, `SHPRD_TASK` and `SHPRD_RUN`, and the binary under test would
+/// read the person's repo, actor or home instead of its fixture). `SHPRD_HOME`
 /// is then set to `anchor` by the herdr rule; a test that sets any of these on
 /// purpose does so after this call, and wins.
 pub fn isolate(command: &mut std::process::Command, anchor: &std::path::Path) {
-    for name in SESSION_VARS {
-        command.env_remove(name);
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(|n| n.starts_with("SHPRD_")) {
+            command.env_remove(name);
+        }
     }
     herdr::isolate(command, anchor);
     // `run start` probes every installed agent CLI for its warnings; a test
