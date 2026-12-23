@@ -24,7 +24,7 @@
 
 import { View, div } from "gpui-kit";
 import { Input, InputState, h_flex, v_flex } from "gpui-base";
-import { nextCommand, openOverlay, run, setShared, shared, spaces, theme } from "herdr";
+import { exec, nextCommand, openOverlay, run, setShared, shared, spaces, theme } from "herdr";
 
 import { RepoCache, activeFolder, attach, ensureClient, heldLine, normalizeFolder, downNotice, onNoService, onReadError, markSwitched, press, readBoard, reason, shownSpace, singleFlight } from "./lib/client.js";
 import { errorLine, startReview } from "./lib/optimistic.js";
@@ -50,6 +50,7 @@ import {
 } from "./lib/board.js";
 import { MENU, menuHeight, tasksMenu } from "./lib/menu.js";
 import { needsUserKey } from "./lib/userkey.js";
+import { FIRST_RUN_WORDS, ghSignedIn, hasNoCommit, makeFirstCommit, openGhLogin } from "./lib/firstrun.js";
 import { badge, card, cardHeader, countBadge, keycap, note, activeTaskId, openAccept, openCoordinatorChat, openTaskChat, openThread, segmented, statusGlyph } from "./lib/panel.js";
 import { followPick, graphRows, herdrSpaceOf, scopeToSpace, spacesOf } from "./lib/tree.js";
 import { H, RADIUS, TEXT, ref, SPACE, tone } from "./lib/tokens.js";
@@ -61,6 +62,8 @@ const CLEAR_REASON = "Old tasks from an earlier session";
 
 /** How often the per-repository task counts are read again, ms. */
 const COUNTS_MS = 20_000;
+/** How often `gh` and git are asked about the first-run lines. */
+const FIRST_RUN_MS = 20_000;
 
 /** The font shprd's ids and the graph's guide lines are set in. */
 const MONO = "JetBrains Mono";
@@ -131,6 +134,13 @@ export default class Tasks extends View {
       this.searching = false;
       cx.notify();
     });
+    // First-run facts (SHP-21): `gh` signed in or not, and whether the repository has a
+    // commit. `null` is "not told yet", which draws nothing.
+    this.ghIn = null;
+    this.noCommit = null;
+    this.firstAt = 0;
+    this.makingCommit = false;
+    this.readFirstRun(cx);
     this.refresh();
     // The board comes from the window's one reader (`lib/feed.js`, D17): this pane reads
     // only when the reader's token names a board it does not hold, and on its own slow floor.
@@ -146,6 +156,7 @@ export default class Tasks extends View {
       // The pick is kept true here, never from `render`: a shared write repaints every mod (D19).
       this.tidyPick();
       if (Date.now() - this.countsAt > COUNTS_MS) this.readCounts(cx);
+      if (Date.now() - this.firstAt > FIRST_RUN_MS) this.readFirstRun(cx);
       // A switch of space is noticed on this beat: the cached board is drawn at
       // once and read again now, not at the next 4 s floor.
       if (shownSpace() !== this.shownKey) {
@@ -211,6 +222,61 @@ export default class Tasks extends View {
     // One read at a time: a refresh asked for while another runs is folded into
     // one more run after it, never started beside it.
     return singleFlight(this, () => this.readOnce(cx));
+  }
+
+  /** Asks `gh` and git once, on a slow floor: a sign-in made in a pane shows up on the next ask. */
+  readFirstRun(cx) {
+    this.firstAt = Date.now();
+    const folder = this.client?.folder ?? activeFolder() ?? null;
+    cx.spawn(async (cx) => {
+      const [ghIn, noCommit] = await Promise.all([ghSignedIn(exec), hasNoCommit(exec, folder)]);
+      if (ghIn !== this.ghIn || noCommit !== this.noCommit) {
+        this.ghIn = ghIn;
+        this.noCommit = noCommit;
+        cx.notify();
+      }
+    });
+  }
+
+  /** "Make the first commit": made for the person; a refusal is said in plain words. */
+  makeCommit() {
+    const folder = this.client?.folder ?? activeFolder() ?? null;
+    if (this.makingCommit || !folder) return;
+    this.makingCommit = true;
+    this.actionError = null;
+    this.cx.notify();
+    this.cx.spawn(async (cx) => {
+      try {
+        await makeFirstCommit(exec, folder);
+        this.noCommit = false;
+      } catch (err) {
+        this.actionError = String(err?.message ?? err);
+      }
+      this.makingCommit = false;
+      cx.notify();
+    });
+  }
+
+  /** The first-run lines above the list: GitHub signed out, and a repository with no commit, each with its button. */
+  firstRunBlock(t) {
+    const blocks = [];
+    if (this.ghIn === false) {
+      blocks.push(
+        note(t, FIRST_RUN_WORDS.ghOut),
+        div().mx(12).child(this.button(t, "gh-sign-in", FIRST_RUN_WORDS.signIn, false, () => openGhLogin(run))),
+      );
+    }
+    if (this.noCommit === true) {
+      blocks.push(
+        note(t, FIRST_RUN_WORDS.noCommit),
+        div().mx(12).child(
+          this.button(t, "first-commit", this.makingCommit ? FIRST_RUN_WORDS.makingCommit : FIRST_RUN_WORDS.makeCommit, true, () =>
+            this.makeCommit(),
+          ),
+        ),
+      );
+    }
+    return blocks;
   }
 
   /** One read of the service and one repaint; [`refresh`] is what callers use. */
@@ -1048,6 +1114,7 @@ export default class Tasks extends View {
       .py(6)
       .gap(2)
       .children([
+        ...this.firstRunBlock(t),
         ...(heldLine(this) ? [note(t, heldLine(this))] : []),
         ...(this.actionError ?? errorLine(this.state) ? [this.wrong(t, this.actionError ?? errorLine(this.state))] : []),
         ...(this.adding ? [this.form(t, colors)] : []),

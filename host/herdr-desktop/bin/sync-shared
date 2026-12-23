@@ -43,6 +43,7 @@ mods_for() {
     taskpr.js) echo "shprd-task-pr" ;;
     taskview.js) echo "shprd-task-view" ;;
     tabstrip.js) echo "shprd-tabs shprd-prompt shprd-menu shprd-new-menu shprd-pane shprd-tasks shprd-welcome" ;;
+    firstrun.js) echo "shprd-tabs shprd-welcome shprd-newspace shprd-tasks shprd-settings" ;;
     welcome.js) echo "shprd-tabs shprd-welcome" ;;
     toasts.js) echo "shprd-toasts" ;;
     sounds.js) echo "shprd-toasts" ;;

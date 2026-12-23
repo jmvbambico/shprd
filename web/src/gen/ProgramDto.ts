@@ -30,6 +30,12 @@ name: string,
  */
 installed: boolean, 
 /**
+ * The command that signs the CLI in, e.g. `claude auth login`, for a
+ * "Sign in" button that opens a pane running it. Absent when the harness
+ * table names none.
+ */
+signin_hint?: string, 
+/**
  * The vendor that ships the CLI, e.g. `anthropic`.
  */
 vendor: string, 
