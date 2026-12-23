@@ -23,7 +23,7 @@ use crate::ctx::{CliError, Ctx};
 pub fn readmit_verb(ctx: &Ctx, args: &ReadmitArgs) -> Result<(), CliError> {
     ctx.require_human(
         "re-admits an agent",
-        "the maintainer runs `shprd readmit <agent>`",
+        "raise a Confirm card with `shprd agent propose readmit <task> --agent <name> --reason \"<why>\"` and the person presses Confirm on the board",
     )?;
     let state = ctx.state()?;
     let agent = stored_agent(&state, &args.agent).ok_or_else(|| {

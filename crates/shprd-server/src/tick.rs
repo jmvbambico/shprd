@@ -101,6 +101,11 @@ pub trait FactsSource: Send + Sync {
     /// The tasks that have an agent running right now.
     fn live(&self, state: &RunState) -> BTreeSet<String>;
 
+    /// Tells the source the engine reran `task`'s cancelled checks at `head`,
+    /// so later facts count the rerun against the bound and restart the wait
+    /// for a verdict. The default keeps no count.
+    fn note_checks_rerun(&self, _task: &str, _head: &str) {}
+
     /// [`FactsSource::live`], but `None` when the host could not be asked: an
     /// error is not "nothing is live". The news pass skips on `None`, so a
     /// transient host error cannot read as stopped or stalled workers.
@@ -228,6 +233,9 @@ pub struct LiveFacts {
     /// Where `seen_unsettled` is kept on disk, so a restart of the service does
     /// not start the wait again; `None` keeps it in memory only.
     clock_file: Option<std::path::PathBuf>,
+    /// How many times cancelled checks were rerun, by task and the commit.
+    /// A restart of the service forgets it, which only allows the bound again.
+    reruns: std::sync::Mutex<BTreeMap<String, (String, u32)>>,
     /// When each task was first seen idle, kept across passes.
     seen_idle: std::sync::Mutex<BTreeMap<String, u64>>,
     /// When the host was last read for idleness, so a long gap between two
@@ -274,6 +282,7 @@ impl LiveFacts {
             reading: None,
             seen_unsettled: std::sync::Mutex::new(BTreeMap::new()),
             clock_file: None,
+            reruns: std::sync::Mutex::new(BTreeMap::new()),
             seen_idle: std::sync::Mutex::new(BTreeMap::new()),
             last_idle_reading: std::sync::Mutex::new(None),
         }
@@ -296,6 +305,7 @@ impl LiveFacts {
         // and the planner lands it rather than waiting. With no tip read, the
         // forge's head is the only commit there is.
         let at_commit = tip.unwrap_or(&status.head_sha).to_string();
+        let at_commit_for_reruns = at_commit.clone();
         let mut seen = self
             .seen_unsettled
             .lock()
@@ -325,7 +335,20 @@ impl LiveFacts {
                 let _ = std::fs::write(path, text);
             }
         }
+        let reruns = self
+            .reruns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&task.id)
+            .filter(|(commit, _)| *commit == at_commit_for_reruns)
+            .map_or(0, |(_, count)| *count);
         PrFacts {
+            checks_cancelled: if unsettled {
+                status.checks_detail.cancelled.clone()
+            } else {
+                Vec::new()
+            },
+            checks_reruns: reruns,
             open,
             merged: status.merged,
             checks: status.checks_passed,
@@ -380,6 +403,30 @@ impl LiveFacts {
 }
 
 impl FactsSource for LiveFacts {
+    fn note_checks_rerun(&self, task: &str, head: &str) {
+        let mut reruns = self
+            .reruns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = reruns
+            .entry(task.to_string())
+            .or_insert_with(|| (head.to_string(), 0));
+        if entry.0 != head {
+            *entry = (head.to_string(), 0);
+        }
+        entry.1 += 1;
+        drop(reruns);
+        // The rerun starts a new wait: a card follows only when the fresh run
+        // does not settle either.
+        let mut seen = self
+            .seen_unsettled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = seen.get_mut(task) {
+            entry.1 = SystemClock.now_ms();
+        }
+    }
+
     /// The forge's word on the task's pull request, timed at the commit a
     /// landing would push.
     ///
@@ -2982,6 +3029,7 @@ impl Worker {
         let (live, idle, odd) = (&reading.live, &reading.idle, &reading.odd);
         let written = &reading.written;
         let index = shprd_views::cards::EscalationIndex::new(state);
+        let (config, _) = self.pass_config();
         state
             .tasks
             .keys()
@@ -2994,6 +3042,14 @@ impl Worker {
                 )
                 .unwrap_or_default();
                 signal.provider_cut = retries.get(id).cloned();
+                signal.going_back = state.tasks.get(id).is_some_and(|task| {
+                    shprd_core::tick::going_back(
+                        state,
+                        task,
+                        config.review.rounds,
+                        config.review.must_fix,
+                    )
+                });
                 signal.started_ms = started.and_then(|at| at.get(id).copied());
                 let agents = if live.contains(id) {
                     // An agent seen idle is quiet since it was first seen so: the
@@ -3321,6 +3377,13 @@ impl Worker {
             Step::DepDropped { task, dep, body } => self.dep_dropped_card(step, task, dep, body),
             Step::ChecksStuck { task, ask, body } => self.checks_stuck_card(step, task, ask, body),
             Step::ChecksStuckClose { task, ask } => self.checks_stuck_close(step, task, ask),
+            Step::RerunChecks {
+                task,
+                number,
+                head,
+                checks,
+                attempt,
+            } => self.rerun_checks(step, task, *number, head, checks, *attempt),
             Step::SendBack { task, attempt } => self.send_back(state, task, *attempt),
             Step::Escalate {
                 task,
@@ -3576,6 +3639,53 @@ impl Worker {
             self.notify(Some(seq));
         }
         Ok(StepReport::done(step, body.to_string(), seq))
+    }
+
+    /// Reruns a pull request's cancelled checks (a job no runner picked up) and
+    /// records it in the log, so no card is raised for a runner shortage.
+    fn rerun_checks(
+        &self,
+        step: &Step,
+        task: &str,
+        number: u64,
+        head: &str,
+        checks: &[String],
+        attempt: u32,
+    ) -> Result<StepReport, String> {
+        let names = checks.join(", ");
+        // Counted even when the forge fails or reran nothing, so a forge that
+        // cannot rerun still ends in the card instead of a loop.
+        self.facts.note_checks_rerun(task, head);
+        let reran = self.forge().rerun_cancelled(number).map_err(|err| {
+            format!("{task}: could not rerun the cancelled checks ({names}): {err}")
+        })?;
+        let line = if reran.is_empty() {
+            format!(
+                "{task}: checks {names} were cancelled and the forge reran none (rerun {attempt} of {})",
+                shprd_core::gate::MAX_CHECKS_RERUNS
+            )
+        } else {
+            format!(
+                "{task}: reran cancelled checks {} (no runner picked them up; rerun {attempt} of {})",
+                reran.join(", "),
+                shprd_core::gate::MAX_CHECKS_RERUNS
+            )
+        };
+        // A progress record in the run's log (it never moves the task's status),
+        // so the rerun shows in the task's history, not only in a tracing line.
+        let message: String = line
+            .strip_prefix(&format!("{task}: "))
+            .unwrap_or(&line)
+            .chars()
+            .take(shprd_core::event::TASK_STATUS_MAX_CHARS)
+            .collect();
+        let seq = self.commit(EventKind::TaskStatus {
+            task: task.to_string(),
+            message,
+            progress: None,
+        })?;
+        self.notify(Some(seq));
+        Ok(StepReport::done(step, line, Some(seq)))
     }
 
     /// Closes a stuck-checks card that says "no checks" now that checks exist.

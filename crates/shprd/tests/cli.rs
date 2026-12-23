@@ -15,6 +15,11 @@ use support::isolate;
 /// The binary under test, built by cargo for this integration test.
 const BIN: &str = env!("CARGO_BIN_EXE_shprd");
 
+/// A worktree folder that never exists. A shared path such as `/tmp/wt` can be
+/// left behind by another run, and a hand-in reads a real folder (proofs,
+/// uncommitted work) when there is one.
+const NO_WORKTREE: &str = "/private/tmp/shprd-test-no-such-worktree";
+
 /// A throwaway repo root that acts as `--repo`.
 fn repo() -> TempDir {
     match TempDir::new() {
@@ -116,7 +121,7 @@ fn spawn(root: &Path, id: &str) {
             "--agent",
             "w1",
             "--worktree",
-            "/tmp/wt",
+            NO_WORKTREE,
             "--branch",
             "feature/x",
         ],
@@ -174,7 +179,7 @@ fn happy_path_reaches_integrated() {
             "--agent",
             "w1/claude-opus-5-5",
             "--worktree",
-            "/tmp/wt",
+            NO_WORKTREE,
             "--branch",
             "feature/x",
             "--json",
@@ -718,7 +723,7 @@ fn a_scripted_run_writes_the_document_and_the_views() {
             "--agent",
             "w1",
             "--worktree",
-            "/tmp/wt",
+            NO_WORKTREE,
             "--branch",
             "feature/x",
         ],
@@ -1282,7 +1287,7 @@ fn integrated_task(root: &Path, branch: &str) {
             "--agent",
             "w1",
             "--worktree",
-            "/tmp/wt",
+            NO_WORKTREE,
             "--branch",
             branch,
         ],
@@ -1787,8 +1792,8 @@ fn abandoning_refuses_without_a_terminal_and_logs_nothing() {
     let message = String::from_utf8_lossy(&output.stderr).to_string();
     assert!(message.contains("stdin is not a terminal"), "{message}");
     assert!(
-        message.contains("shprd run finish --abandon"),
-        "the refusal names the command to run: {message}"
+        message.contains("--as orchestrator"),
+        "the refusal names what the agent does next: {message}"
     );
     assert_eq!(last_event(root), before, "nothing was logged");
     assert!(!state(root)["finished"].as_bool().unwrap_or(false));
@@ -2048,7 +2053,7 @@ fn a_human_re_admits_a_dry_agent_and_the_run_may_use_it_again() {
         "--agent",
         "w1",
         "--worktree",
-        "/tmp/wt",
+        NO_WORKTREE,
         "--branch",
         "feature/x",
     ];
@@ -2554,6 +2559,20 @@ fn every_human_verb_reads_the_actor_the_same_way() {
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         assert_eq!(output.status.code(), Some(2), "{verb}: {stderr}");
         assert!(stderr.contains("only a human"), "{verb}: {stderr}");
+        // SHP-15: a refusal names what the agent does next, never a command
+        // for the person to run.
+        for banned in [
+            "ask the maintainer",
+            "ask the person",
+            "the maintainer runs",
+            "own terminal",
+            "yourself in yours",
+        ] {
+            assert!(
+                !stderr.contains(banned),
+                "{verb}: the refusal hands the person a command ({banned:?}): {stderr}"
+            );
+        }
         assert_eq!(last_event(root), before, "{verb}: nothing was logged");
 
         // And the environment alone says the same thing.
