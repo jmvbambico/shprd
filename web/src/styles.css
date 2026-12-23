@@ -5234,16 +5234,91 @@ textarea.input {
   font-size: 12px;
 }
 
-/* The run strip: a dot, the run id, one state word and one action, 28 px under the header. */
-.run-strip {
+/* The run status bar, pinned to the bottom of the Tasks pane: a 2 px progress line, then a 40 px row. */
+.run-bar-wrap {
+  flex: none;
+  margin-top: auto;
+}
+
+.run-bar {
+  border-top: 1px solid var(--h-border);
+  background: var(--h-background);
+}
+
+.run-progress {
+  height: 2px;
+  background: var(--h-border);
+}
+
+.run-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--h-dim);
+}
+
+.run-progress-fill[data-tone="sky"] {
+  background: var(--h-sky);
+}
+
+.run-progress-fill[data-tone="amber"] {
+  background: var(--h-amber);
+}
+
+.run-progress-fill[data-tone="green"] {
+  background: var(--h-green);
+}
+
+.run-bar-row {
   display: flex;
   align-items: center;
-  gap: 6px;
-  height: 28px;
-  flex: none;
-  padding: 0 12px;
-  border-bottom: 1px solid var(--h-border);
+  gap: 8px;
+  height: 40px;
+  padding: 0 10px 0 14px;
+}
+
+.run-menu {
+  display: flex;
+  flex-direction: column;
+  margin: 0 10px 6px auto;
+  padding: 4px;
+  width: max-content;
+  list-style: none;
+  border: 1px solid var(--h-border);
+  border-radius: var(--radius-control);
+  background: var(--h-background);
+}
+
+.run-menu button {
+  padding: 6px 10px;
+  border: 0;
+  background: none;
+  color: var(--h-foreground);
   font-size: var(--text-label);
+  text-align: left;
+  cursor: pointer;
+}
+
+.run-menu button:hover:not(:disabled) {
+  background: var(--h-hover);
+}
+
+.run-more {
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  color: var(--h-muted);
+  cursor: pointer;
+}
+
+.run-more:hover {
+  background: var(--h-hover);
+}
+
+.run-glyph {
+  margin-right: 6px;
+  font-size: 9px;
 }
 
 .run-dot {
@@ -5266,22 +5341,22 @@ textarea.input {
   background: var(--h-green);
 }
 
-.run-id {
-  color: var(--h-foreground);
-}
-
 .run-state {
-  color: var(--h-muted);
+  color: var(--h-foreground);
+  font-size: 12px;
+  font-weight: 500;
 }
 
 .run-button {
   display: inline-flex;
   align-items: center;
-  height: 24px;
-  padding: 0 10px;
+  height: 28px;
+  padding: 0 12px;
   border: 1px solid var(--h-border);
-  border-radius: var(--radius-control);
-  background: var(--h-background);
+  border-radius: 7px;
+  font-weight: 500;
+  text-decoration: none;
+  background: var(--h-hover);
   color: var(--h-foreground);
   font-size: var(--text-label);
   cursor: pointer;
@@ -5292,9 +5367,9 @@ textarea.input {
 }
 
 .run-button.solid {
-  border-color: var(--h-accent);
-  background: var(--h-accent);
-  color: var(--h-accent-foreground);
+  border-color: var(--h-foreground);
+  background: var(--h-foreground);
+  color: var(--h-background);
 }
 
 .run-button:disabled {
@@ -5335,26 +5410,4 @@ textarea.input {
 .run-confirm-buttons {
   display: flex;
   gap: 8px;
-}
-
-.run-none {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-  padding: 10px 12px;
-}
-
-.run-none p {
-  margin: 0;
-}
-
-.run-none-lead {
-  font-size: var(--text-body);
-  color: var(--h-foreground);
-}
-
-.run-none-text {
-  font-size: var(--text-label);
-  color: var(--h-muted);
 }

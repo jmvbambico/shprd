@@ -927,34 +927,46 @@ export function taskIds(state) {
   return (state?.tasks ?? []).filter(isLive).map((task) => task.id);
 }
 
-/** The note under a paused run's strip (the web app draws the same words). */
-export const PAUSED_NOTE = "Paused. No new tasks start and nothing merges. Agents already working keep going.";
-
 /**
- * What the run strip shows for a board, or null with no run or no board (the
- * no-run block shows instead). Every run control hangs off
- * `run !== null && !finished`; a service that sends no `run_end` gets no End or
- * Close. `tone` names the dot: sky, amber, green or dim. `action` is the one
- * button: pause, resume, close or start (a finished run's Start new run).
+ * What the run's status bar shows for a board, or null with no run or no board
+ * (a fresh space has no bar at all). `word` is the one plain sentence, `tone`
+ * names the dot and the progress line (sky, amber, green or dim), `fill` is the
+ * share of the tasks landed (0 to 1) and `action` is the one button: pause,
+ * resume, review (the run's pull request), close (a ready run with no pull
+ * request) or start (an earlier run's Start fresh). `canClose` and `canEnd`
+ * say what the bar's more-menu offers; `url` is the pull request's address.
+ * Every run control hangs off `run !== null && !finished`; a service that sends
+ * no `run_end` gets no End or Close. The web app draws the same words.
  */
 export function runStrip(state) {
   if (!state || state.run === null || state.run === undefined) return null;
   const id = state.run.id;
-  if (state.finished) return { kind: "finished", id, word: "Finished", tone: "dim", action: "start", canEnd: false, note: null };
+  const live = (state.tasks ?? []).filter(isLive);
+  const total = live.length;
+  const done = live.filter((task) => task?.derived?.status === "done").length;
+  const progress = (head) => (total === 0 ? head : `${head} · ${done} of ${total} landed`);
+  const fill = total === 0 ? 0 : Math.min(1, done / total);
+  const base = { id, canEnd: false, canClose: false, url: null, total };
+  if (state.finished) {
+    return { ...base, kind: "finished", word: `Earlier run · ${done} landed`, tone: "dim", action: "start", fill: 1 };
+  }
   const end = state.run_end;
   const canEnd = (end?.leaves ?? []).length > 0;
   const canClose = end?.can_close === true;
-  if (canClose || state.integration_pr) {
-    return { kind: "landed", id, word: "Ready for you", tone: "green", action: canClose ? "close" : null, canEnd, note: null };
+  const pr = state.integration_pr;
+  if (canClose || pr) {
+    const landed = pr?.landed ?? done;
+    const url = typeof pr?.url === "string" && pr.url.startsWith("http") ? pr.url : null;
+    const action = pr ? "review" : "close";
+    return { ...base, kind: "landed", word: `All ${landed} landed`, tone: "green", action, canEnd, canClose: canClose && action !== "close", url, fill: 1 };
   }
-  if (state.paused === true) return { kind: "paused", id, word: "Paused", tone: "amber", action: "resume", canEnd, note: PAUSED_NOTE };
-  return { kind: "running", id, word: "Running", tone: "sky", action: "pause", canEnd, note: null };
+  if (state.paused === true) return { ...base, kind: "paused", word: progress("Paused"), tone: "amber", action: "resume", canEnd, fill };
+  return { ...base, kind: "running", word: progress("Running"), tone: "sky", action: "pause", canEnd, fill };
 }
 
 /** The words of a run's confirms, one list for the desktop and the web app. */
 export const RUN_WORDS = {
-  noneLead: "No run yet",
-  noneText: "A run is one batch of work. Message the coordinator or add a task and shprd opens one.",
+  noTasks: "No tasks yet. Tell the coordinator what you want built.",
   startLead: "Start a new run?",
   start: (id) =>
     `shprd makes a fresh working branch (integration/${id}) from your release branch and starts on your tasks. Your release branch changes only when you approve the final pull request.`,

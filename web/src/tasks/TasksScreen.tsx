@@ -20,7 +20,7 @@ import type { NewTaskDto, TaskDto, TaskModeDto } from "../gen";
 import { counts, filterChips, isLive, listView, look, modeLabel, newTask, progressOf, ref, rowActions, secondLine, STATUS } from "./board";
 import { InlinePassword } from "../screens/InlinePassword";
 import { Glyph } from "./Glyph";
-import { NoRunBlock, RunStrip } from "./RunStrip";
+import { NO_TASKS, RunStrip } from "./RunStrip";
 import { reason, type Board } from "./useBoard";
 
 /** What the screen needs. */
@@ -180,8 +180,6 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
         ) : null}
       </header>
 
-      <RunStrip client={client} board={board} />
-
       {noRun ? null : (
       <>
       <div className="tasks-search">
@@ -282,7 +280,7 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
             </button>
           </div>
         ) : state !== null && state.run === null ? (
-          <NoRunBlock />
+          <p className="note">{NO_TASKS}</p>
         ) : (state?.tasks ?? []).length === 0 && view.groups.length === 0 && !searching ? (
           <div className="note">
             <p>No tasks yet.</p>
@@ -410,6 +408,8 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
           </>
         )}
       </div>
+
+      <RunStrip client={client} board={board} />
     </section>
   );
 }

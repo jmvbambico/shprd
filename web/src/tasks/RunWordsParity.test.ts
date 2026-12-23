@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 
 import main from "../../../host/herdr-desktop/mods/shprd-tasks/main.js?raw";
 import web from "./RunStrip.tsx?raw";
-import { PAUSED_NOTE, runStripModel } from "./RunStrip";
+import { NO_TASKS, runStripModel } from "./RunStrip";
 import { board, snapshot } from "./fixtures";
 
 const loaders = import.meta.glob("../../../host/herdr-desktop/mods/lib/board.js");
@@ -14,7 +14,6 @@ async function desktopLib() {
   const load = Object.values(loaders)[0];
   return (await load!()) as {
     RUN_WORDS: Record<string, string | ((...args: never[]) => string)>;
-    PAUSED_NOTE: string;
     runStrip: (state: unknown) => Record<string, unknown> | null;
   };
 }
@@ -23,10 +22,10 @@ describe("run strip words: desktop = web", () => {
   it("every button label and busy word is written in both", () => {
     const labels = [
       "Pause", "Pausing…", "Resume", "Resuming…", "Close run", "Closing…", "End run", "Ending…",
-      "Start run", "Starting…", "Start new run", "Cancel",
+      "Start run", "Starting…", "Start fresh", "Review PR", "Cancel",
     ];
     for (const label of labels) {
-      expect(main, `desktop: ${label}`).toContain(`"${label}"`);
+      expect(main, `desktop: ${label}`).toMatch(new RegExp(`"[^"]*${label}"`));
       expect(web, `web: ${label}`).toMatch(new RegExp(`["{>]\\s*${label}\\s*["<}]|"${label}"|^\\s*${label}$`, "m"));
     }
   });
@@ -39,10 +38,11 @@ describe("run strip words: desktop = web", () => {
   });
 
   it("the state words, tones, actions and notes agree for every state", async () => {
-    const { runStrip, PAUSED_NOTE: deskNote } = await desktopLib();
-    expect(deskNote).toBe(PAUSED_NOTE);
+    const { runStrip } = await desktopLib();
     const leaves = [{ task: "SHP-4", status: "working" }];
     const states = [
+      snapshot([], { integration_pr: { base: "main", branch: "integration/r1", landed: 2, url: "https://example.test/pull/1" }, run_end: { can_close: true, leaves } }),
+      snapshot([], { integration_pr: { base: "main", branch: "integration/r1", landed: 2 } }),
       snapshot([], { run_end: { can_close: false, leaves } }),
       snapshot([], { paused: true, run_end: { can_close: false, leaves } }),
       snapshot([], { run_end: { can_close: true, leaves: [] } }),
@@ -55,9 +55,8 @@ describe("run strip words: desktop = web", () => {
 
   it("the confirm texts are the same strings", async () => {
     const { RUN_WORDS } = await desktopLib();
-    expect(RUN_WORDS.noneLead).toBe("No run yet");
-    expect(web).toContain("No run yet");
-    expect(web).toContain(String(RUN_WORDS.noneText));
+    expect(RUN_WORDS.noTasks).toBe(NO_TASKS);
+    expect(RUN_WORDS.noTasks).toBe("No tasks yet. Tell the coordinator what you want built.");
     expect(web).toContain(String(RUN_WORDS.startLead));
     expect(web).toContain(String(RUN_WORDS.endTail));
     expect(web).toContain("Close run {model.id}? Every task landed or was dropped. Nothing is thrown away.");

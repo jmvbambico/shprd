@@ -30,7 +30,7 @@ describe("TasksScreen pause", () => {
       <TasksScreen client={api} board={board(snapshot([]), { reload })} onOpen={vi.fn()} onReview={vi.fn()} />,
     );
     expect(screen.queryByText("Paused")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+    fireEvent.click(screen.getByRole("button", { name: /Pause/ }));
     await waitFor(() => expect(action).toHaveBeenCalledWith({ kind: "run.pause" }));
     await waitFor(() => expect(reload).toHaveBeenCalled());
 
@@ -38,10 +38,8 @@ describe("TasksScreen pause", () => {
       <TasksScreen client={api} board={board(snapshot([], { paused: true }), { reload })} onOpen={vi.fn()} onReview={vi.fn()} />,
     );
     expect(screen.getByText("Paused")).toBeDefined();
-    expect(screen.getByTestId("run-note").textContent).toBe(
-      "Paused. No new tasks start and nothing merges. Agents already working keep going.",
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    expect(screen.queryByTestId("run-note")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Resume/ }));
     await waitFor(() => expect(action).toHaveBeenCalledWith({ kind: "run.resume" }));
   });
 });
@@ -76,7 +74,8 @@ describe("TasksScreen end of run", () => {
       <TasksScreen client={api} board={board(snapshot([], { run_end: unfinished }))} onOpen={vi.fn()} onReview={vi.fn()} />,
     );
     expect(screen.queryByRole("button", { name: "Close run" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /End run/ }));
+    fireEvent.click(screen.getByRole("button", { name: "More run actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /End run/ }));
     expect(screen.getByTestId("end-run").textContent).toContain("T1, working");
     expect(action).not.toHaveBeenCalled();
     fireEvent.click(within(screen.getByTestId("end-run")).getByRole("button", { name: "End run" }));
@@ -120,7 +119,7 @@ describe("TasksScreen states", () => {
     const state = { ...snapshot([]), run: null } as never;
     render(<TasksScreen client={none()} board={board(state)} onOpen={vi.fn()} onReview={vi.fn()} />);
     expect(screen.queryByRole("button", { name: "Start run" })).toBeNull();
-    expect(screen.getByText("No run yet")).toBeDefined();
+    expect(screen.getByText("No tasks yet. Tell the coordinator what you want built.")).toBeDefined();
   });
 
   it("a search that hides every row says no match, not 'No tasks yet'", () => {
