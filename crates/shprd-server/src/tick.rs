@@ -1447,6 +1447,10 @@ impl Worker {
         }
         self.clean_for_space(&layout);
         free = read(&layout.root).unwrap_or(free);
+        if free < floor {
+            self.free_own_build_cache(read, &layout, floor_gb);
+            free = read(&layout.root).unwrap_or(free);
+        }
         if free >= floor {
             let _ = std::fs::remove_file(&marker);
             return None;
@@ -1502,6 +1506,33 @@ impl Worker {
         let layout = Layout::from_settings(&self.home, &self.repo);
         let setting = loaded.resolve(None).tasks().build_cache;
         shprd_git::build_cache::env(&setting, worktree, &layout, &repo_name, run, task)
+    }
+
+    /// Frees shprd's own build cache (idle tasks' folders, then the seed's
+    /// incremental output and stale artifacts) for a start held by the disk
+    /// floor, and logs what it freed.
+    fn free_own_build_cache(&self, read: &crate::disk::FreeSpace, layout: &Layout, floor_gb: u32) {
+        let Ok((state, _)) = ledger::load(&self.repo) else {
+            return;
+        };
+        let Some(name) = self
+            .repo
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+        else {
+            return;
+        };
+        let busy: Vec<String> = state
+            .tasks
+            .values()
+            .filter(|task| task.status == shprd_core::state::TaskStatus::Working)
+            .map(|task| task.id.to_string())
+            .collect();
+        let run = state.run.as_ref().map(|run| run.run_id.as_str());
+        match crate::disk::guard(read, layout, &name, run, &busy, floor_gb) {
+            Ok(Some(line)) | Err(line) => tracing::info!("{line}"),
+            Ok(None) => {}
+        }
     }
 
     /// The janitor's disk cleanup, for a start that found the disk below its
