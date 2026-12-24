@@ -268,7 +268,8 @@ fn oldest_source_time(copy: &Path) -> Option<std::time::SystemTime> {
 }
 
 /// The newest modification time of a cargo fingerprint file under `target`
-/// (`<profile or triple>/.fingerprint/<unit>/<file>`).
+/// (`<profile>/.fingerprint/<unit>/<file>`, or `<triple>/<profile>/...` for a
+/// build run with `--target`).
 fn newest_fingerprint_time(target: &Path) -> Option<std::time::SystemTime> {
     let mut newest: Option<std::time::SystemTime> = None;
     let mut stack: Vec<(PathBuf, u32)> = vec![(target.to_path_buf(), 0)];
@@ -279,7 +280,7 @@ fn newest_fingerprint_time(target: &Path) -> Option<std::time::SystemTime> {
             let inside = dir
                 .ancestors()
                 .any(|a| a.file_name().is_some_and(|n| n == ".fingerprint"));
-            if meta.is_dir() && (inside || depth < 2) {
+            if meta.is_dir() && (inside || depth < 3) {
                 stack.push((path, depth + 1));
             } else if inside
                 && meta.is_file()
@@ -776,12 +777,22 @@ mod tests {
     /// A task build with one fingerprint file stamped `print_age` seconds ago and
     /// a checkout with one source stamped `source_age` seconds ago.
     fn review_fixture(print_age: u64, source_age: u64) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        review_fixture_in("debug", print_age, source_age)
+    }
+
+    /// [`review_fixture`] with the profile folder at `profile` below the build
+    /// folder (`debug`, or `<triple>/debug` for a `--target` build).
+    fn review_fixture_in(
+        profile: &str,
+        print_age: u64,
+        source_age: u64,
+    ) -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().expect("tempdir");
         let build = dir.path().join("task-build");
-        let print = build.join("debug").join(".fingerprint").join("unit-1");
+        let print = build.join(profile).join(".fingerprint").join("unit-1");
         std::fs::create_dir_all(&print).expect("mkdir");
         std::fs::write(print.join("lib-unit"), "shprd test").expect("write");
-        std::fs::write(build.join("debug").join("artifact"), "built").expect("write");
+        std::fs::write(build.join(profile).join("artifact"), "built").expect("write");
         let ago = |secs: u64| std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
         std::fs::File::options()
             .write(true)
@@ -841,5 +852,28 @@ mod tests {
         }
         assert_eq!(seed_review_copy(&build, &copy), ReviewSeed::Stale);
         assert!(!copy.join("target").exists(), "the stale clone is removed");
+    }
+
+    #[test]
+    fn a_triple_layout_clone_with_newer_fingerprints_is_dropped() {
+        let (dir, build, copy) = review_fixture_in("aarch64-apple-darwin/debug", 10, 3600);
+        if !can_clone(dir.path()) {
+            return;
+        }
+        assert_eq!(seed_review_copy(&build, &copy), ReviewSeed::Stale);
+        assert!(!copy.join("target").exists(), "the stale clone is removed");
+    }
+
+    #[test]
+    fn a_triple_layout_clone_older_than_the_checkout_is_kept() {
+        let (dir, build, copy) = review_fixture_in("aarch64-apple-darwin/debug", 3600, 60);
+        if !can_clone(dir.path()) {
+            return;
+        }
+        assert_eq!(seed_review_copy(&build, &copy), ReviewSeed::Seeded);
+        assert!(
+            copy.join("target/aarch64-apple-darwin/debug/artifact")
+                .is_file()
+        );
     }
 }
