@@ -2674,6 +2674,16 @@ mod tests {
                 .check_as(&Actor::Orchestrator, &answer("ok", "go on"), 9_000)
                 .is_ok()
         );
+        // An engine card whose answer releases no gate stays the coordinator's.
+        assert!(
+            state
+                .check_as(
+                    &Actor::Orchestrator,
+                    &answer("checks-stuck-abc-1", "keep waiting"),
+                    9_000
+                )
+                .is_ok()
+        );
     }
 
     /// Only the coordinator passes a question on, and only while it waits there.

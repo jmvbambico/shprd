@@ -2152,18 +2152,17 @@ fn check_ask_answered(
         });
     }
     // The coordinator answers only what waits on it. A permission, a question
-    // it already passed to the person and an engine card (whose answer may
-    // release a gate only a person may release) are the person's to answer.
+    // it already passed to the person and an engine card whose answer releases
+    // a gate only a person may release are the person's to answer.
     if provenance == Provenance::Required
         && matches!(actor, Actor::Orchestrator)
         && !state.awaits_coordinator(task, ask)
+        // An engine card the coordinator may answer (retry a stalled review)
+        // stays answerable; only one whose answer releases a gate is the person's.
+        && (!crate::ask::is_engine_card(ask) || crate::gate::answer_releases_gate(ask, answer))
     {
         let why = if crate::ask::is_engine_card(ask) {
-            if crate::gate::answer_releases_gate(ask, answer) {
-                "an engine card whose answer releases a gate only a person may release"
-            } else {
-                "an engine card"
-            }
+            "an engine card whose answer releases a gate only a person may release"
         } else if record.kind == crate::ask::AskKind::Permission {
             "a permission card"
         } else {
