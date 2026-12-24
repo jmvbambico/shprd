@@ -997,7 +997,6 @@ export function levelNote(scope, repository = null) {
  * the service would answer with a sentence instead of a write.
  */
 export const RANGE = {
-  "tasks.review_rounds": [0, 10],
   "tasks.max_running": [1, 10],
   "tasks.archive_after": [0, 3650],
   "tasks.min_free_gb": [0, 100000],
@@ -1016,7 +1015,7 @@ export const ARCHIVE_PRESETS = [
  * Settings keys the service keeps for `shprd settings set` but no row draws:
  * they tune the engine, not a person's own work.
  */
-export const HIDDEN = ["tasks.tick_secs", "tasks.news_settle_secs"];
+export const HIDDEN = ["tasks.tick_secs", "tasks.news_settle_secs", "tasks.review_rounds"];
 
 /**
  * What is wrong with a branch-name pattern, in a sentence, or null when it is
@@ -1070,24 +1069,6 @@ export function boxProblem(key, text) {
  * person leaves it).
  */
 export const WORKFLOW = [
-  {
-    key: "tasks.merge",
-    title: "When a task lands",
-    about: "When a finished task is merged: when you accept it, once its checks pass, or at once.",
-    kind: "choice",
-    choices: [
-      ["ask", "On Accept"],
-      ["checks", "After checks pass"],
-      ["auto", "Right away"],
-    ],
-  },
-  {
-    key: "tasks.review_rounds",
-    title: "Rounds before the coordinator looks",
-    about: "How many failed reviews a task may have before the coordinator looks at it; Off skips the review.",
-    kind: "number",
-    zero: "Off",
-  },
   {
     key: "tasks.must_fix",
     title: "Must-fix findings",

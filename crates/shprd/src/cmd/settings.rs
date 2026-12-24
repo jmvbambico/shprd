@@ -544,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn the_merge_mode_needs_the_person_and_their_key() {
+    fn the_permission_mode_needs_the_person_and_their_key() {
         let home = tempfile::tempdir().expect("home");
         let remote_key = shprd_remote::UserKey::new(shprd_remote::user_key_file(home.path()));
         remote_key.ensure().expect("key");
@@ -563,12 +563,7 @@ mod tests {
                 actor,
             )
         };
-        for key in [
-            "tasks.merge",
-            "land.merge",
-            " tasks.merge ",
-            "roles.worker.perm",
-        ] {
+        for key in ["roles.worker.perm", " roles.worker.perm "] {
             let err = go(key, None, "").expect_err("no key is refused");
             assert!(
                 err.to_string().contains("needs_person.settings"),
@@ -583,10 +578,10 @@ mod tests {
             assert!(!err.to_string().contains("user.key"), "{key}: {err}");
         }
         assert!(!home.path().join("settings.toml").exists());
-        go("land.merge", Some(&secret), "").expect("the person with the key");
+        go("roles.worker.perm", Some(&secret), "").expect("the person with the key");
         let loaded = load(home.path(), None).expect("reloads");
         let unset_args = SettingsUnsetArgs {
-            key: "tasks.merge".into(),
+            key: "roles.worker.perm".into(),
             for_repo: false,
             task: None,
             user_key: None,

@@ -45,6 +45,7 @@ pub fn dispatch(
         AgentCommand::Gate(args) => gate(ctx, &args),
         AgentCommand::ReviewVerdict(args) => crate::cmd::verdict::verdict_verb(ctx, &args, home),
         AgentCommand::Escalate(args) => escalate(ctx, &args),
+        AgentCommand::Answer(args) => crate::cmd::answer::answer_verb(ctx, &args),
         AgentCommand::Override(args) => override_rule(ctx, &args),
         AgentCommand::Integrate(args) => {
             crate::cmd::integrate::verb(&spawn::real_mux(), ctx, &args, home)
@@ -63,6 +64,7 @@ fn is_coordinator_verb(cmd: &AgentCommand) -> bool {
             | AgentCommand::Review(_)
             | AgentCommand::Handoff(_)
             | AgentCommand::Propose(_)
+            | AgentCommand::Answer(_)
     )
 }
 

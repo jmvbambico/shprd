@@ -1,11 +1,11 @@
 //! Replays the jmanager T1 run (the 2026-11-23 incident) against the current
 //! engine with a scripted forge and no host: the task's branch merges a main
-//! that moved by 130 files, and still lands with one Accept, no scope card and
+//! that moved by 130 files, and still lands with no Accept, no scope card and
 //! no human terminal step.
 //!
 //! `fixtures/t1/events.jsonl` is the T1 log reduced to the events that drive the
-//! engine (the run start, the task, attempt 2's spawn, report, gates and the one
-//! Accept), with the repository and worktree paths made relative.
+//! engine (the run start, the task, attempt 2's spawn, report, gates and the
+//! historical Accept, which the replay ignores), with the repository and worktree paths made relative.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -99,27 +99,6 @@ impl Rig {
         String::from_utf8_lossy(&out.stdout).to_string()
     }
 
-    /// Records the board's Accept for `task`: the `task_approved` event the
-    /// desktop commits when the person accepts, pinned to `head`.
-    fn accept(&self, task: &str, number: u64, head: &str) {
-        let path = self.root.join(".shprd/events.jsonl");
-        let mut text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read log: {e}"));
-        let seq = text.lines().count() as u64 + 1;
-        let event = Event {
-            seq,
-            at_ms: 1_700_000_100_000 + seq,
-            actor: shprd_core::event::Actor::Human,
-            kind: EventKind::TaskApproved {
-                task: task.to_string(),
-                number,
-                head_sha: head.to_string(),
-            },
-        };
-        text.push_str(&serde_json::to_string(&event).unwrap_or_default());
-        text.push('\n');
-        std::fs::write(&path, text).unwrap_or_else(|e| panic!("write log: {e}"));
-    }
-
     fn events(&self) -> Vec<Event> {
         let text = std::fs::read_to_string(self.root.join(".shprd/events.jsonl"))
             .unwrap_or_else(|e| panic!("read log: {e}"));
@@ -162,7 +141,7 @@ fn strings(value: &Value, key: &str) -> Vec<String> {
 }
 
 #[test]
-fn the_t1_run_replays_to_landed_with_one_accept_and_no_scope_card() {
+fn the_t1_run_replays_to_landed_with_no_accept_and_no_scope_card() {
     let events = fixture();
     let find =
         |kind: &str| -> Vec<&Value> { events.iter().filter(|e| e["kind"] == kind).collect() };
@@ -170,7 +149,6 @@ fn the_t1_run_replays_to_landed_with_one_accept_and_no_scope_card() {
     let reported = find("reported")[0];
     let changed = strings(reported, "changed_paths");
     assert_eq!(changed.len(), 10, "T1's real change is ten files");
-    assert_eq!(find("task_approved").len(), 1, "the fixture has one Accept");
 
     let rig = Rig::new();
     // The repository as T1 found it: every file it would touch exists.
@@ -279,21 +257,16 @@ fn the_t1_run_replays_to_landed_with_one_accept_and_no_scope_card() {
     // The engine's review: a request, then a passing verdict.
     support::pass_review(&rig.root, "T1");
 
-    // `shprd land T1` opens the pull request and waits for the one Accept.
-    let script = |approved: bool| {
-        serde_json::json!({
-            "open": [{"number": 1, "url": "https://example.invalid/pull/1", "head": BRANCH}],
-            "status": [{"number": 1, "approved": approved, "checks_passed": true, "merged": false, "head_sha": head}],
-        })
-        .to_string()
-    };
-    write(&rig.forge, &script(false));
-    let waiting = rig.ok(&["land", "T1"]);
-    assert!(waiting.contains("waiting for your OK"), "{waiting}");
-    // The one Accept is the person's click on the board, which commits
-    // `task_approved` to the log; no terminal step is involved.
-    rig.accept("T1", 1, &head);
-    rig.ok(&["land", "T1"]);
+    // `shprd land T1` opens the pull request and, its checks being green, merges
+    // it with no Accept from anyone.
+    let script = serde_json::json!({
+        "open": [{"number": 1, "url": "https://example.invalid/pull/1", "head": BRANCH}],
+        "status": [{"number": 1, "approved": false, "checks_passed": true, "merged": false, "head_sha": head}],
+    })
+    .to_string();
+    write(&rig.forge, &script);
+    let printed = rig.ok(&["land", "T1"]);
+    assert!(!printed.contains("waiting for your approval"), "{printed}");
 
     let log = rig.events();
     let landed: Vec<_> = log
@@ -308,7 +281,7 @@ fn the_t1_run_replays_to_landed_with_one_accept_and_no_scope_card() {
         .iter()
         .filter(|e| matches!(&e.kind, EventKind::TaskApproved { task, .. } if task == "T1"))
         .count();
-    assert_eq!(accepts, 1, "one Accept, not eight");
+    assert_eq!(accepts, 0, "no Accept: the task landed on its own");
     let cards = log
         .iter()
         .filter(|e| {

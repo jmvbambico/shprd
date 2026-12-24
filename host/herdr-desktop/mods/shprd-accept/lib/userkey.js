@@ -30,6 +30,18 @@ export function userKeyFile(dir = home()) {
   return `${dir}/.config/shprd/user.key`;
 }
 
+/** The header that carries the desktop key. */
+export const DESKTOP_KEY_HEADER = "x-shprd-desktop-key";
+
+/**
+ * Where the desktop key is: next to the user key (`desktop.key` in the same folder).
+ * The service writes it with no login password, so a click in this window can Accept
+ * or Override; it is no use for anything else, and never for the web.
+ */
+export function desktopKeyFile(userKeyPath = userKeyFile()) {
+  return userKeyPath.replace(/[^/]*$/, "desktop.key");
+}
+
 /** The verbs that are the person's own decision, and so carry the user key. */
 export function needsUserKey(kind) {
   return kind === "task.accept" || kind === "task.override" || kind === "run.start";
@@ -62,4 +74,17 @@ export async function readUserKey(path = userKeyFile(), read = readTextFile) {
 export async function userKeyHeader(path = userKeyFile(), read = readTextFile) {
   const key = await readUserKey(path, read);
   return key ? { [USER_KEY_HEADER]: key } : null;
+}
+
+/**
+ * The headers Accept and Override carry: the user key when a login password was set,
+ * and the desktop key the service wrote on its own. Either passes; none gives null.
+ */
+export async function acceptHeaders(userKeyPath = userKeyFile(), read = readTextFile) {
+  const out = {};
+  const user = await readUserKey(userKeyPath, read);
+  if (user) out[USER_KEY_HEADER] = user;
+  const desktop = await readUserKey(desktopKeyFile(userKeyPath), read);
+  if (desktop) out[DESKTOP_KEY_HEADER] = desktop;
+  return Object.keys(out).length === 0 ? null : out;
 }

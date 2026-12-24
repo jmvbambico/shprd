@@ -241,7 +241,7 @@ fn show_prints_every_key_with_the_layer_it_came_from() {
     let fixture = Fixture::new();
     let shown = fixture.ok(&["show"]);
     assert!(
-        shown.contains("tasks.merge = \"ask\"  (built in)"),
+        shown.contains("tasks.must_fix = \"major\"  (built in)"),
         "{shown}"
     );
     assert!(
@@ -263,8 +263,8 @@ fn show_json_lists_every_value_with_its_source() {
     let fixture = Fixture::new();
     let document = json(&fixture.ok(&["show", "--json"]));
     assert!(document["repo"].is_string(), "the repo is named");
-    assert_eq!(row(&document, "tasks.merge")["value"], "ask");
-    assert_eq!(row(&document, "tasks.merge")["source"], "built_in");
+    assert_eq!(row(&document, "tasks.must_fix")["value"], "major");
+    assert_eq!(row(&document, "tasks.must_fix")["source"], "built_in");
     assert_eq!(row(&document, "roles.worker.agent")["value"], Value::Null);
     assert_eq!(row(&document, "roles.worker.agent")["source"], Value::Null);
     assert_eq!(document["problems"], serde_json::json!([]));
@@ -273,58 +273,58 @@ fn show_json_lists_every_value_with_its_source() {
 #[test]
 fn set_stores_a_value_and_get_reads_it_back() {
     let fixture = Fixture::new();
-    let printed = fixture.ok(&["set", "tasks.merge", "checks"]);
-    assert!(printed.contains("ok tasks.merge stored"), "{printed}");
+    let printed = fixture.ok(&["set", "tasks.must_fix", "minor"]);
+    assert!(printed.contains("ok tasks.must_fix stored"), "{printed}");
     assert!(printed.contains("(you)"), "{printed}");
     let text = Fixture::text(&fixture.settings());
     assert!(text.contains("version = 1"), "{text}");
-    assert!(text.contains("merge = \"checks\""), "{text}");
+    assert!(text.contains("must_fix = \"minor\""), "{text}");
 
-    let shown = fixture.ok(&["get", "tasks.merge"]);
-    assert_eq!(shown.trim(), "tasks.merge = \"checks\"  (you)");
+    let shown = fixture.ok(&["get", "tasks.must_fix"]);
+    assert_eq!(shown.trim(), "tasks.must_fix = \"minor\"  (you)");
 
     // The value is a real setting: the typed accessor sees it too.
     let document = json(&fixture.ok(&["show", "--json"]));
-    assert_eq!(row(&document, "tasks.merge")["source"], "you");
+    assert_eq!(row(&document, "tasks.must_fix")["source"], "you");
 }
 
 #[test]
 fn set_for_repo_writes_that_repositorys_entry() {
     let fixture = Fixture::new();
     let name = "shprd";
-    let printed = fixture.ok(&["set", "tasks.merge", "auto", "--for-repo"]);
+    let printed = fixture.ok(&["set", "tasks.must_fix", "critical", "--for-repo"]);
     assert!(printed.contains("(this repo)"), "{printed}");
     let text = Fixture::text(&fixture.settings());
     assert!(text.contains(&format!("[repos.{name}.tasks]")), "{text}");
-    assert!(text.contains("merge = \"auto\""), "{text}");
+    assert!(text.contains("must_fix = \"critical\""), "{text}");
 
     let document = json(&fixture.ok(&["show", "--json"]));
-    assert_eq!(row(&document, "tasks.merge")["source"], "repo_entry");
+    assert_eq!(row(&document, "tasks.must_fix")["source"], "repo_entry");
 
     // Removing it leaves the person's own value in place.
-    fixture.ok(&["set", "tasks.merge", "checks"]);
-    let printed = fixture.ok(&["unset", "tasks.merge", "--for-repo"]);
-    assert!(printed.contains("ok tasks.merge unset"), "{printed}");
+    fixture.ok(&["set", "tasks.must_fix", "minor"]);
+    let printed = fixture.ok(&["unset", "tasks.must_fix", "--for-repo"]);
+    assert!(printed.contains("ok tasks.must_fix unset"), "{printed}");
     let document = json(&fixture.ok(&["show", "--json"]));
-    assert_eq!(row(&document, "tasks.merge")["source"], "you");
+    assert_eq!(row(&document, "tasks.must_fix")["source"], "you");
 }
 
 #[test]
 fn a_value_equal_to_the_inherited_one_is_not_stored() {
     let fixture = Fixture::new();
-    fixture.ok(&["set", "tasks.merge", "checks"]);
-    let printed = fixture.ok(&["set", "tasks.merge", "ask"]);
+    fixture.ok(&["set", "tasks.must_fix", "minor"]);
+    let printed = fixture.ok(&["set", "tasks.must_fix", "major"]);
     assert!(
         printed.contains("is back to what this scope inherits"),
         "{printed}"
     );
     let text = Fixture::text(&fixture.settings());
     assert!(
-        !text.contains("merge"),
+        !text.contains("must_fix"),
         "the equal value is not stored: {text}"
     );
-    let shown = fixture.ok(&["get", "tasks.merge"]);
-    assert_eq!(shown.trim(), "tasks.merge = \"ask\"  (built in)");
+    let shown = fixture.ok(&["get", "tasks.must_fix"]);
+    assert_eq!(shown.trim(), "tasks.must_fix = \"major\"  (built in)");
 }
 
 #[test]
@@ -355,7 +355,7 @@ fn the_repo_committed_file_is_read_and_may_only_set_its_allow_list() {
     assert_eq!(shown.trim(), "tasks.base = \"trunk\"  (the repo's file)");
 
     for document in [
-        "version = 1\n[tasks]\nmerge = \"auto\"\n",
+        "version = 1\n[tasks]\nmust_fix = \"critical\"\n",
         "version = 1\n[roles.worker]\nagent = \"codex\"\n",
         "version = 1\n[review]\ncross_vendor = false\n",
     ] {
@@ -377,7 +377,7 @@ fn the_old_config_keys_still_load() {
     let fixture = Fixture::new();
     Fixture::write(
         &fixture.config(),
-        "[tick]\nmax_running = 2\n\n[janitor]\narchive_days = 30\n\n[land]\nmerge = \"checks\"\n",
+        "[tick]\nmax_running = 2\n\n[janitor]\narchive_days = 30\n\n[review]\nmust_fix = \"minor\"\n\n[land]\nmerge = \"ask\"\n",
     );
     assert_eq!(
         fixture.ok(&["get", "tasks.max_running"]).trim(),
@@ -388,8 +388,8 @@ fn the_old_config_keys_still_load() {
         "tasks.archive_after = 30  (your old config file)"
     );
     assert_eq!(
-        fixture.ok(&["get", "tasks.merge"]).trim(),
-        "tasks.merge = \"checks\"  (your old config file)"
+        fixture.ok(&["get", "tasks.must_fix"]).trim(),
+        "tasks.must_fix = \"minor\"  (your old config file)"
     );
     // The old names are accepted as keys, and reported under their new name.
     assert_eq!(
@@ -397,7 +397,7 @@ fn the_old_config_keys_still_load() {
         "tasks.max_running = 2  (your old config file)"
     );
     let document = json(&fixture.ok(&["show", "--json"]));
-    assert_eq!(row(&document, "tasks.merge")["source"], "legacy");
+    assert_eq!(row(&document, "tasks.must_fix")["source"], "legacy");
 }
 
 #[test]
@@ -535,8 +535,11 @@ fn a_bad_value_is_refused_before_anything_is_written() {
     let fixture = Fixture::new();
     let refused = fixture.refused(&["set", "tasks.max_running", "99"]);
     assert!(refused.contains("takes 1 to 10"), "{refused}");
-    let refused = fixture.refused(&["set", "tasks.merge", "sometimes"]);
-    assert!(refused.contains("ask, checks, auto"), "{refused}");
+    let refused = fixture.refused(&["set", "tasks.must_fix", "sometimes"]);
+    assert!(
+        refused.contains("critical, major, minor, trivial"),
+        "{refused}"
+    );
     let refused = fixture.refused(&["set", "roles.docs.bogus", "x"]);
     assert!(refused.contains("roles.docs.bogus"), "{refused}");
     assert!(!fixture.settings().exists(), "nothing was written");
@@ -585,7 +588,7 @@ fn the_host_is_a_setting_like_any_other() {
 #[test]
 fn a_write_aimed_at_a_task_is_refused_with_the_reason() {
     let fixture = Fixture::new();
-    let refused = fixture.refused(&["set", "tasks.merge", "checks", "--task", "M9.3"]);
+    let refused = fixture.refused(&["set", "tasks.must_fix", "minor", "--task", "M9.3"]);
     assert!(
         refused.contains("a task's own settings cannot be written from here"),
         "{refused}"
@@ -607,7 +610,7 @@ fn show_warns_about_settings_that_would_not_work() {
     assert!(output.status.success(), "reading never refuses");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    assert!(stdout.contains("tasks.merge"), "{stdout}");
+    assert!(stdout.contains("tasks.must_fix"), "{stdout}");
     assert!(stderr.contains("warning:"), "{stderr}");
     assert!(stderr.contains("both anthropic"), "{stderr}");
 
@@ -695,16 +698,18 @@ fn a_task_is_the_nearest_layer_and_setting_one_is_refused() {
     );
     // Every other key still comes from its own layer.
     assert_eq!(
-        fixture.ok(&["get", "tasks.merge", "--task", "T1"]).trim(),
-        "tasks.merge = \"ask\"  (built in)"
+        fixture
+            .ok(&["get", "tasks.must_fix", "--task", "T1"])
+            .trim(),
+        "tasks.must_fix = \"major\"  (built in)"
     );
 
-    let refused = fixture.refused(&["set", "tasks.merge", "checks", "--task", "T1"]);
+    let refused = fixture.refused(&["set", "tasks.must_fix", "minor", "--task", "T1"]);
     assert!(
         refused.contains("a task's own settings cannot be written from here"),
         "{refused}"
     );
-    let refused = fixture.refused(&["get", "tasks.merge", "--task", "NOPE"]);
+    let refused = fixture.refused(&["get", "tasks.must_fix", "--task", "NOPE"]);
     assert!(refused.contains("no task `NOPE`"), "{refused}");
 }
 
@@ -861,22 +866,13 @@ fn release_flow_settings_round_trip_for_a_repository() {
 }
 
 #[test]
-fn the_merge_mode_needs_the_person_and_their_key_through_the_binary() {
+fn the_permission_mode_needs_the_person_and_their_key_through_the_binary() {
     let fixture = Fixture::new();
     let key = shprd_remote::UserKey::new(shprd_remote::user_key_file(fixture.home.path()));
     key.ensure().expect("the accept key");
     let secret = key.read().expect("key");
-    for name in [
-        "tasks.merge",
-        "land.merge",
-        " tasks.merge ",
-        "roles.docs.perm",
-    ] {
-        let value = if name.contains("perm") {
-            "read-only"
-        } else {
-            "auto"
-        };
+    for name in ["roles.docs.perm", " roles.docs.perm "] {
+        let value = "read-only";
         let bare = fixture.run_with(&["set", name, value], None, None);
         assert_eq!(bare.status.code(), Some(2), "{name}");
         assert!(String::from_utf8_lossy(&bare.stderr).contains("needs_person.settings"));
@@ -889,7 +885,11 @@ fn the_merge_mode_needs_the_person_and_their_key_through_the_binary() {
         assert_eq!(unset.status.code(), Some(2), "{name}");
     }
     assert!(!fixture.settings().exists(), "nothing was written");
-    let person = fixture.run_with(&["set", "land.merge", "auto"], Some(&secret), None);
+    let person = fixture.run_with(
+        &["set", "roles.docs.perm", "read-only"],
+        Some(&secret),
+        None,
+    );
     assert!(person.status.success(), "{person:?}");
     assert!(fixture.settings().exists());
 }
@@ -899,7 +899,7 @@ fn the_merge_mode_needs_the_person_and_their_key_through_the_binary() {
 #[test]
 fn with_no_accept_key_the_refusal_says_to_set_a_login_password_first() {
     let fixture = Fixture::new();
-    let output = fixture.run_with(&["set", "land.merge", "auto"], None, None);
+    let output = fixture.run_with(&["set", "roles.docs.perm", "read-only"], None, None);
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     // The test has no terminal, so the caller reads as an agent: a code and a
@@ -908,4 +908,36 @@ fn with_no_accept_key_the_refusal_says_to_set_a_login_password_first() {
     assert!(!stderr.contains("shprd web password set"), "{stderr}");
     assert!(!stderr.contains("user.key"), "{stderr}");
     assert!(!fixture.settings().exists(), "nothing was written");
+}
+
+/// SHP-25: the merge mode is gone. A file that still names it loads, and neither
+/// the key nor its old name can be read or written.
+#[test]
+fn the_retired_merge_mode_loads_from_a_file_and_is_no_key() {
+    let fixture = Fixture::new();
+    Fixture::write(
+        &fixture.settings(),
+        "version = 1\n[tasks]\nmerge = \"ask\"\n",
+    );
+    let shown = fixture.ok(&["show"]);
+    assert!(!shown.contains("tasks.merge"), "{shown}");
+    assert!(
+        !shown.contains("tasks.review_rounds = \"") && shown.contains("tasks.must_fix"),
+        "{shown}"
+    );
+    for key in ["tasks.merge", "land.merge"] {
+        let refused = fixture.refused(&["get", key]);
+        assert!(
+            refused.contains("unknown") || refused.contains(key),
+            "{refused}"
+        );
+    }
+    Fixture::write(
+        &fixture.committed(),
+        "version = 1\n[tasks]\nmerge = \"auto\"\nbase = \"trunk\"\n",
+    );
+    assert_eq!(
+        fixture.ok(&["get", "tasks.base"]).trim(),
+        "tasks.base = \"trunk\"  (the repo's file)"
+    );
 }

@@ -251,7 +251,7 @@ test("SHP-105: one isOver rule, and one verb for row and head (D49, D48)", async
   assert.equal(isOver({ status: "integrated" }), true);
   assert.equal(isOver({ status: "passed", derived: { status: "done" } }), true);
   assert.equal(isOver({ status: "working" }), false);
-  assert.equal(rowVerb({ derived: { status: "needs_you" } }), "Accept");
+  assert.equal(rowVerb({ derived: { status: "needs_you" } }), "Review");
   assert.equal(rowVerb({ derived: { status: "ready" } }), "Review");
 });
 

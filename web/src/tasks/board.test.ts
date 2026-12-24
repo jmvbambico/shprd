@@ -21,7 +21,7 @@ import {
   isMine,
   rowVerb,
 } from "./board";
-import { attemptWithReport, snapshot, task } from "./fixtures";
+import { attemptWithReport, proposeDrop, snapshot, task } from "./fixtures";
 
 const mixed = snapshot([
   task("T1", "needs_you", { derived: { status: "needs_you", need: "asks", for_you: true } }),
@@ -250,20 +250,18 @@ describe("SHP-105: verbs follow the derived word", () => {
     expect(rowActions(base("passed", "merging"))).toEqual([]);
     expect(rowActions(base("reported", "working"))).toEqual([]);
   });
-  it("reads Accept where the task waits on the person, else Review", () => {
-    expect(rowActions(base("passed", "needs_you"))[0]?.label).toBe("Accept");
+  it("reads Review, never Accept, whatever the task waits on", () => {
+    expect(rowActions(base("passed", "needs_you"))[0]?.label).toBe("Review");
     expect(rowActions(base("passed", "ready"))[0]?.label).toBe("Review");
   });
 });
 
-describe("SHP-50: Accept anyway on a spent-rounds row", () => {
-  it("offers Accept anyway, Reopen and Drop, and the Accept anyway press is the accept verb", () => {
+describe("SHP-25: a spent-rounds row is the coordinator's, with no Accept anyway", () => {
+  it("offers no Accept anyway and no accept verb", () => {
     const spent = { id: "T1", status: "failed", accept_anyway: true, derived: { status: "needs_you", for_you: false } } as never;
-    expect(rowActions(spent)).toEqual([
-      { id: "accept_anyway", label: "Accept anyway", action: "task.accept" },
-      { id: "reopen", label: "Reopen", action: "task.retry" },
-      { id: "drop", label: "Drop", action: null },
-    ]);
+    const acts = rowActions(spent);
+    expect(acts.some((act) => (act.id as string) === "accept_anyway" || (act.action as string | null) === "task.accept")).toBe(false);
+    expect(acts.some((act) => /accept/i.test(act.label))).toBe(false);
   });
 });
 
@@ -290,7 +288,7 @@ describe("SHP-113: the service's row_action decides the verb", () => {
   it("reads row_action when sent and derives it only for an older service", () => {
     const row = (row_action: unknown) =>
       ({ id: "T1", status: "passed", derived: { status: "ready", for_you: false }, awaits_accept: false, row_action }) as never;
-    expect(rowVerb(row("accept"))).toBe("Accept");
+    expect(rowVerb(row("accept"))).toBe("Review");
     expect(rowVerb(row("review"))).toBe("Review");
     expect(rowVerb(row(undefined))).toBe("Review");
   });
@@ -341,4 +339,24 @@ describe("one isMine and rowVerb, shared with the desktop", () => {
       expect(rowVerb(row.task)).toBe(row.verb);
     });
   }
+});
+
+describe("rowActions with a coordinator proposal", () => {
+  const asks = [proposeDrop("T1")];
+  it.each(["to_do", "queued", "scheduled", "needs_you", "working", "ready"] as const)(
+    "a task reading %s offers Confirm and Decline, answering the card's own choices",
+    (word) => {
+      const acts = rowActions(task("T1", word), asks);
+      expect(acts.map((a) => a.label)).toEqual(["Confirm", "Decline"]);
+      expect(acts.map((a) => [a.ask, a.answer])).toEqual([
+        ["propose-drop-1", "confirm drop"],
+        ["propose-drop-1", "leave it"],
+      ]);
+    },
+  );
+  it("another task, or an ask that is no proposal, changes nothing", () => {
+    expect(rowActions(task("T2", "to_do"), asks).map((a) => a.id)).toEqual(["start"]);
+    const plain = [{ ...proposeDrop("T1"), id: "q-1", options: ["a", "b"] }];
+    expect(rowActions(task("T1", "to_do"), plain).map((a) => a.id)).toEqual(["start"]);
+  });
 });

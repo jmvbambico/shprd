@@ -95,7 +95,7 @@ impl NeedsPerson {
     /// The board action that does it.
     pub fn button(self) -> &'static str {
         match self {
-            Self::Approve => "Accept on the task's row",
+            Self::Approve => "Approve on the run's pull request",
             Self::Drop => "Drop on the task's row",
             Self::Override => "Override on the task's row",
             Self::Readmit => "Readmit on the agent's row",

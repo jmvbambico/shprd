@@ -24,8 +24,8 @@ export const FILES_SHOWN = 8;
 
 /** The card's words, in one place. */
 export const WORDS = {
-  title: "Accept",
-  question: (ref: string) => `Accept ${ref}?`,
+  title: "Review",
+  question: (ref: string) => `Review ${ref}`,
   reading: "Reading the task…",
   noSummary: "The agent wrote no summary.",
   changes: "Changes",
@@ -37,8 +37,6 @@ export const WORDS = {
   noChanges: "Nothing changed on its branch yet.",
   noChecks: "The hand-in named no checks.",
   noReview: "No review was asked for this attempt.",
-  accept: "Accept",
-  accepting: "Accepting…",
   sendBack: "Send back",
   sendingBack: "Sending back…",
   override: "Override",
@@ -62,11 +60,6 @@ export const SEVERITY: Record<string, { word: string; tone: "red" | "amber" | "d
   minor: { word: "Minor", tone: "amber", rank: 2 },
   trivial: { word: "Trivial", tone: "dim", rank: 3 },
 };
-
-/** Whether the merge policy leaves anything for a person to accept (unknown: yes, the engine decides). */
-export function asksFirst(policy: string | null | undefined): boolean {
-  return policy === null || policy === undefined || policy === "ask";
-}
 
 /** The agent's summary: the first sentence or so on top, the whole text under Details. */
 export function words(task: TaskDto | null): { summary: string; details: string } {
@@ -251,9 +244,6 @@ export function reviewLine(task: TaskDto | null): { line: string; degraded: bool
 
 /** What the card's footer offers. */
 export interface Verbs {
-  accept: boolean;
-  /** Why landing would refuse the task now; Accept is then shown disabled. */
-  acceptBlocked: string | null;
   /** Override is offered: the only thing refusing the landing is a review the person may release. */
   override: boolean;
   /** Reopen is offered: the task was handed in and can go back to Working. */
@@ -266,40 +256,28 @@ export interface Verbs {
 }
 
 /**
- * The verbs the card's footer offers: Accept where `tasks.merge` is `ask` and the
- * work was reviewed, Send back for a failed attempt, Drop for any live task.
+ * The verbs the card's footer offers: Override or Reopen where the rules refuse a
+ * landing, Send back for a failed attempt, Drop for any live task. No task waits
+ * for a per-task Accept: a reviewed task lands by itself once its checks pass.
  */
-export function verbs(task: TaskDto | null, policy: string | null, changes: TaskChangesDto | null = null): Verbs {
+export function verbs(task: TaskDto | null): Verbs {
   const status = task?.status;
   const live = status !== "integrated" && status !== "dropped";
   if (!task || !live) {
-    return { accept: false, acceptBlocked: null, override: false, reopen: false, sync: false, sendBack: false, drop: false, note: null };
+    return { override: false, reopen: false, sync: false, sendBack: false, drop: false, note: null };
   }
-  // Accept is for work that waits on the person: Ready, or passed and asking about it.
-  // A task the engine is landing (merging) or still gating is not waiting for it.
   const word = task.derived?.status;
   const reviewed = word === "ready" || task.accepted_failure || (status === "passed" && word === "needs_you");
-  // The engine's land step says who waits (`awaits_accept`): a protected path
-  // asks the person whatever the merge policy.
-  const waits = task.awaits_accept === true || asksFirst(policy) || protectedLine(changes) !== null;
-  const accept = reviewed && waits;
-  const acceptBlocked = accept ? (task.accept_blocked ?? null) : null;
-  // The block reason is told in every merge mode: a task landing refuses does not land by itself.
+  // The block reason is told: a task the landing refuses does not land by itself.
   const blockedReason = reviewed ? (task.accept_blocked ?? null) : null;
   return {
-    accept,
-    acceptBlocked,
     override:
       reviewed && !task.accepted_failure && (task.override_releases === true || /gate/i.test(task.accept_blocked ?? "")),
     reopen: status === "reported" || status === "passed",
     sync: /behind|out of date|sync/i.test(String(task.derived?.reason ?? "")),
     sendBack: status === "failed",
     drop: live,
-    note: blockedReason
-      ? `Can't accept yet: ${blockedReason}`
-      : reviewed && !waits
-        ? `tasks.merge is ${policy}: ${task.id} lands without an approval`
-        : null,
+    note: blockedReason ? `It will not land yet: ${blockedReason}` : null,
   };
 }
 
@@ -351,6 +329,23 @@ export function reportLine(task: TaskDto | null): string | null {
   }
   const done = task?.last_status?.progress;
   return typeof done === "number" ? `${said} · ${done}%` : said;
+}
+
+/**
+ * The worker's question to the coordinator, under the status line: still waiting
+ * on it, or with the coordinator's own answer. Null when the worker asked none
+ * (or the coordinator passed it on: that one is a card).
+ */
+export function coordinatorLine(task: TaskDto | null): string | null {
+  const ask = task?.coordinator_ask;
+  const question = String(ask?.question ?? "").trim().replace(/\s+/g, " ");
+  if (!ask || question === "") {
+    return null;
+  }
+  const answer = String(ask.answer ?? "").trim().replace(/\s+/g, " ");
+  return answer === ""
+    ? `Asked the coordinator: ${question}`
+    : `Coordinator answered: ${answer} (asked: ${question})`;
 }
 
 /** Whether the head offers Review: the same rule as the Ready row's pill. */

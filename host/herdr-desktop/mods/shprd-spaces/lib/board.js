@@ -18,6 +18,7 @@
 // Shared: the source is `mods/lib/board.js`; `bin/sync-shared` copies it into
 // every mod folder as `lib/board.js`. Edit the source, never a copy.
 
+import { PROPOSE_PREFIX, proposalLabel } from "./asks.js";
 import { NEED, STATUS, STATUS_ORDER, isDropped, isOver, statusColor, status as statusOf } from "./tokens.js";
 
 /** How many characters a row's second line may hold (Shepherdr `LINE_MAX`). */
@@ -95,16 +96,14 @@ export function isLive(task) {
 
 /**
  * The word on a task's review button, on its row and in its thread head alike:
- * "Accept" when the task waits on the person, else "Review".
+ * "Review" (or the verb that works where a landing is refused). No row says
+ * Accept: a reviewed task lands by itself once its checks pass.
  */
 export function rowVerb(task) {
-  // The service decides it once (`row_action`); an older service sent none, so read its fields as that one did.
-  if (task?.row_action === "accept") return "Accept";
-  if (task?.row_action === "review") return "Review";
+  // The service decides it once (`row_action`); an older service's "accept" reads as Review.
   if (task?.row_action === "reopen") return "Reopen";
   if (task?.row_action === "override") return "Override";
-  const word = task?.derived?.status;
-  return word === "needs_you" || task?.derived?.for_you === true || task?.awaits_accept === true ? "Accept" : "Review";
+  return "Review";
 }
 
 /**
@@ -747,6 +746,8 @@ export const OVERRIDE_REASON = "overridden from the board";
  */
 export function extraActions(task, state = null) {
   const extra = [];
+  // A proposal on the row is the decision in front of the person: no other act beside it.
+  if (openProposal(state, task)) return extra;
   const status = task?.status;
   if (status === "reported" || status === "passed") extra.push({ ...CARD_ACTS.reopen });
   const blocked = String(task?.accept_blocked ?? "");
@@ -776,6 +777,34 @@ function drySet(state) {
   return dry;
 }
 
+/**
+ * The open coordinator proposal (`shprd agent propose`) on a task, or null.
+ *
+ * A proposal is a decision whatever state its task is in (queued, waiting,
+ * stuck), so a row reads it before anything else it would offer.
+ */
+export function openProposal(state, task) {
+  const id = typeof task === "string" ? task : task?.id;
+  if (!id) return null;
+  return (
+    (state?.asks ?? []).find(
+      (ask) => ask?.task === id && String(ask?.id ?? "").startsWith(PROPOSE_PREFIX) && (ask?.options ?? []).length > 0,
+    ) ?? null
+  );
+}
+
+/** A proposal's Confirm and Decline: one act per choice, answered where the row is. */
+function proposalActs(ask) {
+  return (ask.options ?? []).map((option, n) => ({
+    id: `answer:${ask.id}:${n}`,
+    kind: "answer",
+    label: proposalLabel(ask, option),
+    action: null,
+    ask: ask.id,
+    answer: option,
+  }));
+}
+
 /** A needs-you row's acts from its newest decision card, or null to use the default. */
 function cardActions(task, state) {
   const drop = CARD_ACTS.drop;
@@ -787,8 +816,6 @@ function cardActions(task, state) {
   const offered = (card?.actions ?? []).filter((id) => !(id === "retry_review" && task.status === "passed"));
   const primary = CARD_ACTS[offered[0]];
   if (!primary) return null;
-  // The card's Review, on a task waiting on the person, is the Accept button.
-  if (primary.id === "review") return [{ ...primary, label: "Accept" }, drop];
   return primary.id === "drop" ? [drop] : [{ ...primary }, drop];
 }
 
@@ -809,15 +836,10 @@ export function rowActions(task, state = null) {
   const word = task?.derived?.status;
   const status = task?.status;
   if (!isLive(task) || task?.synthetic) return [];
-  // A review that spent its rounds: Accept anyway records the override and lands
-  // the task in one press; Reopen sends it back to a worker; Drop gives it up.
-  if (task?.accept_anyway === true) {
-    return [
-      { id: "accept_anyway", label: "Accept anyway", action: "task.accept" },
-      { id: "reopen", label: "Reopen", action: "task.retry" },
-      { id: "drop", label: "Drop", action: null },
-    ];
-  }
+  // A coordinator's proposal on the task, in any state: its Confirm and Decline
+  // are the row's acts, so the person decides it where they read it.
+  const proposal = openProposal(state, task);
+  if (proposal) return proposalActs(proposal);
   // A row that needs the person offers what its newest decision card offers: its
   // primary button, or Answer for an ask with options, and Drop (UXC-7).
   const card = word === "needs_you" && state ? cardActions(task, state) : null;
@@ -836,7 +858,7 @@ export function rowActions(task, state = null) {
   if (status === "reported" && word === "needs_you" && /^review (kickoff|brief) not delivered/.test(String(task?.derived?.reason ?? ""))) {
     return [{ id: "retry_review", label: "Retry review", action: "task.review_again" }, ...drop];
   }
-  // A Ready row whose Accept is withheld says why in its line and offers what works
+  // A Ready row whose landing is withheld says why in its line and offers what works
   // instead: Reopen (a send-back for a failed task) and Drop, never a button that is refused.
   if (word === "ready" && typeof task?.accept_blocked === "string" && task.accept_blocked !== "") {
     return [
@@ -845,8 +867,7 @@ export function rowActions(task, state = null) {
     ];
   }
   if (word === "ready" || (handedIn && (word === "needs_you" || word == null))) {
-    // A task that waits on the person's approval reads Accept: the button opens the same
-    // accept card, which is where Accept lands it. Other ready rows keep Review.
+    // The button opens the review card; nothing on it lands the task.
     const label = rowVerb(task);
     return [{ id: "review", label, action: null }, ...(word === "needs_you" ? drop : [])];
   }
