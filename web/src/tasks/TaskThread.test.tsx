@@ -82,6 +82,21 @@ describe("TaskThread", () => {
     expect(screen.getByText("Start of conversation")).toBeDefined();
   });
 
+  it("shows the coordinator's answer to the worker's question under the status line", () => {
+    open([
+      task("T1", "working", {
+        coordinator_ask: { id: "q1", question: "Keep two arguments?", answer: "Keep two arguments" },
+      }),
+    ]);
+    expect(screen.getByText("Coordinator answered: Keep two arguments (asked: Keep two arguments?)")).toBeDefined();
+    cleanup();
+    open([task("T1", "working", { coordinator_ask: { id: "q1", question: "Keep two arguments?" } })]);
+    expect(screen.getByText("Asked the coordinator: Keep two arguments?")).toBeDefined();
+    cleanup();
+    open([task("T1", "working")]);
+    expect(document.querySelector("[data-coordinator]")).toBeNull();
+  });
+
   it("says when there is nothing yet, and when the chat cannot be read", async () => {
     const quiet = { ...chatPage, messages: [], note: "claude has not written a session yet" };
     open([task("T1", "working")], {}, { "GET /api/chat": json(200, quiet) });
