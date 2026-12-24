@@ -37,7 +37,7 @@ use shprd_git::land;
 use shprd_git::sync;
 
 use crate::cli::LandArgs;
-use crate::cmd::run_lock;
+use crate::cmd::{confirm, run_lock};
 use crate::ctx::{CliError, Ctx, resolve_home, resolve_layout};
 
 /// Environment variable naming a scripted forge, used by the integration tests.
@@ -608,6 +608,9 @@ fn local_landing_line(task_id: &str, base: &str, landed: &land::LocalLanded) -> 
         land::LocalLanded::NothingToMerge { .. } => {
             format!("nothing to merge: {task_id}'s branch has no work beyond {base}")
         }
+        land::LocalLanded::Waiting { reason, .. } if confirm::at_own_terminal() => {
+            reason.local_shell_advice(task_id)
+        }
         land::LocalLanded::Waiting { reason, .. } => reason.local_advice(task_id),
     }
 }
@@ -768,7 +771,12 @@ fn landing_line(task_id: &str, base: &str, landed: &land::Landed) -> String {
             format!("nothing to merge: {task_id}'s branch has no work beyond {base}")
         }
         land::Landed::Waiting { pr, reason, .. } => {
-            format!("{} ({})", reason.advice(task_id), pr.url)
+            let line = if confirm::at_own_terminal() {
+                reason.shell_advice(task_id)
+            } else {
+                reason.advice(task_id)
+            };
+            format!("{line} ({})", pr.url)
         }
     }
 }
@@ -1183,7 +1191,12 @@ fn merge(
         || matches!(policy, MergePolicy::Checks | MergePolicy::Auto);
     if !allowed {
         return Err(CliError::Invalid(anyhow!(
-            "waiting for your approval: run `shprd approve`, or approve {url} on GitHub"
+            "{}",
+            if confirm::at_own_terminal() {
+                format!("waiting for your OK: run `shprd approve`, or approve {url} on GitHub")
+            } else {
+                String::from("waiting for your OK")
+            }
         )));
     }
     forge

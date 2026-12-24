@@ -29,10 +29,7 @@ use crate::ctx::{CliError, Ctx};
 
 /// Records a human's override of `rule`, after asking at the terminal.
 pub fn override_verb(ctx: &Ctx, args: &OverrideArgs) -> Result<(), CliError> {
-    ctx.require_human(
-        "overrides a rule",
-        "raise a Confirm card with `shprd agent propose override <task> --rule <rule> --reason \"<why>\"` and the person presses Confirm on the board",
-    )?;
+    ctx.require_human("overrides a rule", confirm::NeedsPerson::Override)?;
     let rule = args.rule.trim().to_string();
     if !is_override_rule(&rule) {
         return Err(CliError::Invalid(anyhow!(

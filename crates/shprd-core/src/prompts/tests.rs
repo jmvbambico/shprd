@@ -1555,3 +1555,36 @@ fn the_prompts_say_a_workers_question_goes_to_the_coordinator_first() {
         assert_eq!(installed.change, Change::Upgraded, "{role}: {installed:?}");
     }
 }
+
+/// SHP-18: each human-only refusal code maps to a line naming its button.
+#[test]
+fn the_coordinator_prompt_maps_each_needs_person_code_to_a_button() {
+    let shipped = shipped_prompt("assistant").expect("shipped");
+    assert_eq!(
+        digest(ASSISTANT_M14_PRE_NEEDS_PERSON.as_bytes()),
+        ASSISTANT_M14_PRE_NEEDS_PERSON_DIGEST
+    );
+    assert!(shipped.old.contains(&ASSISTANT_M14_PRE_NEEDS_PERSON_DIGEST));
+    for code in [
+        "approve", "drop", "override", "readmit", "abandon", "settings", "confirm",
+    ] {
+        assert!(
+            shipped.text.contains(&format!("`needs_person.{code}`")),
+            "{code}"
+        );
+    }
+    assert!(
+        shipped
+            .text
+            .contains("waiting for GitHub checks, it lands by itself")
+    );
+    let temp = dir();
+    std::fs::create_dir_all(temp.path()).expect("dir");
+    std::fs::write(
+        temp.path().join("assistant.md"),
+        ASSISTANT_M14_PRE_NEEDS_PERSON,
+    )
+    .expect("an old install");
+    let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+}

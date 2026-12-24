@@ -566,6 +566,16 @@ const ASSISTANT_M14_PRE_COORDINATOR_ASKS: &str =
 const ASSISTANT_M14_PRE_COORDINATOR_ASKS_DIGEST: &str =
     "16c1384a14955586a9373322743cabac0ac580b795a3bf0b2887d391a798441f";
 
+/// The coordinator wording that did not map each `needs_person.<code>` refusal
+/// to the board button, nor say how a landing wait reads.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_NEEDS_PERSON: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-needs-person.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_NEEDS_PERSON`].
+const ASSISTANT_M14_PRE_NEEDS_PERSON_DIGEST: &str =
+    "b3cbe795c65e9b991c7efa164c287610926368307d1d6a5b7099b7e86a012507";
+
 /// The coordinator's retired defaults.
 #[cfg(test)]
 const ASSISTANT_OLD: &[&str] = &[
@@ -594,6 +604,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_NO_ACCEPT_DIGEST,
     ASSISTANT_M14_PRE_COORDINATOR_ASKS_DIGEST,
     ASSISTANT_M14_PRE_READY_ACCEPT_DIGEST,
+    ASSISTANT_M14_PRE_NEEDS_PERSON_DIGEST,
 ];
 
 /// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
@@ -613,6 +624,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_NO_ACCEPT_DIGEST,
     ASSISTANT_M14_PRE_COORDINATOR_ASKS_DIGEST,
     ASSISTANT_M14_PRE_READY_ACCEPT_DIGEST,
+    ASSISTANT_M14_PRE_NEEDS_PERSON_DIGEST,
 ];
 
 /// The reviewer wording M9.6 shipped, which did not name the asks the packet
