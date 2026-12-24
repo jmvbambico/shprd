@@ -546,6 +546,16 @@ const ASSISTANT_M14_PRE_NO_ACCEPT: &str =
 const ASSISTANT_M14_PRE_NO_ACCEPT_DIGEST: &str =
     "e09ba05be35f9d80cab699db227376a6e1e8de77f3ce553cd954cfb0b20e6f0f";
 
+/// The coordinator wording that called a reviewed task ready for the person to
+/// Accept.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_READY_ACCEPT: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-ready-accept.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_READY_ACCEPT`].
+const ASSISTANT_M14_PRE_READY_ACCEPT_DIGEST: &str =
+    "3aea7a176f29d0ea30e5a2b615b953a43ecb8d44930f89b16ef8e298567e20f8";
+
 /// The coordinator wording that left a worker's question as a card for the
 /// person, before the coordinator answered it first.
 #[cfg(test)]
@@ -583,6 +593,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_NO_COMMANDS_DIGEST,
     ASSISTANT_M14_PRE_NO_ACCEPT_DIGEST,
     ASSISTANT_M14_PRE_COORDINATOR_ASKS_DIGEST,
+    ASSISTANT_M14_PRE_READY_ACCEPT_DIGEST,
 ];
 
 /// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
@@ -601,6 +612,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_NO_COMMANDS_DIGEST,
     ASSISTANT_M14_PRE_NO_ACCEPT_DIGEST,
     ASSISTANT_M14_PRE_COORDINATOR_ASKS_DIGEST,
+    ASSISTANT_M14_PRE_READY_ACCEPT_DIGEST,
 ];
 
 /// The reviewer wording M9.6 shipped, which did not name the asks the packet

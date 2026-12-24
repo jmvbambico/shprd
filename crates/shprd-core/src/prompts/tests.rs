@@ -682,6 +682,32 @@ fn the_coordinator_says_the_flow_and_no_per_task_accept() {
     assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
 }
 
+/// SHP-39: no line of the coordinator prompt calls a reviewed task ready for the
+/// person to Accept; a reviewed task lands by itself.
+#[test]
+fn the_coordinator_no_longer_calls_a_reviewed_task_ready_to_accept() {
+    let shipped = shipped_prompt("assistant").expect("shipped");
+    let text = &shipped.text;
+    assert!(text.contains("it lands by itself once its checks pass"));
+    for gone in ["ready for the person to Accept", "only one who accepts"] {
+        assert!(!text.contains(gone), "still says {gone:?}");
+    }
+    assert_eq!(
+        digest(ASSISTANT_M14_PRE_READY_ACCEPT.as_bytes()),
+        ASSISTANT_M14_PRE_READY_ACCEPT_DIGEST
+    );
+    assert!(shipped.old.contains(&ASSISTANT_M14_PRE_READY_ACCEPT_DIGEST));
+    let temp = dir();
+    std::fs::create_dir_all(temp.path()).expect("dir");
+    std::fs::write(
+        temp.path().join("assistant.md"),
+        ASSISTANT_M14_PRE_READY_ACCEPT,
+    )
+    .expect("an old install");
+    let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+}
+
 /// SHP-25: the worker no longer says the person's accept lands a task.
 #[test]
 fn the_worker_prompt_says_the_engine_lands_a_task() {
