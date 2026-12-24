@@ -488,6 +488,13 @@ impl<F: Forge> Forge for CachingForge<F> {
         )
     }
 
+    fn merge_admin(&self, number: u64, head_sha: &str) -> Result<(), ForgeError> {
+        self.write(
+            |this| this.forget(number),
+            || self.inner.merge_admin(number, head_sha),
+        )
+    }
+
     fn approve(&self, number: u64) -> Result<crate::forge::Approval, ForgeError> {
         self.write(|this| this.forget(number), || self.inner.approve(number))
     }

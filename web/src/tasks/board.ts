@@ -79,7 +79,7 @@ export function prSummary(pr: IntegrationPrDto): string {
 
 /** Said under Approve & merge: what happens on a pull request the person opened themselves. */
 export const APPROVE_NOTE =
-  "Approves with your GitHub sign-in, then merges. If you opened this pull request yourself, GitHub allows no review, so it merges without one.";
+  "Approves with your GitHub sign-in, then merges. If you opened this pull request yourself, GitHub allows no review, so it merges without one, as an admin if GitHub's rules require it.";
 
 export function prFound(pr: IntegrationPrDto, query: string): boolean {
   return matches(query, "Review the pull request into", pr.base, pr.branch);

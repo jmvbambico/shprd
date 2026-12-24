@@ -4,8 +4,10 @@
 //! request must be clean and green at the commit the person was shown. A review
 //! is posted first when the forge allows one; when the signed-in account opened
 //! the pull request itself the forge refuses a review (nobody approves their
-//! own), and the merge goes ahead without one, so a solo repository and a team
-//! one both work. The merge names the head it looked at, so a pull request that
+//! own), and the merge goes ahead without one. If the forge then refuses that
+//! plain merge (branch protection wants a review), the person's policy is to
+//! merge as admin, and the outcome says it was an override. A team repository
+//! and a solo one both work. The merge names the head it looked at, so a pull request that
 //! moved is refused by the forge rather than merged unseen.
 
 use shprd_core::settings::Release;
@@ -21,6 +23,9 @@ pub enum Outcome {
     /// The forge would not take a review from the pull request's own author, so
     /// it merged without one.
     MergedWithoutReview,
+    /// No review was possible and a plain merge was refused, so it merged as
+    /// admin: an override of the branch's protection.
+    MergedAsAdmin,
 }
 
 /// Approves (when the forge allows) and merges the pull request from `branch`
@@ -65,14 +70,23 @@ pub fn approve_and_merge(
     let approval = forge
         .approve(pr.number)
         .map_err(|err| format!("the forge refused the approving review: {err}"))?;
-    forge.merge(pr.number, head).map_err(|err| match approval {
-        Approval::Approved => format!("approved, but the merge failed: {err}"),
-        Approval::OwnPullRequest => format!("the merge failed: {err}"),
-    })?;
-    Ok(match approval {
-        Approval::Approved => Outcome::ReviewedAndMerged,
-        Approval::OwnPullRequest => Outcome::MergedWithoutReview,
-    })
+    match approval {
+        Approval::Approved => {
+            forge
+                .merge(pr.number, head)
+                .map_err(|err| format!("approved, but the merge failed: {err}"))?;
+            Ok(Outcome::ReviewedAndMerged)
+        }
+        Approval::OwnPullRequest => match forge.merge(pr.number, head) {
+            Ok(()) => Ok(Outcome::MergedWithoutReview),
+            Err(plain) => {
+                forge.merge_admin(pr.number, head).map_err(|admin| {
+                    format!("the merge failed ({plain}), and merging as admin failed: {admin}")
+                })?;
+                Ok(Outcome::MergedAsAdmin)
+            }
+        },
+    }
 }
 
 #[cfg(test)]
@@ -126,6 +140,36 @@ mod tests {
         let out = approve_and_merge(&forge, "main", "integration/x", "abc", &release());
         assert_eq!(out, Ok(Outcome::MergedWithoutReview));
         assert!(forge.calls().iter().any(|c| c == "merge 1 abc"));
+    }
+
+    #[test]
+    fn your_own_pull_request_falls_back_to_an_admin_merge_when_the_plain_merge_is_refused() {
+        let forge = forge(Some(true));
+        forge.set_approval(Some(Approval::OwnPullRequest));
+        forge.refuse_plain_merge(false);
+        let out = approve_and_merge(&forge, "main", "integration/x", "abc", &release());
+        assert_eq!(out, Ok(Outcome::MergedAsAdmin));
+        assert!(forge.calls().iter().any(|c| c == "merge-admin 1 abc"));
+    }
+
+    #[test]
+    fn a_reviewed_pull_request_never_merges_as_admin() {
+        let forge = forge(Some(true));
+        forge.refuse_plain_merge(false);
+        let err = approve_and_merge(&forge, "main", "integration/x", "abc", &release())
+            .expect_err("refused");
+        assert!(err.contains("approved, but the merge failed"), "{err}");
+        assert!(!forge.calls().iter().any(|c| c.starts_with("merge-admin")));
+    }
+
+    #[test]
+    fn a_refused_admin_merge_is_said() {
+        let forge = forge(Some(true));
+        forge.set_approval(Some(Approval::OwnPullRequest));
+        forge.refuse_plain_merge(true);
+        let err = approve_and_merge(&forge, "main", "integration/x", "abc", &release())
+            .expect_err("refused");
+        assert!(err.contains("merging as admin failed"), "{err}");
     }
 
     #[test]

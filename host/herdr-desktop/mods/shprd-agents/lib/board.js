@@ -151,7 +151,7 @@ export function integrationRow(state) {
 
 /** Said beside Approve & merge: what happens on a pull request the person opened themselves. */
 export const APPROVE_NOTE =
-  "Approves with your GitHub sign-in, then merges. If you opened this pull request yourself, GitHub allows no review, so it merges without one.";
+  "Approves with your GitHub sign-in, then merges. If you opened this pull request yourself, GitHub allows no review, so it merges without one, as an admin if GitHub's rules require it.";
 
 /**
  * Where a click on the integration pull request's row goes: the forge URL, or

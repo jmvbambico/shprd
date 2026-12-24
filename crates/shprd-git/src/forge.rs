@@ -245,6 +245,22 @@ pub trait Forge {
     /// Fails when the forge refuses to merge it.
     fn merge(&self, number: u64, head_sha: &str) -> Result<(), ForgeError>;
 
+    /// Squash-merges pull request `number` at `head_sha` overriding the base
+    /// branch's protection, as the signed-in account (an admin merge). Only the
+    /// person's own approve and merge uses it, after a plain merge is refused.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge refuses, or cannot merge as admin.
+    fn merge_admin(&self, number: u64, head_sha: &str) -> Result<(), ForgeError> {
+        let _ = head_sha;
+        Err(ForgeError::Failed {
+            args: vec!["pr".to_string(), "merge".to_string(), number.to_string()],
+            code: None,
+            stderr: String::from("this forge cannot merge as admin"),
+        })
+    }
+
     /// Posts an approving review on pull request `number` as the signed-in
     /// account. A pull request that account opened cannot be approved by it:
     /// that is [`Approval::OwnPullRequest`], not an error, so a caller can go on
@@ -1039,6 +1055,19 @@ impl Forge for GhForge {
         self.run(&args).map(|_| ())
     }
 
+    fn merge_admin(&self, number: u64, head_sha: &str) -> Result<(), ForgeError> {
+        let args = vec![
+            "pr".to_string(),
+            "merge".to_string(),
+            number.to_string(),
+            "--squash".to_string(),
+            "--admin".to_string(),
+            "--match-head-commit".to_string(),
+            head_sha.to_string(),
+        ];
+        self.run(&args).map(|_| ())
+    }
+
     fn approve(&self, number: u64) -> Result<Approval, ForgeError> {
         let args = vec![
             "pr".to_string(),
@@ -1252,6 +1281,8 @@ struct FakeState {
     create_url: Option<String>,
     /// True when `merge` must fail, standing in for a forge that refuses.
     merge_fails: bool,
+    plain_merge_fails: bool,
+    admin_merge_fails: bool,
     /// True when `merge` leaves the pull request unmerged, standing in for a
     /// forge that accepted the call without merging anything.
     merge_silent: bool,
@@ -1288,6 +1319,8 @@ impl Default for FakeState {
             next_number: 1,
             create_url: None,
             merge_fails: false,
+            plain_merge_fails: false,
+            admin_merge_fails: false,
             merge_silent: false,
             conflicting: BTreeSet::new(),
             failing: BTreeMap::new(),
@@ -1309,6 +1342,14 @@ impl FakeForge {
             state: RefCell::new(FakeState::default()),
             journal: None,
         }
+    }
+
+    /// Scripts a plain merge to be refused (as branch protection does) while an
+    /// admin merge still goes through, unless `admin_too` refuses that as well.
+    pub fn refuse_plain_merge(&self, admin_too: bool) {
+        let mut state = self.state.borrow_mut();
+        state.plain_merge_fails = true;
+        state.admin_merge_fails = admin_too;
     }
 
     /// Scripts what `approve` answers with; `None` makes the forge refuse.
@@ -1689,6 +1730,19 @@ impl Forge for FakeForge {
         Ok(())
     }
 
+    fn merge_admin(&self, number: u64, head_sha: &str) -> Result<(), ForgeError> {
+        self.record(format!("merge-admin {number} {head_sha}"));
+        if self.state.borrow().admin_merge_fails {
+            return Err(ForgeError::Failed {
+                args: vec!["pr".to_string(), "merge".to_string(), number.to_string()],
+                code: Some(1),
+                stderr: "the forge refused the admin merge".to_string(),
+            });
+        }
+        self.state.borrow_mut().plain_merge_fails = false;
+        self.merge(number, head_sha)
+    }
+
     fn approve(&self, number: u64) -> Result<Approval, ForgeError> {
         self.record(format!("approve {number}"));
         let approval = self.state.borrow().approval;
@@ -1702,7 +1756,7 @@ impl Forge for FakeForge {
     fn merge(&self, number: u64, head_sha: &str) -> Result<(), ForgeError> {
         self.record(format!("merge {number} {head_sha}"));
         let mut state = self.state.borrow_mut();
-        if state.merge_fails {
+        if state.merge_fails || state.plain_merge_fails {
             return Err(ForgeError::Failed {
                 args: vec![
                     "pr".to_string(),
