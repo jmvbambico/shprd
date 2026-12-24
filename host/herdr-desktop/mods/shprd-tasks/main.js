@@ -61,6 +61,34 @@ import { updatePick } from "./lib/picks.js";
 /** The reason "Clear old tasks" records when the person types none. */
 const CLEAR_REASON = "Old tasks from an earlier session";
 
+/**
+ * What the view keeps per space (repository), with a fresh value for a space not
+ * seen yet: open confirms and forms and verbs in flight. The view is one object
+ * shared by every space, so these are parked on a switch (`keepSpace`) and put
+ * back on return (`restoreSpace`), never drawn in a space that did not open them.
+ */
+const SPACE_FIELDS = [
+  ["busy", () => new Map()],
+  ["adding", () => false],
+  ["addError", () => null],
+  ["sending", () => false],
+  ["titleField", () => null],
+  ["scopeField", () => null],
+  ["acceptanceField", () => null],
+  ["depsField", () => null],
+  ["clearing", () => null],
+  ["clearBusy", () => false],
+  ["clearError", () => null],
+  ["clearReason", () => null],
+  ["endingRun", () => null],
+  ["endBusy", () => false],
+  ["barMenu", () => false],
+  ["approveBusy", () => false],
+  ["startProposal", () => null],
+  ["startBusy", () => false],
+  ["pausing", () => false],
+];
+
 /** How often the per-repository task counts are read again, ms. */
 const COUNTS_MS = 20_000;
 /** How often `gh` and git are asked about the first-run lines. */
@@ -347,7 +375,8 @@ export default class Tasks extends View {
    */
   async answerQuestion(question, option) {
     if (this.busy.has(`QUESTION:${question.id}`)) return;
-    this.busy.set(`QUESTION:${question.id}`, { id: String(option), label: "Sending…" });
+    const busy = this.busy;
+    busy.set(`QUESTION:${question.id}`, { id: String(option), label: "Sending…" });
     this.cx.notify();
     try {
       await this.client.answerQuestion("coordinator", question.id, { option });
@@ -355,7 +384,7 @@ export default class Tasks extends View {
     } catch (err) {
       this.actionError = `Answer: ${reason(err)}`;
     }
-    this.busy.delete(`QUESTION:${question.id}`);
+    busy.delete(`QUESTION:${question.id}`);
     await this.refresh();
   }
 
@@ -365,7 +394,8 @@ export default class Tasks extends View {
    */
   async answerProposal(task, act) {
     if (this.busy.has(task.id)) return;
-    this.busy.set(task.id, { id: act.id, label: "Sending…" });
+    const busy = this.busy;
+    busy.set(task.id, { id: act.id, label: "Sending…" });
     this.actionError = null;
     this.cx.notify();
     try {
@@ -377,7 +407,7 @@ export default class Tasks extends View {
     } catch (err) {
       this.actionError = `${act.label}: ${reason(err)}`;
     }
-    this.busy.delete(task.id);
+    busy.delete(task.id);
     await this.refresh();
     this.cx.notify();
   }
@@ -431,11 +461,41 @@ export default class Tasks extends View {
   sync() {
     const key = this.cache.key();
     if (key !== this.shownKey) {
+      this.keepSpace(this.shownKey);
       this.shownKey = key;
       this.failure = null;
       this.actionError = null;
+      this.restoreSpace(key);
     }
     this.state = this.cache.get();
+  }
+
+  /**
+   * Parks the shown space's transient state (open confirms and forms, busy
+   * verbs) under `key`, so what one space opened is never drawn in another.
+   */
+  keepSpace(key) {
+    if (!this.perSpace) this.perSpace = new Map();
+    const kept = {};
+    for (const [field] of SPACE_FIELDS) kept[field] = this[field];
+    this.perSpace.set(key, kept);
+  }
+
+  /** Puts back what `key`'s space had open, or the closed defaults for a space not seen yet. */
+  restoreSpace(key) {
+    const kept = this.perSpace?.get(key);
+    for (const [field, fresh] of SPACE_FIELDS) this[field] = kept ? kept[field] : fresh();
+  }
+
+  /**
+   * Sets transient fields of the space `key`: on the view when it is shown, in
+   * its parked copy when the person has since moved to another space, so an
+   * answer that comes late never lands in the wrong space.
+   */
+  setSpace(key, patch) {
+    if (key === this.shownKey) return void Object.assign(this, patch);
+    const kept = this.perSpace?.get(key);
+    if (kept) Object.assign(kept, patch);
   }
 
   /**
@@ -665,17 +725,18 @@ export default class Tasks extends View {
       return;
     }
     const runId = this.startProposal;
+    const key = this.shownKey;
     this.startBusy = true;
     this.actionError = null;
     this.cx.notify();
     try {
       await this.client.action({ kind: "run.start", run_id: runId });
-      this.startProposal = null;
+      this.setSpace(key, { startProposal: null });
       await this.refresh();
     } catch (error) {
-      this.actionError = `Start run: ${reason(error)}`;
+      if (key === this.shownKey) this.actionError = `Start run: ${reason(error)}`;
     } finally {
-      this.startBusy = false;
+      this.setSpace(key, { startBusy: false });
       this.cx.notify();
     }
   }
@@ -821,14 +882,15 @@ export default class Tasks extends View {
       return;
     }
     this.actionError = null;
+    const key = this.shownKey;
     this.pausing = true;
     try {
       await this.client.action({ kind: resuming ? "run.resume" : "run.pause" });
       await this.refresh();
     } catch (error) {
-      this.actionError = `${resuming ? "Resume" : "Pause"}: ${reason(error)}`;
+      if (key === this.shownKey) this.actionError = `${resuming ? "Resume" : "Pause"}: ${reason(error)}`;
     } finally {
-      this.pausing = false;
+      this.setSpace(key, { pausing: false });
       this.cx.notify();
     }
   }
@@ -846,6 +908,7 @@ export default class Tasks extends View {
       this.cx.notify();
       return;
     }
+    const key = this.shownKey;
     this.approveBusy = true;
     this.actionError = null;
     this.cx.notify();
@@ -853,9 +916,9 @@ export default class Tasks extends View {
       await this.client.action({ kind: "run.approve_pr", head });
       await this.refresh();
     } catch (error) {
-      this.actionError = `Approve & merge: ${reason(error)}`;
+      if (key === this.shownKey) this.actionError = `Approve & merge: ${reason(error)}`;
     } finally {
-      this.approveBusy = false;
+      this.setSpace(key, { approveBusy: false });
       this.cx.notify();
     }
   }
@@ -905,6 +968,8 @@ export default class Tasks extends View {
       return;
     }
     const leaves = (this.state?.run_end?.leaves ?? []).map((left) => left.task);
+    // The space this confirm belongs to: the answer settles it there, not in whichever space is shown by then.
+    const key = this.shownKey;
     this.endBusy = true;
     this.actionError = null;
     this.cx.notify();
@@ -912,12 +977,12 @@ export default class Tasks extends View {
       await this.client.action(
         mode === "close" ? { kind: "run.close" } : { kind: "run.end", tasks: leaves },
       );
-      this.endingRun = null;
+      this.setSpace(key, { endingRun: null });
       await this.refresh();
     } catch (error) {
-      this.actionError = `${mode === "close" ? "Close run" : "End run"}: ${reason(error)}`;
+      if (key === this.shownKey) this.actionError = `${mode === "close" ? "Close run" : "End run"}: ${reason(error)}`;
     } finally {
-      this.endBusy = false;
+      this.setSpace(key, { endBusy: false });
       this.cx.notify();
     }
   }
