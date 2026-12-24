@@ -236,12 +236,96 @@ pub fn open_integration(
             branch,
             detail: "the branch exists but its worktree does not".to_string(),
         }),
-        (false, true) => Err(IntegrateError::BadState {
-            path,
-            branch,
-            detail: "the path exists but its branch does not".to_string(),
-        }),
+        (false, true) => {
+            clear_branchless_worktree(&git, &path, &branch)?;
+            create_with_new_branch(&git, &path, &branch, base)
+        }
     }
+}
+
+/// Creates the branch from `base` together with its worktree at `path`.
+fn create_with_new_branch(
+    git: &Git,
+    path: &Path,
+    branch: &str,
+    base: &str,
+) -> Result<IntegrationWorktree, IntegrateError> {
+    let base_sha = git.rev_parse(base)?;
+    create_parent(path)?;
+    let path_text = path_text(path)?;
+    git.run(&["worktree", "add", "-b", branch, &path_text, &base_sha])?;
+    repair_state_excluded(path)?;
+    Ok(IntegrationWorktree {
+        path: path.to_path_buf(),
+        branch: branch.to_string(),
+        created: true,
+    })
+}
+
+/// Removes the integration worktree at `path` whose branch is gone, when
+/// nothing is lost by it.
+///
+/// This is the half state a run is left in when its branch is deleted after a
+/// merge but the worktree stays. A registered worktree that is detached, clean
+/// and whose head is reachable from some other ref holds nothing, so it is
+/// removed and the caller makes it again. A worktree with uncommitted work, with
+/// commits no ref holds, or on another branch, and a path that is not a worktree
+/// of this repository, is refused with what was found and left as it is.
+fn clear_branchless_worktree(git: &Git, path: &Path, branch: &str) -> Result<(), IntegrateError> {
+    let bad = |detail: String| IntegrateError::BadState {
+        path: path.to_path_buf(),
+        branch: branch.to_string(),
+        detail,
+    };
+    if !is_worktree_of(git, path)? {
+        return Err(bad(
+            "the path exists but its branch does not, and it is not a worktree of this repository; remove it by hand"
+                .to_string(),
+        ));
+    }
+    let at = Git::new(path);
+    if let Some(on) = at.current_branch()? {
+        return Err(bad(format!(
+            "the branch {branch:?} is gone and the worktree is on {on:?}; switch it or remove the worktree"
+        )));
+    }
+    if !at.is_clean()? {
+        return Err(bad(
+            "the branch is gone and the worktree has uncommitted changes; commit or discard them, then try again"
+                .to_string(),
+        ));
+    }
+    let head = at.rev_parse("HEAD")?;
+    if at
+        .run(&[
+            "for-each-ref",
+            "--contains",
+            &head,
+            "--count=1",
+            "--format=%(refname)",
+        ])?
+        .trim()
+        .is_empty()
+    {
+        return Err(bad(format!(
+            "the branch is gone and the worktree is detached at {head}, which no branch holds; move those commits onto a branch or remove the worktree"
+        )));
+    }
+    let path_text = path_text(path)?;
+    git.run(&["worktree", "remove", &path_text])?;
+    Ok(())
+}
+
+/// Whether `path` is a linked worktree registered in `git`'s repository.
+fn is_worktree_of(git: &Git, path: &Path) -> Result<bool, IntegrateError> {
+    let Ok(want) = path.canonicalize() else {
+        return Ok(false);
+    };
+    let listed = git.run(&["worktree", "list", "--porcelain"])?;
+    Ok(listed
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .any(|found| Path::new(found).canonicalize().is_ok_and(|p| p == want)))
 }
 
 /// Opens, and on first use creates, a worktree for the run's own integration
@@ -318,11 +402,10 @@ pub fn open_integration_branch(
                 created: true,
             })
         }
-        (false, true) => Err(IntegrateError::BadState {
-            path,
-            branch: branch.to_string(),
-            detail: "the path exists but its branch does not".to_string(),
-        }),
+        (false, true) => {
+            clear_branchless_worktree(&git, &path, branch)?;
+            create_with_new_branch(&git, &path, branch, base)
+        }
     }
 }
 
