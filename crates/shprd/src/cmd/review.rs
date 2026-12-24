@@ -1226,6 +1226,10 @@ pub struct ReviewerRole {
     /// The programs the run knows are out of quota or rate-limited right now:
     /// a review skips them for the next line instead of starting there.
     pub dry: Vec<DryProgram>,
+    /// The list entries (`program` or `program/model`) whose run on this
+    /// attempt already failed or hit a limit: a review skips each for the next
+    /// entry, even when another entry names the same program.
+    pub failed: Vec<FailedEntry>,
     /// True when `perm` came from a program line's own mode rather than the
     /// role's: a line's read-only mode cannot write the packet's `findings.json`,
     /// so a review never runs under it (see [`choose_main_reviewer`]).
@@ -1235,6 +1239,61 @@ pub struct ReviewerRole {
 /// What a [`DryProgram`] records for a program whose review failed to run on
 /// this attempt (it is skipped for the failover, never remembered as spent).
 const FAILED_REASON: &str = "failed to review";
+
+/// A reviewer list entry whose run on one attempt failed or hit a limit.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FailedEntry {
+    /// The entry: `program`, or `program/model`.
+    pub key: String,
+    /// The plain words for why, as the card says them.
+    pub sentence: String,
+}
+
+/// What one attempt's reviews remember of the list entries they ran on, kept
+/// beside the packet: the entry running now, and the ones that failed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Entries {
+    /// The entry the latest review started on.
+    #[serde(default)]
+    current: Option<String>,
+    /// The entries a failover has moved off, in order.
+    #[serde(default)]
+    failed: Vec<FailedEntry>,
+}
+
+/// Where `task`'s attempt keeps its [`Entries`].
+fn entries_path(reviews: &Path, run: &str, task: &str, attempt: u32) -> PathBuf {
+    let packet = packet_dir(reviews, run, task, attempt);
+    let name = packet
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    packet.with_file_name(format!("{name}.entries.json"))
+}
+
+fn read_entries(path: &Path) -> Entries {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn write_entries(path: &Path, entries: &Entries) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string(entries) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+/// The `program` or `program/model` key a chosen reviewer is listed by.
+fn entry_key(agent: &str, model: Option<&str>) -> String {
+    match model {
+        Some(model) => format!("{agent}/{model}"),
+        None => agent.to_owned(),
+    }
+}
 
 /// A program the run recorded as out of quota, until a time or until someone
 /// re-admits it.
@@ -1276,7 +1335,7 @@ impl ReviewerRole {
     /// lists its programs under `agents` alone is reviewed by the first of them,
     /// never by a program the old `config.toml` named.
     pub fn resolved(role: &ResolvedRole) -> Self {
-        let lines = role.lines();
+        let lines = role.model_lines();
         let own_first = role
             .agent
             .as_ref()
@@ -1291,6 +1350,7 @@ impl ReviewerRole {
             same_vendor_ok: false,
             fallbacks: lines.iter().skip(1).cloned().collect(),
             dry: Vec::new(),
+            failed: Vec::new(),
             line_perm: false,
         };
         if !own_first && let Some(first) = lines.first() {
@@ -1340,6 +1400,7 @@ impl ReviewerRole {
             same_vendor_ok: false,
             fallbacks: Vec::new(),
             dry: Vec::new(),
+            failed: Vec::new(),
             line_perm: false,
         }
     }
@@ -1347,6 +1408,14 @@ impl ReviewerRole {
     /// The recorded dry state of `agent`, when it is dry.
     fn dry_entry(&self, agent: &str) -> Option<&DryProgram> {
         self.dry.iter().find(|dry| dry.agent == agent)
+    }
+
+    /// Why the list entry `key` already failed on this attempt, when it did.
+    fn failed_entry(&self, key: &str) -> Option<String> {
+        self.failed
+            .iter()
+            .find(|failed| failed.key == key)
+            .map(|failed| failed.sentence.clone())
     }
 
     /// The program, when the role names one.
@@ -1454,9 +1523,13 @@ pub fn choose_reviewer(
     degraded: bool,
 ) -> Result<Reviewer, CliError> {
     // A program the run knows is out of quota is not tried: the next line is.
-    let main_dry = role.agent().and_then(|agent| role.dry_entry(agent));
-    let main = match main_dry {
-        Some(dry) => Err(CliError::Invalid(anyhow!(dry.sentence()))),
+    let main_dry: Option<String> = role.agent().and_then(|agent| {
+        role.dry_entry(agent)
+            .map(DryProgram::sentence)
+            .or_else(|| role.failed_entry(&entry_key(agent, role.model())))
+    });
+    let main = match &main_dry {
+        Some(sentence) => Err(CliError::Invalid(anyhow!(sentence.clone()))),
         None => choose_main_reviewer(role, author, author_model, programs, degraded),
     };
     if role.fallbacks.is_empty() && main_dry.is_none() {
@@ -1470,10 +1543,14 @@ pub fn choose_reviewer(
         Ok(chosen) => format!("`{}` is not installed here", chosen.agent),
         Err(error) => error.to_string(),
     };
-    let mut spent: Vec<String> = main_dry.iter().map(|dry| dry.sentence()).collect();
+    let mut spent: Vec<String> = main_dry.iter().cloned().collect();
     for line in &role.fallbacks {
         if let Some(dry) = role.dry_entry(&line.agent) {
             spent.push(dry.sentence());
+            continue;
+        }
+        if let Some(sentence) = role.failed_entry(&line.agent_ref()) {
+            spent.push(sentence);
             continue;
         }
         let fallback = line.agent_ref();
@@ -2188,17 +2265,44 @@ pub fn review(
         refuse_clashing_hand_in(env, &state, task, attempt)?;
         attempt
     };
-    // A failover skips the programs whose run already failed on this attempt.
+    // A failover skips the list entries whose run already failed on this
+    // attempt, so the next entry is tried even when it names the same program
+    // with another model. A person's review starts the memory over.
     let mut role = env.reviewer.clone();
-    if let Some((shprd_core::review::Recovery::Failover { tried }, _)) = &req.recovery {
-        for agent in tried {
-            role.dry.push(DryProgram {
-                agent: agent.clone(),
-                reason: String::from(FAILED_REASON),
-                until_ms: None,
-            });
+    let entries_file = entries_path(&env.reviews_dir, &env.spawn.run, &req.task, attempt.n);
+    let mut entries = read_entries(&entries_file);
+    match &req.recovery {
+        None => entries.failed.clear(),
+        Some((shprd_core::review::Recovery::Failover { tried }, why)) => {
+            if let Some(current) = entries.current.clone()
+                && !entries.failed.iter().any(|failed| failed.key == current)
+            {
+                let program = current.split('/').next().unwrap_or(&current);
+                let sentence = if why.starts_with(program) {
+                    why.replacen(program, &current, 1)
+                } else {
+                    format!("{current}: {why}")
+                };
+                entries.failed.push(FailedEntry {
+                    key: current,
+                    sentence,
+                });
+            }
+            write_entries(&entries_file, &entries);
+            if entries.failed.is_empty() {
+                // No entry is remembered (an older run): skip by program.
+                for agent in tried {
+                    role.dry.push(DryProgram {
+                        agent: agent.clone(),
+                        reason: String::from(FAILED_REASON),
+                        until_ms: None,
+                    });
+                }
+            }
         }
+        Some((shprd_core::review::Recovery::Retry, _)) => {}
     }
+    role.failed = entries.failed.clone();
     let mut reviewer = choose_reviewer(
         &role,
         &attempt.agent,
@@ -2294,6 +2398,8 @@ pub fn review(
         (None, false) => Some(IMAGES_WITHHELD_NOTE.to_owned()),
         (Some(note), false) => Some(format!("{note}; {IMAGES_WITHHELD_NOTE}")),
     };
+    entries.current = Some(entry_key(&reviewer.agent, reviewer.model.as_deref()));
+    write_entries(&entries_file, &entries);
     env.spawn.ctx.commit(EventKind::ReviewRequested {
         task: task.id.clone(),
         attempt: attempt.n,
@@ -2894,7 +3000,7 @@ fn probe_stuck_in(
     let Some(ended) = reviewer_ended(env, task, attempt, reviewer, true) else {
         return StuckVerdict::Alive;
     };
-    match recover_ended(ctx, home, ended) {
+    match recover_ended(ctx, home, ended, false) {
         Some(shprd_core::review::ReviewSwitch::Switched { .. }) => StuckVerdict::Restarted,
         _ => StuckVerdict::Dead,
     }
@@ -2909,6 +3015,7 @@ fn recover_ended(
     ctx: &Ctx,
     home: &Path,
     ended: shprd_core::review::ReviewSwitch,
+    provider_error: bool,
 ) -> Option<shprd_core::review::ReviewSwitch> {
     use shprd_core::review::ReviewSwitch;
     let ReviewSwitch::Ended {
@@ -2924,8 +3031,16 @@ fn recover_ended(
         Ok(state) => state.tasks.get(task)?.latest_attempt()?.reviews.clone(),
         Err(_) => return Some(ended),
     };
-    let step = shprd_core::review::next_recovery(&reviews);
-    let reason = if *cut_off {
+    // A provider that answered with an error (a 429, an overload) would answer
+    // the same way again: the review moves to the next entry, never a retry.
+    let step = if provider_error {
+        quota_recovery(&reviews, reviewer.split('/').next().unwrap_or(reviewer))
+    } else {
+        shprd_core::review::next_recovery(&reviews)
+    };
+    let reason = if provider_error {
+        "had a provider error"
+    } else if *cut_off {
         "its verdict was cut off"
     } else {
         "it finished without a verdict"
@@ -3093,7 +3208,7 @@ fn switch_exhausted_in(
             // gone; one that failed to answer says nothing.
             Ok(None) => {
                 if let Some(ended) = reviewer_ended(env, &task, attempt, &reviewer, true) {
-                    out.extend(recover_ended(ctx, home, ended));
+                    out.extend(recover_ended(ctx, home, ended, false));
                 }
                 continue;
             }
@@ -3149,8 +3264,8 @@ fn switch_exhausted_in(
                 agent_state,
                 shprd_mux::AgentState::Idle | shprd_mux::AgentState::Done
             ) {
-                // A provider that erred (5xx, overloaded, network) is a failed
-                // run: the one retry, then the next program.
+                // A provider that erred (5xx, overloaded, network, a 429 that
+                // reads as one) is a failed run: the next entry, no retry.
                 let provider_error = cut
                     .as_ref()
                     .is_some_and(|cut| cut.kind == shprd_watch::records::ErrorKind::Overloaded);
@@ -3164,9 +3279,10 @@ fn switch_exhausted_in(
                             reviewer: reviewer.clone(),
                             cut_off: false,
                         },
+                        true,
                     ));
                 } else if let Some(ended) = reviewer_ended(env, &task, attempt, &reviewer, false) {
-                    out.extend(recover_ended(ctx, home, ended));
+                    out.extend(recover_ended(ctx, home, ended, false));
                 }
             } else if agent_state == shprd_mux::AgentState::Unknown
                 && let Some(program) = env
@@ -3213,7 +3329,20 @@ fn switch_exhausted_in(
             .is_some_and(|info| info.dry && info.dry_until_ms.is_none_or(|until| until > now_ms));
         // Evidence the program's dry window already holds is not a new failure.
         let counted = spent.already_counted(state.agents.get(&reviewer));
+        // A program listed more than once (another model) is not marked dry as a
+        // whole: its next entry is tried, and this entry is skipped by itself.
+        let listed = std::iter::once(env.reviewer.agent())
+            .flatten()
+            .chain(
+                env.reviewer
+                    .fallbacks
+                    .iter()
+                    .map(|line| line.agent.as_str()),
+            )
+            .filter(|name| *name == program_name)
+            .count();
         if failing_over
+            && listed <= 1
             && !already
             && !counted
             && let Err(err) = ctx.commit(EventKind::Dry {
@@ -3225,7 +3354,12 @@ fn switch_exhausted_in(
             eprintln!("warning: could not record that {reviewer} is dry: {err}");
             continue;
         }
-        let reason = format!("{reviewer} is {}", spent.reason);
+        let reason = DryProgram {
+            agent: reviewer.clone(),
+            reason: spent.reason.clone(),
+            until_ms: spent.reset_at_ms,
+        }
+        .sentence();
         match restart_failed(ctx, home, &task, &reviewer, step, &reason) {
             Ok(_) => {
                 let line = ctx
@@ -6299,6 +6433,70 @@ project_dirs = []
                 && err.contains("codex is out of quota until Dec 18")
                 && err.contains("pi is out of quota until Dec 18"),
             "{err}"
+        );
+    }
+
+    /// A rate-limited entry is skipped for the next entry of the list, even
+    /// when that entry names the same program with another model.
+    #[test]
+    fn a_failed_entry_moves_the_review_to_the_next_model_of_the_same_program() {
+        let mut role = settings_reviewer(
+            "[roles.reviewer]\nagents = [\"pi|Command Code/z-ai/glm-5.3-flash||\", \"pi|Command Code/deepseek/deepseek-v4.1-flash||\"]\n",
+        );
+        let programs = family_programs();
+        let first = choose_reviewer(&role, "claude", Some("sonnet"), &programs, false)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(first.agent, "pi");
+        let glm = entry_key(&first.agent, first.model.as_deref());
+        assert!(glm.contains("glm"), "{glm}");
+        role.failed = vec![FailedEntry {
+            key: glm.clone(),
+            sentence: format!("{glm} is rate-limited"),
+        }];
+        let next = choose_reviewer(&role, "claude", Some("sonnet"), &programs, false)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(next.agent, "pi");
+        assert!(
+            next.model
+                .as_deref()
+                .is_some_and(|m| m.contains("deepseek")),
+            "{:?}",
+            next.model
+        );
+        assert!(
+            next.card_note
+                .as_deref()
+                .is_some_and(|n| n.contains("rate-limited") && n.contains("reviews instead")),
+            "{:?}",
+            next.card_note
+        );
+        // Both entries failed: nobody is left, and both limits are named.
+        role.failed.push(FailedEntry {
+            key: entry_key(&next.agent, next.model.as_deref()),
+            sentence: String::from("the deepseek entry is out of quota until Dec 18"),
+        });
+        let err = choose_reviewer(&role, "claude", Some("sonnet"), &programs, false)
+            .err()
+            .map(|err| err.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains(NO_REVIEWER_LEFT)
+                && err.contains("is rate-limited")
+                && err.contains("out of quota until Dec 18"),
+            "{err}"
+        );
+    }
+
+    /// A provider error or a rate limit never retries: the step is a failover
+    /// that skips the program just tried.
+    #[test]
+    fn a_rate_limited_reviewer_never_gets_the_retry() {
+        use shprd_core::review::Recovery;
+        assert_eq!(
+            quota_recovery(&[], "pi"),
+            Recovery::Failover {
+                tried: vec!["pi".to_owned()]
+            }
         );
     }
 

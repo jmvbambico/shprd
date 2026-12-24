@@ -1712,3 +1712,18 @@ fn a_file_naming_the_retired_merge_mode_loads_and_the_key_is_gone() {
     assert!(Key::parse("tasks.merge").is_err());
     assert!(Key::parse("land.merge").is_err());
 }
+
+#[test]
+fn model_lines_keep_one_program_listed_with_two_models() {
+    let file = you(r#"
+        [roles.reviewer]
+        agents = ["pi|glm||", "pi|deepseek||", "pi|glm||", "codex|gpt||"]
+        "#);
+    let resolved = resolve(&file, &Request::default());
+    let role = resolved.role("reviewer").expect("reviewer");
+    let refs: Vec<String> = role.model_lines().iter().map(|l| l.agent_ref()).collect();
+    assert_eq!(refs, ["pi/glm", "pi/deepseek", "codex/gpt"]);
+    // A task still picks a line by its program.
+    let programs: Vec<String> = role.lines().into_iter().map(|l| l.agent).collect();
+    assert_eq!(programs, ["pi", "codex"]);
+}
