@@ -10,7 +10,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use shprd_server::{Config, RepoFactory, RepoParts, Service};
+use shprd_server::{Config, RepoFactory, RepoParts, ServerError, Service};
 use tower::ServiceExt;
 
 /// A factory that serves any folder as its own repository and starts nothing.
@@ -387,11 +387,33 @@ async fn a_repository_whose_space_closed_is_retired_and_one_still_shown_is_not()
 
 // ---- SHP-163: the person removes a space ----
 
+/// Starts the service once a dropped one's state lock is really free.
+///
+/// Dropping a service closes its lock file, but the kernel frees the `flock` only
+/// when the last reference to the open file goes. A parallel test that forks a
+/// child while the old descriptor is open leaves the child holding the lock until
+/// it execs, a few milliseconds later. The record names this test's own live pid,
+/// so the second start rightly refuses at once with `AlreadyRunning`; the test
+/// waits for the release instead, bounded, and fails if the lock never goes.
+async fn start_once_released(config: Config) -> Service {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match Service::start(config.clone()).await {
+            Err(ServerError::AlreadyRunning { .. } | ServerError::ShuttingDown { .. })
+                if std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            other => return other.expect("the service starts"),
+        }
+    }
+}
+
 /// A service with a home (so a person can set the password and hold the user key).
 async fn with_home(state: &Path, home: &Path) -> Fixture {
     let mut config = Config::service(state.join("shprd"), Arc::new(Plain));
     config.home = Some(home.to_path_buf());
-    let service = Service::start(config).await.expect("the service starts");
+    let service = start_once_released(config).await;
     let token = std::fs::read_to_string(&service.info().token_path)
         .unwrap()
         .trim()
