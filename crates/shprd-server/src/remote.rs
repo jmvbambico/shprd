@@ -271,7 +271,7 @@ pub(crate) async fn require_person(state: &AppState, headers: &HeaderMap) -> Res
     }
 }
 
-/// [`require_person`] for Accept and Override, which a click in the person's own
+/// [`require_person`] for Accept, Override and the run verbs (start, close, end, approve), which a click in the person's own
 /// desktop window may also make with no login password: the desktop key
 /// (`X-Shprd-Desktop-Key`) the service wrote for that window is enough. Anything
 /// else falls to [`require_person`], so a bearer token alone still never lands or
