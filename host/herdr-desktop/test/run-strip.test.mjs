@@ -1,6 +1,6 @@
-// The run strip (SHP-8): one row under the header with a dot, the run id, a state
-// word and one action, for start, pause, resume, close and end; the no-run block;
-// and the confirms inline under the strip.
+// The run status bar (SHP-28): pinned to the bottom of the pane, a progress line
+// then a row with the state dot, one plain sentence and one button; End run and
+// Close run in its ⋯ menu; no bar in a fresh space; the confirms inline above it.
 //
 //   node --import ./test/boot.mjs --test test/
 
@@ -12,7 +12,7 @@ import { record, walk } from "gpui-kit";
 import { inputState } from "./stub-gpui.js";
 import Tasks from "../mods/shprd-tasks/main.js";
 import { RepoCache } from "../mods/lib/client.js";
-import { PAUSED_NOTE, runStrip } from "../mods/lib/board.js";
+import { runStrip } from "../mods/lib/board.js";
 import { tasksMenu } from "../mods/lib/menu.js";
 
 afterEach(() => herdr.setSpaces([]));
@@ -68,26 +68,43 @@ function draw(view) {
 
 const LEAVES = [{ task: "SHP-4", status: "working", branch: "shprd/r7/SHP-4" }];
 
-test("running: sky dot, Running, bordered Pause, End run… only in the ⋯ menu", () => {
-  const view = pane({ run: RUN, run_end: { can_close: false, leaves: LEAVES } });
+const DONE = (id) => T(id, "done");
+
+test("running: sky dot, 'Running · 1 of 3 landed', Pause; End run… only in the bar's ⋯ menu", () => {
+  const view = pane({ run: RUN, tasks: [DONE("SHP-1"), T("SHP-4"), T("SHP-5", "to_do")], run_end: { can_close: false, leaves: LEAVES } });
   const strip = runStrip(view.state);
-  assert.deepEqual([strip.kind, strip.word, strip.tone, strip.action, strip.canEnd], ["running", "Running", "sky", "pause", true]);
+  assert.deepEqual([strip.kind, strip.word, strip.tone, strip.action, strip.canEnd, strip.total], ["running", "Running · 1 of 3 landed", "sky", "pause", true, 3]);
+  assert.ok(Math.abs(strip.fill - 1 / 3) < 1e-9);
   const { ids, text } = draw(view);
-  assert.ok(ids.includes("tasks-run-strip") && ids.includes("tasks-pause"));
-  assert.ok(!ids.includes("tasks-end-run") && !ids.includes("tasks-close-run"), "End run is not a strip button");
-  assert.match(text, /r7/);
-  assert.match(text, /Running/);
-  assert.ok(!text.includes(PAUSED_NOTE));
+  assert.ok(ids.includes("tasks-run-strip") && ids.includes("tasks-pause") && ids.includes("tasks-run-more"));
+  assert.ok(!ids.includes("tasks-end-run") && !ids.includes("tasks-close-run") && !ids.includes("tasks-run-menu"));
+  assert.match(text, /Running · 1 of 3 landed/);
+  assert.ok(!/"r7"/.test(text), "no run id in the bar");
 });
 
-test("paused: amber dot, Paused, solid Resume, the note under the strip", async () => {
+test("the bar is the last thing in the pane, below the list", () => {
+  const view = pane({ run: RUN, run_end: { can_close: false, leaves: LEAVES } });
+  const { ids } = draw(view);
+  assert.ok(ids.indexOf("tasks-run-strip") > ids.indexOf("tasks-card") && ids.indexOf("tasks-run-strip") > ids.lastIndexOf("tasks-search"));
+});
+
+test("the ⋯ menu offers End run… and it opens the confirm", () => {
+  const view = pane({ run: RUN, run_end: { can_close: false, leaves: LEAVES } });
+  view.barMenu = true;
+  assert.ok(draw(view).ids.includes("tasks-run-menu-end"));
+  view.beginEndRun("end");
+  assert.equal(view.barMenu, false);
+  assert.ok(draw(view).text.includes("End run r7? 1 task isn't finished:"));
+});
+
+test("paused: amber dot, 'Paused · 1 of 3 landed', solid Resume; no note", async () => {
   const calls = [];
-  const view = pane({ run: RUN, paused: true, run_end: { can_close: false, leaves: LEAVES } }, calls);
+  const view = pane({ run: RUN, paused: true, tasks: [DONE("SHP-1"), T("SHP-4"), T("SHP-5")], run_end: { can_close: false, leaves: LEAVES } }, calls);
   const strip = runStrip(view.state);
-  assert.deepEqual([strip.kind, strip.word, strip.tone, strip.action], ["paused", "Paused", "amber", "resume"]);
+  assert.deepEqual([strip.kind, strip.word, strip.tone, strip.action], ["paused", "Paused · 1 of 3 landed", "amber", "resume"]);
   const { text } = draw(view);
   assert.match(text, /Resume/);
-  assert.ok(text.includes("Paused. No new tasks start and nothing merges. Agents already working keep going."));
+  assert.ok(!text.includes("Agents already working keep going."));
   await view.togglePause();
   assert.deepEqual(calls, [{ kind: "run.resume" }]);
 });
@@ -95,24 +112,34 @@ test("paused: amber dot, Paused, solid Resume, the note under the strip", async 
 test("the header has no Pause button and no Paused badge", () => {
   const view = pane({ run: RUN, paused: true });
   const { text } = draw(view);
-  assert.equal((text.match(/"Paused"/g) ?? []).length, 1, "the state word only, no header badge");
+  assert.equal((text.match(/Paused/g) ?? []).length, 1, "the bar's sentence only, no header badge");
 });
 
-test("all landed: green dot, Ready for you, Close run when can_close, End run… only with leaves", () => {
-  let strip = runStrip(pane({ run: RUN, run_end: { can_close: true, leaves: [] } }).state);
-  assert.deepEqual([strip.kind, strip.word, strip.tone, strip.action, strip.canEnd], ["landed", "Ready for you", "green", "close", false]);
-  strip = runStrip(
-    pane({ run: RUN, integration_pr: { base: "main", branch: "integration/r7", landed: 2 }, run_end: { can_close: false, leaves: LEAVES } }).state,
-  );
-  assert.deepEqual([strip.kind, strip.action, strip.canEnd], ["landed", null, true], "an integration PR set: no Close, End for what is left");
+test("all landed: green, 'All 3 landed', Review PR with the pull request's address; Close run in the menu", () => {
+  const pr = { base: "main", branch: "integration/r7", landed: 3, url: "https://example.test/pull/9" };
+  let strip = runStrip(pane({ run: RUN, integration_pr: pr, run_end: { can_close: true, leaves: [] } }).state);
+  assert.deepEqual([strip.kind, strip.word, strip.tone, strip.action, strip.canEnd, strip.canClose, strip.url, strip.fill], ["landed", "All 3 landed", "green", "review", false, true, pr.url, 1]);
+  strip = runStrip(pane({ run: RUN, run_end: { can_close: true, leaves: [] } }).state);
+  assert.deepEqual([strip.action, strip.canClose], ["close", false], "no pull request: Close run is the button");
+  strip = runStrip(pane({ run: RUN, integration_pr: { ...pr, url: undefined }, run_end: { can_close: false, leaves: LEAVES } }).state);
+  assert.deepEqual([strip.action, strip.url, strip.canEnd], ["review", null, true]);
 });
 
-test("finished: dim dot, Finished, no Pause, End or Close; Start new run", () => {
-  const view = pane({ run: RUN, finished: true, run_end: { can_close: true, leaves: LEAVES } });
+test("Review PR is drawn as the primary button", () => {
+  const pr = { base: "main", branch: "integration/r7", landed: 1, url: "https://example.test/pull/9" };
+  const view = pane({ run: RUN, tasks: [DONE("SHP-1")], integration_pr: pr });
+  const nodes = (record(true), walk(view.render()));
+  record(false);
+  assert.ok(nodes.some((n) => n.idv === "tasks-review-pr"));
+  assert.match(JSON.stringify(nodes), /Review PR/);
+});
+
+test("finished: grey, 'Earlier run · 2 landed', full line, Start fresh; no Pause, End or Close", () => {
+  const view = pane({ run: RUN, finished: true, tasks: [DONE("SHP-1"), DONE("SHP-2")], run_end: { can_close: true, leaves: LEAVES } });
   const strip = runStrip(view.state);
-  assert.deepEqual([strip.kind, strip.word, strip.tone, strip.action, strip.canEnd], ["finished", "Finished", "dim", "start", false]);
+  assert.deepEqual([strip.kind, strip.word, strip.tone, strip.action, strip.canEnd, strip.fill], ["finished", "Earlier run · 2 landed", "dim", "start", false, 1]);
   const { ids } = draw(view);
-  assert.ok(!ids.includes("tasks-pause") && !ids.includes("tasks-close-run"));
+  assert.ok(!ids.includes("tasks-pause") && !ids.includes("tasks-close-run") && !ids.includes("tasks-run-more"));
   assert.ok(ids.includes("tasks-start-new-run"));
 });
 
@@ -122,24 +149,17 @@ test("an old service with no run_end: no End and no Close", () => {
   assert.deepEqual(tasksMenu({ menu: "group", items: [], group: false, end: strip.canEnd }), []);
 });
 
-test("no run: no strip, no Pause, no search or chips; a left-aligned block with Start run", async () => {
+test("no run: no bar, no Pause, no search or chips, and no Start run: the first message or task opens the run", () => {
   const calls = [];
   const view = pane({ run: null }, calls);
   assert.equal(runStrip(view.state), null);
-  let { ids, text } = draw(view);
+  const { ids, text } = draw(view);
   assert.ok(!ids.includes("tasks-run-strip") && !ids.includes("tasks-pause"));
   assert.ok(!text.includes("Filter tasks"), "no search box");
-  assert.ok(text.includes("No run yet"));
-  assert.ok(text.includes("A run is one batch of work. Start one and shprd begins on your tasks."));
-  assert.ok(ids.includes("tasks-start-run"));
-  // Pressing it swaps in place to the confirm; a double press sends one run.start.
-  view.startProposal = "r99";
-  ({ text, ids } = draw(view));
-  assert.ok(text.includes("Start a new run?") && text.includes("integration/r99"));
-  assert.ok(text.includes("Your release branch changes only when you approve the final pull request."));
-  assert.ok(ids.includes("tasks-start-run-go") && ids.includes("tasks-start-run-cancel"));
-  await Promise.all([view.startRun(), view.startRun()]);
-  assert.deepEqual(calls, [{ kind: "run.start", run_id: "r99" }]);
+  assert.ok(!ids.includes("tasks-run-bar"), "a fresh space has no bar");
+  assert.ok(text.includes("No tasks yet. Tell the coordinator what you want built."));
+  assert.ok(!ids.includes("tasks-start-run") && !ids.includes("tasks-start-run-go"));
+  assert.deepEqual(calls, []);
 });
 
 test("Close run confirm sits under the strip and sends run.close; Cancel closes it", async () => {

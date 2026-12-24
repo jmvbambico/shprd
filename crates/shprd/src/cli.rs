@@ -331,10 +331,12 @@ pub enum WebCommand {
     /// Put the web app on a tunnel, so a phone or another machine can reach it.
     ///
     /// The tunnel runs as a child of the running `shprd serve` and ends with it,
-    /// so this asks the service to start it. A provider on the public internet
-    /// (everything but `tailscale`) refuses to start unless a login password is
-    /// set — `shprd web password set` — and there is no flag around that. The
-    /// providers are your own programs from `PATH`; nothing is downloaded.
+    /// so this asks the service to start it. The default, `local`, puts the web
+    /// app on this machine's local network address and needs nothing installed.
+    /// Every provider but `tailscale` refuses to start unless a login password
+    /// is set — `shprd web password set` — and there is no flag around that.
+    /// The other providers are your own programs from `PATH`; nothing is
+    /// downloaded.
     Up(UpArgs),
     /// Stop the tunnel.
     Down,
@@ -345,10 +347,10 @@ pub enum WebCommand {
 /// Arguments for `shprd web up`.
 #[derive(Debug, Args)]
 pub struct UpArgs {
-    /// Which provider: `tailscale`, `cloudflared`, `cloudflared-named`, `ngrok`
-    /// or `tunnl`. Without it, the `web.tunnel` setting decides (`tailscale`
-    /// unless you changed it).
-    #[arg(long, value_name = "PROVIDER", value_parser = ["tailscale", "cloudflared", "cloudflared-named", "ngrok", "tunnl"])]
+    /// Which provider: `local`, `cloudflared`, `ngrok`, `tailscale` or `tunnl`.
+    /// Without it, the `web.tunnel` setting decides (`local` unless you changed
+    /// it).
+    #[arg(long, value_name = "PROVIDER", value_parser = ["local", "cloudflared", "ngrok", "tailscale", "tunnl"])]
     pub tunnel: Option<String>,
     /// tunnl.gg only: keep the same address between runs (it is tied to your SSH
     /// key). Without it the `web.stable` setting decides.
@@ -891,7 +893,7 @@ pub struct ProposeArgs {
 pub enum TaskCommand {
     /// Add a task to the run plan.
     Add(TaskAddArgs),
-    /// Start a queued task: release it so `shprd tick` begins it.
+    /// Start a queued task: release it so the service begins it now.
     Start(TaskStartArgs),
     /// Hand the attempt in: what it did, and the checks it ran.
     ///

@@ -109,6 +109,7 @@ export default class Tasks extends View {
     this.clearing = null;
     // "close" or "end" while the person's confirm to end the run is open.
     this.endingRun = null;
+    this.barMenu = false;
     this.endBusy = false;
     this.startProposal = null;
     this.startBusy = false;
@@ -677,72 +678,108 @@ export default class Tasks extends View {
       );
   }
 
-  /** The no-run block: what a run is and a Start run that swaps in place to its confirm. */
+  /**
+   * The no-run words: a fresh space has no bar and no run yet. There is no Start
+   * run here: the first message to the coordinator, or the first task, opens one.
+   */
   startBlock(t) {
-    if (this.startProposal !== null) return [this.startConfirm(t)];
-    return [
-      v_flex()
-        .px(12)
-        .py(10)
-        .gap(6)
-        .items_start()
-        .child(div().text_size(TEXT.body).text_color(t.foreground).child(RUN_WORDS.noneLead))
-        .child(div().text_size(TEXT.label).text_color(t.muted).child(RUN_WORDS.noneText))
-        .child(
-          h_flex().child(
-            this.button(t, "start-run", "Start run", true, () => {
-              this.startProposal = `r${Math.floor(Date.now() / 1000)}`;
-              this.cx.notify();
-            }),
-          ),
-        ),
-    ];
+    return [note(t, RUN_WORDS.noTasks)];
   }
 
   /**
-   * The run strip: a 28 px row (status dot, run id, state word, one button), the
-   * paused note, and the confirms (Close run, End run, Start new run) inline
-   * under it. Nothing with no run.
+   * The run status bar, pinned to the bottom of the pane: a 2 px progress line
+   * (tasks landed of total, in the state's colour), then a 40 px row with the
+   * state dot, one plain sentence and one button, and a small ⋯ menu for End run
+   * and Close run. The confirms (Close run, End run, Start fresh) sit inline
+   * above it. Nothing with no run: a fresh space has no bar.
    */
   runStrip(t, colors) {
     const strip = runStrip(this.state);
     if (strip === null) return [];
-    const dot = { sky: colors.sky, amber: colors.amber, green: colors.green, dim: t.dim }[strip.tone];
+    const tone = { sky: colors.sky, amber: colors.amber, green: colors.green, dim: t.dim }[strip.tone];
+    const glyph = (mark) => `${mark}  `;
     const button =
       strip.action === "pause"
-        ? this.button(t, "pause", this.pausing ? "Pausing…" : "Pause", false, () => void this.togglePause())
+        ? this.button(t, "pause", this.pausing ? "Pausing…" : `${glyph("❚❚")}Pause`, false, () => void this.togglePause())
         : strip.action === "resume"
-          ? this.button(t, "pause", this.pausing ? "Resuming…" : "Resume", true, () => void this.togglePause())
-          : strip.action === "close"
-            ? this.button(t, "close-run", "Close run", false, () => this.beginEndRun("close"))
-            : strip.action === "start"
-              ? this.button(t, "start-new-run", "Start new run", true, () => {
-                  this.startProposal = `r${Math.floor(Date.now() / 1000)}`;
-                  this.cx.notify();
-                })
-              : null;
+          ? this.button(t, "pause", this.pausing ? "Resuming…" : `${glyph("▶")}Resume`, true, () => void this.togglePause())
+          : strip.action === "review"
+            ? this.button(t, "review-pr", "Review PR", true, () => strip.url !== null && this.cx.open_url(strip.url))
+            : strip.action === "close"
+              ? this.button(t, "close-run", "Close run", true, () => this.beginEndRun("close"))
+              : strip.action === "start"
+                ? this.button(t, "start-new-run", "Start fresh", false, () => {
+                    this.startProposal = `r${Math.floor(Date.now() / 1000)}`;
+                    this.cx.notify();
+                  })
+                : null;
+    const more = strip.canEnd || strip.canClose;
+    // The progress line is `total` equal segments, `landed` of them coloured: the
+    // pane has no fractional width, and this is exact.
+    const cells = Math.min(strip.total, 200);
+    const done = Math.round(strip.fill * cells);
+    const line = h_flex().h(2).flex_none().w_full().bg(t.border).children(
+      cells === 0
+        ? []
+        : Array.from({ length: cells }, (_unused, i) => div().flex_1().h(2).bg(i < done ? tone : t.border)),
+    );
     const row = h_flex()
       .id("tasks-run-strip")
-      .h(28)
+      .h(40)
       .flex_none()
-      .px(12)
-      .gap(6)
+      .pl(14)
+      .pr(10)
+      .gap(8)
       .items_center()
-      .border_b(1)
-      .border_color(t.border)
-      .child(div().w(8).h(8).flex_none().rounded(4).bg(dot))
-      .child(div().text_size(TEXT.label).text_color(t.foreground).child(strip.id))
-      .child(div().text_size(TEXT.label).text_color(t.muted).child(strip.word))
+      .child(div().w(8).h(8).flex_none().rounded(4).bg(tone))
+      .child(div().text_size(TEXT.label).font_medium().text_color(t.foreground).child(strip.word))
       .child(div().flex_1())
-      .when(button !== null, (el) => el.child(button));
-    const closing = this.endingRun === "close" && strip.action === "close";
+      .when(button !== null, (el) => el.child(button))
+      .when(more, (el) => el.child(this.icon("run-more", "⋯", t, () => ((this.barMenu = !this.barMenu), this.cx.notify()))));
+    const closing = this.endingRun === "close" && (strip.action === "close" || strip.canClose);
     const ending = this.endingRun === "end" && strip.canEnd;
+    const menu =
+      this.barMenu === true && more
+        ? [
+            v_flex()
+              .id("tasks-run-menu")
+              .flex_none()
+              .self_end()
+              .mr(10)
+              .mb(6)
+              .p(4)
+              .rounded(RADIUS.control)
+              .border_1()
+              .border_color(t.border)
+              .bg(t.background)
+              .children([
+                ...(strip.canClose ? [this.menuRow(t, "run-menu-close", "Close run…", () => this.beginEndRun("close"))] : []),
+                ...(strip.canEnd ? [this.menuRow(t, "run-menu-end", "End run…", () => this.beginEndRun("end"))] : []),
+              ]),
+          ]
+        : [];
     return [
-      row,
-      ...(strip.note ? [note(t, strip.note)] : []),
       ...(closing || ending ? [this.endRunForm(t, colors, strip)] : []),
       ...(strip.action === "start" && this.startProposal !== null ? [this.startConfirm(t)] : []),
+      ...menu,
+      v_flex().id("tasks-run-bar").flex_none().border_t(1).border_color(t.border).child(line).child(row),
     ];
+  }
+
+  /** One row of the bar's ⋯ menu. */
+  menuRow(t, id, label, onClick) {
+    return h_flex()
+      .id(`tasks-${id}`)
+      .h(28)
+      .px(10)
+      .items_center()
+      .rounded(RADIUS.control)
+      .cursor_pointer()
+      .text_size(TEXT.label)
+      .text_color(t.foreground)
+      .hover((style) => style.bg(t.hover))
+      .child(label)
+      .on_click(onClick);
   }
 
   /**
@@ -830,6 +867,7 @@ export default class Tasks extends View {
 
   /** Opens the confirm to close the run (`close`) or end it keeping branches (`end`). */
   beginEndRun(mode) {
+    this.barMenu = false;
     this.endingRun = mode;
     this.cx.notify();
   }
@@ -1145,9 +1183,9 @@ export default class Tasks extends View {
     const noRun = this.state !== null && this.state !== undefined && this.state.run === null;
     return card(t, [
       cardHeader(t, head, null, { height: SPACE.paneHeader }),
-      ...strip,
       ...(noRun ? [] : [this.search(t, query), this.filterRow(t, chips, filter)]),
       body,
+      ...strip,
     ])
       .id("tasks-card")
       .track_focus(this.handle)
@@ -1180,8 +1218,8 @@ export default class Tasks extends View {
           : rows.map((row) => (row.kind === "phase" ? this.phase(t, row) : this.node(t, colors, row)));
     return card(t, [
       cardHeader(t, head, null, { height: SPACE.paneHeader }),
-      ...strip,
       v_flex().flex_1().min_h(0).px(8).py(6).gap(1).overflow_y_scrollbar().mode("always").children(body),
+      ...strip,
     ])
       .id("tasks-card")
       .track_focus(this.handle)

@@ -151,7 +151,7 @@ The web app shows the same board, chat and Accept from anywhere, behind the
 login password (step 6):
 
 ```
-shprd web up                # tailscale by default; or --tunnel cloudflared|ngrok|tunnl
+shprd web up                # this machine's local network IP by default; or --tunnel cloudflared|ngrok|tailscale|tunnl
 shprd web status --show-url
 shprd web down
 ```

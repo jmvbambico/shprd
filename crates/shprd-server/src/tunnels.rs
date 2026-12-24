@@ -72,6 +72,7 @@ fn dto(
             .map(|provider| TunnelProviderDto {
                 id: provider.word().to_owned(),
                 public_internet: provider.public_internet(),
+                needs_password: provider.needs_password(),
             })
             .collect(),
         tailnet_user,
@@ -127,7 +128,7 @@ pub(crate) async fn start(
     let from_token = matches!(door, Door::Token);
     // With no password set the manager refuses a public tunnel in its own words,
     // so the proof is asked only when there is a second factor to check.
-    if from_token && provider.public_internet() && state.remote.password().is_set_closed() {
+    if from_token && provider.needs_password() && state.remote.password().is_set_closed() {
         crate::remote::require_person(&state, &headers).await?;
     }
     let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, state.port));
@@ -165,8 +166,6 @@ pub(crate) async fn start(
 struct Resume {
     provider: String,
     stable: bool,
-    cloudflared_name: String,
-    cloudflared_host: String,
 }
 
 impl Resume {
@@ -182,8 +181,6 @@ impl Resume {
         let this = Self {
             provider: provider.word().to_owned(),
             stable: options.stable,
-            cloudflared_name: options.cloudflared_name.clone(),
-            cloudflared_host: options.cloudflared_host.clone(),
         };
         // Private and whole: a reader never sees half a file, and the file says
         // which provider this machine opens to the internet (NS32).
@@ -263,11 +260,7 @@ pub(crate) async fn resume(state: &AppState) {
         Resume::forget(&state.state_dir);
         return;
     };
-    let options = shprd_remote::tunnel::Options {
-        stable: was.stable,
-        cloudflared_name: was.cloudflared_name,
-        cloudflared_host: was.cloudflared_host,
-    };
+    let options = shprd_remote::tunnel::Options { stable: was.stable };
     let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, state.port));
     for attempt in 1..=RESUME_TRIES {
         match state

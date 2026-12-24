@@ -101,6 +101,14 @@ fn add_task(root: &Path, id: &str, scope: &str) {
     );
 }
 
+/// A worktree path that does not exist, private to this test's repo. The tests
+/// that record an attempt need a path, not a folder: a fixed `/tmp/wt` would be
+/// a real folder on a machine that has one, and the hand-in checks would then
+/// read it instead of the fixture.
+fn unmade_worktree(root: &Path) -> String {
+    root.join("unmade-worktree").display().to_string()
+}
+
 /// Spawns an attempt for `id`.
 fn spawn(root: &Path, id: &str) {
     ok(
@@ -116,7 +124,7 @@ fn spawn(root: &Path, id: &str) {
             "--agent",
             "w1",
             "--worktree",
-            "/tmp/wt",
+            unmade_worktree(root).as_str(),
             "--branch",
             "feature/x",
         ],
@@ -174,7 +182,7 @@ fn happy_path_reaches_integrated() {
             "--agent",
             "w1/claude-opus-5-5",
             "--worktree",
-            "/tmp/wt",
+            unmade_worktree(root).as_str(),
             "--branch",
             "feature/x",
             "--json",
@@ -433,7 +441,8 @@ fn overlapping_scopes_start_side_by_side_and_add_warns() {
             "--agent",
             "w2",
             "--worktree",
-            "/tmp/wt2",
+            // A second path, so the two side-by-side tasks do not share a folder.
+            format!("{}2", unmade_worktree(root)).as_str(),
             "--branch",
             "feature/y",
         ],
@@ -718,7 +727,7 @@ fn a_scripted_run_writes_the_document_and_the_views() {
             "--agent",
             "w1",
             "--worktree",
-            "/tmp/wt",
+            unmade_worktree(root).as_str(),
             "--branch",
             "feature/x",
         ],
@@ -1282,7 +1291,7 @@ fn integrated_task(root: &Path, branch: &str) {
             "--agent",
             "w1",
             "--worktree",
-            "/tmp/wt",
+            unmade_worktree(root).as_str(),
             "--branch",
             branch,
         ],
@@ -1787,8 +1796,8 @@ fn abandoning_refuses_without_a_terminal_and_logs_nothing() {
     let message = String::from_utf8_lossy(&output.stderr).to_string();
     assert!(message.contains("stdin is not a terminal"), "{message}");
     assert!(
-        message.contains("shprd run finish --abandon"),
-        "the refusal names the command to run: {message}"
+        message.contains("--as orchestrator"),
+        "the refusal names what the agent does next: {message}"
     );
     assert_eq!(last_event(root), before, "nothing was logged");
     assert!(!state(root)["finished"].as_bool().unwrap_or(false));
@@ -2037,6 +2046,7 @@ fn a_human_re_admits_a_dry_agent_and_the_run_may_use_it_again() {
     mark_dry(root, "w1");
 
     // The dry mark holds the run back, and the status says how to lift it.
+    let worktree = unmade_worktree(root);
     let spawn = [
         "agent",
         "spawn",
@@ -2048,7 +2058,7 @@ fn a_human_re_admits_a_dry_agent_and_the_run_may_use_it_again() {
         "--agent",
         "w1",
         "--worktree",
-        "/tmp/wt",
+        worktree.as_str(),
         "--branch",
         "feature/x",
     ];
@@ -2554,6 +2564,20 @@ fn every_human_verb_reads_the_actor_the_same_way() {
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         assert_eq!(output.status.code(), Some(2), "{verb}: {stderr}");
         assert!(stderr.contains("only a human"), "{verb}: {stderr}");
+        // SHP-15: a refusal names what the agent does next, never a command
+        // for the person to run.
+        for banned in [
+            "ask the maintainer",
+            "ask the person",
+            "the maintainer runs",
+            "own terminal",
+            "yourself in yours",
+        ] {
+            assert!(
+                !stderr.contains(banned),
+                "{verb}: the refusal hands the person a command ({banned:?}): {stderr}"
+            );
+        }
         assert_eq!(last_event(root), before, "{verb}: nothing was logged");
 
         // And the environment alone says the same thing.

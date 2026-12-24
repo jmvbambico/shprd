@@ -164,10 +164,13 @@ export function tunnelOff(extra: Partial<TunnelStatusDto> = {}): TunnelStatusDto
     starting: false,
     at: 0,
     password_set: true,
-    default_provider: "tailscale",
+    default_provider: "local",
     providers: [
-      { id: "tailscale", public_internet: false },
-      { id: "cloudflared", public_internet: true },
+      { id: "local", public_internet: false, needs_password: true },
+      { id: "cloudflared", public_internet: true, needs_password: true },
+      { id: "ngrok", public_internet: true, needs_password: true },
+      { id: "tailscale", public_internet: false, needs_password: false },
+      { id: "tunnl", public_internet: true, needs_password: true },
     ],
     ...extra,
   };

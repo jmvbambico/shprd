@@ -71,6 +71,10 @@ pub struct ChecksDetail {
     /// The checks that have not finished: running, queued, or cancelled with
     /// no other run to decide them. Sorted and de-duplicated.
     pub unfinished: Vec<String>,
+    /// The checks whose only runs were cancelled, with none running or
+    /// finished beside them: a job that never got a runner. A subset of
+    /// `unfinished`; the engine reruns these itself.
+    pub cancelled: Vec<String>,
     /// The forge says the pull request conflicts with its base (`CONFLICTING`,
     /// or a `DIRTY` merge state). A forge runs no pull request workflow for such
     /// a pull request, so it has no checks: the cause is the clash, not the CI.
@@ -276,6 +280,19 @@ pub trait Forge {
         Ok(None)
     }
 
+    /// Reruns the runs of pull request `number` whose checks were only ever
+    /// cancelled (a job no runner picked up), and returns the names of the
+    /// checks it asked the forge to rerun. A forge that cannot rerun does
+    /// nothing and returns none.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked or refuses the rerun.
+    fn rerun_cancelled(&self, number: u64) -> Result<Vec<String>, ForgeError> {
+        let _ = number;
+        Ok(Vec::new())
+    }
+
     /// Closes pull request `number` unmerged, leaving `comment` on it.
     ///
     /// A forge that cannot close one does nothing: the stale pull request is
@@ -474,6 +491,7 @@ impl GhForge {
                 let detail = ChecksDetail {
                     none_reported: rows.is_empty(),
                     unfinished,
+                    cancelled: Self::rollup_cancelled(rows),
                     conflicting,
                 };
                 (verdict, detail)
@@ -589,6 +607,31 @@ impl GhForge {
         (verdict, names, unfinished)
     }
 
+    /// The names of the checks in a rollup whose every run was cancelled (or
+    /// stale), with no run in flight and none finished: a job no runner picked
+    /// up. Sorted and de-duplicated.
+    fn rollup_cancelled(rows: &[Value]) -> Vec<String> {
+        // Per check: (saw a cancelled run, saw any other run).
+        let mut seen: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+        for row in rows {
+            let text = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
+            if !text("state").is_empty() {
+                continue;
+            }
+            let entry = seen.entry(text("name").to_string()).or_default();
+            let cancelled = text("status") == "COMPLETED" && text("conclusion") == "CANCELLED";
+            if cancelled {
+                entry.0 = true;
+            } else {
+                entry.1 = true;
+            }
+        }
+        seen.into_iter()
+            .filter(|(name, (cancelled, other))| *cancelled && !*other && !name.is_empty())
+            .map(|(name, _)| name)
+            .collect()
+    }
+
     /// `gh pr checks <n>`, read as a verdict plus the names of failed checks.
     ///
     /// `gh` exits nonzero when checks are pending (8) or failing (1), but
@@ -632,9 +675,22 @@ impl GhForge {
         );
         unfinished.sort();
         unfinished.dedup();
+        // Cancelled with nothing else of that name running or finished: a rerun
+        // already in flight (a pending or queued row) is not a runner shortage.
+        let mut cancelled: Vec<String> = Self::rows_in_state(&stdout, &["cancel", "cancelled"])
+            .filter(|name| unfinished.iter().any(|other| other == name))
+            .filter(|name| {
+                !Self::rows_in_state(&stdout, &["pending", "queued", "in_progress", "waiting"])
+                    .any(|other| other == *name)
+            })
+            .map(str::to_string)
+            .collect();
+        cancelled.sort();
+        cancelled.dedup();
         let detail = ChecksDetail {
             none_reported,
             unfinished,
+            cancelled,
             conflicting: false,
         };
         let verdict = match output.status.code() {
@@ -1028,6 +1084,66 @@ impl Forge for GhForge {
 
     fn failure_link(&self, number: u64, check: &str) -> Result<Option<String>, ForgeError> {
         self.check_link(number, check)
+    }
+
+    fn rerun_cancelled(&self, number: u64) -> Result<Vec<String>, ForgeError> {
+        let args = vec![
+            "pr".to_string(),
+            "checks".to_string(),
+            number.to_string(),
+            "--json".to_string(),
+            "name,state,link".to_string(),
+        ];
+        let text = self.run(&args)?;
+        let value: Value = self.parse(&text, "pr checks")?;
+        let rows = value.as_array().cloned().unwrap_or_default();
+        let state = |row: &Value| {
+            row.get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        };
+        let name = |row: &Value| {
+            row.get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        // Only a check with no other run beside the cancelled one: a cancel
+        // that a newer run replaced is the forge's own supersede, not a stall.
+        let mut names: Vec<(String, String)> = Vec::new();
+        for row in &rows {
+            if !state(row).starts_with("cancel") {
+                continue;
+            }
+            let check = name(row);
+            if rows
+                .iter()
+                .any(|other| name(other) == check && !state(other).starts_with("cancel"))
+            {
+                continue;
+            }
+            if let Some(run) = row
+                .get("link")
+                .and_then(Value::as_str)
+                .and_then(Self::run_id_from_link)
+            {
+                names.push((run, check));
+            }
+        }
+        names.sort();
+        names.dedup();
+        let mut reran: Vec<String> = Vec::new();
+        let mut done: BTreeSet<String> = BTreeSet::new();
+        for (run, check) in names {
+            if done.insert(run.clone()) {
+                self.run(&["run".to_string(), "rerun".to_string(), run])?;
+            }
+            reran.push(check);
+        }
+        reran.sort();
+        reran.dedup();
+        Ok(reran)
     }
 
     fn close(&self, number: u64, comment: &str) -> Result<(), ForgeError> {
@@ -1491,6 +1607,17 @@ impl Forge for FakeForge {
             .unwrap_or_default())
     }
 
+    fn rerun_cancelled(&self, number: u64) -> Result<Vec<String>, ForgeError> {
+        self.record(format!("rerun_cancelled {number}"));
+        Ok(self
+            .state
+            .borrow()
+            .statuses
+            .get(&number)
+            .map(|status| status.checks_detail.cancelled.clone())
+            .unwrap_or_default())
+    }
+
     fn failure_link(&self, number: u64, check: &str) -> Result<Option<String>, ForgeError> {
         self.record(format!("failure_link {number} {check}"));
         // The fake's run link is derived from the pull request and the check.
@@ -1810,6 +1937,40 @@ mod tests {
         let (verdict, _, unfinished) = GhForge::rollup_full(&[]);
         assert_eq!(verdict, None);
         assert!(unfinished.is_empty());
+    }
+
+    #[test]
+    fn only_a_check_with_nothing_but_cancelled_runs_counts_as_cancelled() {
+        let run = |name: &str, status: &str, conclusion: &str| {
+            serde_json::json!({
+                "workflowName": "ci", "name": name, "status": status,
+                "conclusion": conclusion, "completedAt": "2099-01-01T00:00:00Z",
+            })
+        };
+        let cancelled = GhForge::rollup_cancelled(&[
+            run("lint", "COMPLETED", "CANCELLED"),
+            // Superseded by a passing run: not a stall.
+            run("test", "COMPLETED", "CANCELLED"),
+            run("test", "COMPLETED", "SUCCESS"),
+            // A rerun already in flight.
+            run("build", "COMPLETED", "CANCELLED"),
+            run("build", "QUEUED", ""),
+            // A real failure is not a cancel.
+            run("fmt", "COMPLETED", "FAILURE"),
+        ]);
+        assert_eq!(cancelled, ["lint"]);
+        // STALE is the forge's own supersede, not a runner shortage.
+        assert!(GhForge::rollup_cancelled(&[run("lint", "COMPLETED", "STALE")]).is_empty());
+    }
+
+    #[test]
+    fn checks_text_with_a_rerun_in_flight_is_not_cancelled() {
+        let script = Script::new("1");
+        script.write(
+            "checks.txt",
+            "test\tcancel\t1m\thttps://x/1\ntest\tpending\t0\thttps://x/2\n",
+        );
+        assert!(status_of(&script).checks_detail.cancelled.is_empty());
     }
 
     #[test]

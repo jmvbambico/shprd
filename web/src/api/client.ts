@@ -512,6 +512,14 @@ export class ApiClient {
     await this.#request<void>("POST", "/api/coordinator/restart", { body: {} });
   }
 
+  /** `POST /api/release-flow`: confirm or dismiss the release flow read from the repository's docs. */
+  answerReleaseFlow(
+    answer: "confirm" | "dismiss",
+    options: { inlineReauth?: boolean } = {},
+  ): Promise<SettingsWriteDto> {
+    return this.#write<SettingsWriteDto>("/api/release-flow", { answer }, options.inlineReauth);
+  }
+
   /** `PUT /api/settings`: write one settings key. */
   putSetting(body: SettingsPutDto): Promise<SettingsWriteDto> {
     return this.#request<SettingsWriteDto>("PUT", "/api/settings", { body });

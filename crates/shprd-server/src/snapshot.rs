@@ -80,6 +80,7 @@ pub fn snapshot(state: &RunState, now_ms: u64) -> SnapshotDto {
         paused: state.paused,
         run_end: run_end(state),
         integration_pr: integration_pr(state),
+        release_flow: None,
         spaces: Vec::new(),
         live_agents: Vec::new(),
         role_titles: Default::default(),
@@ -397,6 +398,46 @@ pub(crate) struct LandWaits {
     pub hold: Option<(String, String)>,
 }
 
+/// The config a tick reads, for a board that must agree with the engine.
+pub(crate) fn board_config(
+    repo: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> shprd_core::config::Config {
+    let global = home.map(|home| home.join(".config").join("shprd").join("config.toml"));
+    let repo_file = repo.join(".shprd").join("config.toml");
+    let base = shprd_core::config::load(global.as_deref(), Some(&repo_file))
+        .unwrap_or_else(|_| shprd_core::config::from_layers(&[]));
+    match home {
+        Some(home) => crate::tick::pass_config(home, repo, &base).0,
+        None => base,
+    }
+}
+
+/// Reads a failed task the engine will send back by itself as Queued ("Going
+/// back: waiting for a free slot"): nothing is left for a person to decide, so
+/// it is not Needs you and raises nothing in For you.
+pub(crate) fn apply_going_back(
+    snapshot: &mut SnapshotDto,
+    state: &RunState,
+    config: &shprd_core::config::Config,
+) {
+    for task in &mut snapshot.tasks {
+        if task.derived.status != DerivedStatusDto::NeedsYou {
+            continue;
+        }
+        let Some(found) = state.tasks.get(&task.id) else {
+            continue;
+        };
+        if shprd_core::tick::going_back(state, found, config.review.rounds, config.review.must_fix)
+        {
+            task.derived.status = DerivedStatusDto::Queued;
+            task.derived.need = None;
+            task.derived.reason = Some(shprd_views::derived::GOING_BACK.to_string());
+            task.derived.for_you = false;
+        }
+    }
+}
+
 /// Sorts the tasks at the land gate into the engine's and the person's.
 ///
 /// It reads what a tick reads (the settings, then the repository's config; a
@@ -412,14 +453,7 @@ pub(crate) fn land_waits(
     if state.run.is_none() {
         return Default::default();
     }
-    let global = home.map(|home| home.join(".config").join("shprd").join("config.toml"));
-    let repo_file = repo.join(".shprd").join("config.toml");
-    let base = shprd_core::config::load(global.as_deref(), Some(&repo_file))
-        .unwrap_or_else(|_| shprd_core::config::from_layers(&[]));
-    let config = match home {
-        Some(home) => crate::tick::pass_config(home, repo, &base).0,
-        None => base,
-    };
+    let config = board_config(repo, home);
     // The facts the last tick pass planned from: the same `local`, protected
     // list and branch tips, so the board cannot disagree with the land step.
     let facts = last_facts(state).unwrap_or_else(|| {
@@ -1705,6 +1739,80 @@ mod tests {
         let run_wide = snapshot(&state, NOW);
         assert_eq!(run_wide.needs.len(), 1, "{:?}", run_wide.needs);
         assert!(run_wide.needs[0].task.is_none());
+    }
+
+    #[test]
+    fn a_failed_review_waiting_for_a_slot_reads_going_back_not_needs_you() {
+        use shprd_core::event::{Finding, Severity};
+        // A handed-in attempt whose review failed, one round of the allowance used.
+        let mut events = task_events();
+        events.extend(
+            [
+                (
+                    3,
+                    EventKind::Spawned {
+                        task: "T1".to_string(),
+                        attempt: 1,
+                        agent: "claude".to_string(),
+                        model: None,
+                        worktree: "/wt".to_string(),
+                        branch: "b".to_string(),
+                    },
+                ),
+                (
+                    4,
+                    EventKind::Reported {
+                        task: "T1".to_string(),
+                        attempt: 1,
+                        status: shprd_core::event::ReportStatus::Completed,
+                        summary: "done".to_string(),
+                        tests: Vec::new(),
+                        checks: Vec::new(),
+                        changed_paths: Vec::new(),
+                        commit: Some("abc1234".to_string()),
+                        skills_used: Vec::new(),
+                        proofs: Vec::new(),
+                    },
+                ),
+                (
+                    5,
+                    EventKind::GateFailed {
+                        task: "T1".to_string(),
+                        attempt: 1,
+                        gate: shprd_core::gate::REVIEW_GATE.to_string(),
+                        findings: vec![Finding {
+                            severity: Severity::Major,
+                            title: "shprd test finding".to_string(),
+                            location: None,
+                            detail: String::new(),
+                        }],
+                        source: None,
+                    },
+                ),
+            ]
+            .map(|(seq, kind)| Event {
+                seq,
+                at_ms: NOW,
+                actor: Actor::Engine,
+                kind,
+            }),
+        );
+        let state = RunState::fold(&events).expect("the fixture log folds");
+        assert_eq!(
+            state.tasks["T1"].status,
+            shprd_core::state::TaskStatus::Failed
+        );
+        let mut snap = snapshot(&state, NOW);
+        assert_eq!(snap.tasks[0].derived.status, DerivedStatusDto::NeedsYou);
+        let config = shprd_core::config::from_layers(&[]);
+        super::apply_going_back(&mut snap, &state, &config);
+        let derived = &snap.tasks[0].derived;
+        assert_eq!(derived.status, DerivedStatusDto::Queued);
+        assert_eq!(
+            derived.reason.as_deref(),
+            Some("Going back: waiting for a free slot")
+        );
+        assert!(!derived.for_you && derived.need.is_none());
     }
 
     #[test]

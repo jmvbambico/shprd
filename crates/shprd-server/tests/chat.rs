@@ -770,6 +770,88 @@ async fn sending_types_the_line_into_the_coordinators_pane() {
     );
 }
 
+/// How many `run_started` events a repository's log holds.
+fn runs_started(repo: &Path) -> usize {
+    std::fs::read_to_string(repo.join(".shprd").join("events.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains("\"run_started\""))
+        .count()
+}
+
+/// A service over a fresh repository with no run open.
+fn fresh_space(git: bool) -> Fixture {
+    let repo = tempfile::tempdir().expect("repo dir");
+    if git {
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(repo.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let home = tempfile::tempdir().expect("home dir");
+    write_settings(home.path(), "claude");
+    Fixture::prepared(repo, home)
+}
+
+fn chat_call(fixture: &Fixture) -> Call {
+    Call::post(
+        "/api/chat",
+        json!({"space": "coordinator", "text": "build me a thing"}),
+    )
+    .with_token(&fixture.token)
+    .with_write_header()
+}
+
+#[tokio::test]
+async fn the_first_message_to_the_coordinator_opens_the_run_by_itself() {
+    let fixture = fresh_space(false);
+    assert_eq!(runs_started(fixture.repo.path()), 0);
+    let reply = fixture.send(chat_call(&fixture)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(runs_started(fixture.repo.path()), 1, "a run opened");
+    assert_eq!(fixture.recorder.lines().len(), 1, "and the line was typed");
+    // A second message finds the run open and opens nothing more.
+    let again = fixture.send(chat_call(&fixture)).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(runs_started(fixture.repo.path()), 1);
+}
+
+#[tokio::test]
+async fn a_message_to_a_space_with_an_open_run_opens_no_other() {
+    let fixture = Fixture::new("claude");
+    assert_eq!(runs_started(fixture.repo.path()), 1);
+    let reply = fixture.send(chat_call(&fixture)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(
+        runs_started(fixture.repo.path()),
+        1,
+        "the earlier run stands"
+    );
+}
+
+#[tokio::test]
+async fn a_repository_that_cannot_hold_a_run_refuses_in_plain_words_and_posts_it() {
+    // A git repository with no commit has no branch to base a run on.
+    let fixture = fresh_space(true);
+    let reply = fixture.send(chat_call(&fixture)).await;
+    assert!(!reply.status.is_success(), "{}", reply.body);
+    let text = reply.body.to_string();
+    assert!(text.contains("no run can start yet"), "{text}");
+    assert!(!text.contains("shprd "), "no command in the reason: {text}");
+    assert_eq!(runs_started(fixture.repo.path()), 0);
+    assert!(fixture.recorder.lines().is_empty(), "nothing was typed");
+    let log = std::fs::read_to_string(fixture.repo.path().join(".shprd").join("events.jsonl"))
+        .expect("the log");
+    assert!(
+        log.contains("no run can start yet"),
+        "the reason is on the board as a notice: {log}"
+    );
+}
+
 #[tokio::test]
 async fn an_attachment_is_copied_into_the_agents_folder_and_named_by_path() {
     let fixture = Fixture::new("claude");

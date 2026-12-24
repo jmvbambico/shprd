@@ -1,4 +1,4 @@
-//! The providers that are one child process: cloudflared (quick and named),
+//! The providers that are one child process: cloudflared (quick),
 //! ngrok and tunnl.gg.
 //!
 //! They differ only in what they run and how the address is found, so one type
@@ -22,14 +22,6 @@ pub(crate) const READY_TIMEOUT: Duration = Duration::from_secs(45);
 pub(crate) enum Discovery {
     /// A line of the child's output carries it; the function finds it.
     Line(fn(&str) -> Option<String>),
-    /// The address is known up front (a named tunnel's hostname); a line says
-    /// the child is connected.
-    Ready {
-        /// The address, already built from the person's settings.
-        url: String,
-        /// Whether a line means the connection is up.
-        ready: fn(&str) -> bool,
-    },
     /// The ngrok agent's local API names it.
     NgrokApi {
         /// The API's base, e.g. `http://127.0.0.1:4040`.
@@ -52,8 +44,6 @@ pub(crate) struct Plan {
     pub discovery: Discovery,
     /// Whether tunnl's `stable@` form was asked for.
     pub stable: bool,
-    /// The named tunnel's name, for cloudflared-named.
-    pub name: String,
     /// How long to wait for an address.
     pub timeout: Duration,
 }
@@ -110,11 +100,6 @@ impl ChildTunnel {
                         Discovery::Line(find) => {
                             if let Some(url) = find(&line) {
                                 return Ok(url);
-                            }
-                        }
-                        Discovery::Ready { url, ready } => {
-                            if ready(&line) {
-                                return Ok(url.clone());
                             }
                         }
                         Discovery::NgrokApi { .. } => {}
@@ -284,7 +269,6 @@ mod tests {
             args: |_, port| vec![format!("http://127.0.0.1:{port}")],
             discovery: Discovery::Line(parse::cloudflared_quick),
             stable: false,
-            name: String::new(),
             timeout,
         }
     }
@@ -415,26 +399,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("the exit was not noticed");
-    }
-
-    #[tokio::test]
-    async fn named_tunnel_is_up_when_the_edge_connection_registers() {
-        let dir = tempfile::tempdir().unwrap();
-        let fake = script(
-            dir.path(),
-            "cloudflared",
-            "echo 'INF starting' >&2\necho 'INF Registered tunnel connection connIndex=0' >&2\nexec sleep 60",
-        );
-        let mut plan = cloudflared_plan(fake, Duration::from_secs(10));
-        plan.provider = Provider::CloudflaredNamed;
-        plan.discovery = Discovery::Ready {
-            url: "https://shprd.example.org".to_owned(),
-            ready: parse::cloudflared_registered,
-        };
-        let mut tunnel = ChildTunnel::new(plan);
-        let endpoint = tunnel.start(local()).await.unwrap();
-        assert_eq!(endpoint.host, "shprd.example.org");
-        tunnel.stop().await.unwrap();
     }
 
     #[tokio::test]
