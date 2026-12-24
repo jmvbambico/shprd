@@ -42,12 +42,14 @@ export function desktopKeyFile(userKeyPath = userKeyFile()) {
   return userKeyPath.replace(/[^/]*$/, "desktop.key");
 }
 
-/** The verbs that are the person's own decision, and so carry the user key. */
+/** The verbs that are the person's own decision, and so carry the user key and the desktop key. */
 export function needsUserKey(kind) {
   return (
     kind === "task.accept" ||
     kind === "task.override" ||
     kind === "run.start" ||
+    kind === "run.close" ||
+    kind === "run.end" ||
     kind === "run.approve_pr"
   );
 }
