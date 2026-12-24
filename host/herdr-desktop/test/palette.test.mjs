@@ -11,8 +11,8 @@ import { OVERLAYS, RUNS, SHARED } from "./stub-herdr.js";
 
 const STATE = JSON.parse(readFileSync(new URL("./fixtures/state.json", import.meta.url), "utf8"));
 
-test("the palette lists Accept task…, Open task… and New task…, and mod.json says the same", () => {
-  assert.deepEqual(PALETTE.map((e) => e.title), ["shprd: Accept task…", "shprd: Open task…", "shprd: New task…"]);
+test("the palette lists Review task…, Open task… and New task…, and mod.json says the same", () => {
+  assert.deepEqual(PALETTE.map((e) => e.title), ["shprd: Review task…", "shprd: Open task…", "shprd: New task…"]);
   const mod = JSON.parse(readFileSync(new URL("../mods/shprd-tabs/mod.json", import.meta.url), "utf8"));
   assert.deepEqual(mod.palette, PALETTE);
   assert.ok(PALETTE.every((e) => e.command.startsWith("shprd-tabs.")));

@@ -12,7 +12,6 @@ use std::time::{Duration, SystemTime};
 
 use shprd_agents::spec::TranscriptFormat;
 use shprd_agents::transcript::cwd_slug;
-use shprd_core::config::MergePolicy;
 use shprd_core::event::{Actor, Event, EventKind, Finding, ReportStatus, Severity};
 use shprd_core::gate::{REVIEW_GATE, findings_repeat};
 use shprd_core::log::{Clock, SystemClock};
@@ -975,7 +974,6 @@ impl Watcher {
             })
             .collect();
         let run = Run {
-            merge: tasks.merge,
             review_rounds: tasks.review_rounds,
             allowances: &allowances,
             must_fix: tasks.must_fix,
@@ -1140,9 +1138,6 @@ const REVIEW_START_GRACE_MS: u64 = 2 * 60_000;
 /// What the watch knows about the run when it decides which news to send.
 #[derive(Debug, Clone, Copy)]
 struct Run<'a> {
-    /// The run's merge policy, which the passed-review line states so the
-    /// notice and the tick agree about who lands the task.
-    merge: MergePolicy,
     /// The review rounds a task may spend (`tasks.review_rounds`); 0 is review off.
     review_rounds: u32,
     /// The allowance of a task a coordinator granted rounds to
@@ -1241,7 +1236,7 @@ fn review_requested_for(events: &[Event], task: &str, attempt: u32) -> bool {
 ///
 /// Which news wakes the coordinator is decided in one place,
 /// [`NewsEvent::reaches_coordinator`]: this only names the kind each log event
-/// is and asks that list. A passed review under `ask`, an escalation, a
+/// is and asks that list. An escalation, a
 /// hand-in whose review has not started after a grace, and a failed review
 /// whose rounds are spent are "needs you"; every other hand-in or failed review
 /// is routine (the tick starts the review, or sends the task back).
@@ -1254,11 +1249,6 @@ fn action_line(
 ) -> Option<String> {
     let kind = &event.kind;
     let news = match kind {
-        EventKind::GatePassed { gate, .. }
-            if gate == REVIEW_GATE && run.merge == MergePolicy::Ask =>
-        {
-            NewsEvent::NeedsYou
-        }
         EventKind::Escalated { .. } => NewsEvent::NeedsYou,
         EventKind::Reported {
             status: ReportStatus::Completed,
@@ -1287,11 +1277,6 @@ fn action_line(
         return None;
     }
     match kind {
-        EventKind::GatePassed { .. } => Some(format!(
-            "[{task}] review passed: it is ready to land, and its merge policy is ask: \
-             tell the person to Review and Accept it in the Tasks pane (they never type \
-             a command){asked}"
-        )),
         EventKind::Reported { .. } => Some(format!(
             "[{task}] handed in, but its review has not started: ask the human whether to \
              retry the review or take it as it is (the tick has not requested one){asked}"
@@ -5564,10 +5549,9 @@ project_dirs = []
     }
 
     /// A run with the default two review rounds, and a clock far past any grace.
-    fn run(merge: MergePolicy) -> Run<'static> {
+    fn run() -> Run<'static> {
         static NONE: BTreeMap<String, u32> = BTreeMap::new();
         Run {
-            merge,
             review_rounds: 2,
             allowances: &NONE,
             must_fix: Severity::Major,
@@ -5598,10 +5582,10 @@ project_dirs = []
             )
         };
         let events = vec![failed(1, 1, "one"), failed(2, 2, "two")];
-        let spent = review_stall(&events, "T1", run(MergePolicy::Auto));
+        let spent = review_stall(&events, "T1", run());
         assert_eq!(spent.as_deref(), Some("no round is left"));
         let granted: BTreeMap<String, u32> = BTreeMap::from([("T1".to_string(), 4)]);
-        let mut with_grant = run(MergePolicy::Auto);
+        let mut with_grant = run();
         with_grant.allowances = &granted;
         assert_eq!(review_stall(&events, "T1", with_grant), None);
         let repeat = vec![failed(1, 1, "same"), failed(2, 2, "same")];
@@ -5651,40 +5635,19 @@ project_dirs = []
         let passed = notices(
             &[plan.clone(), review(true, 2)],
             None,
-            run(MergePolicy::Auto),
+            run(),
         );
         assert!(passed.is_empty(), "{passed:?}");
         let failed = notices(
             &[plan.clone(), review(false, 2)],
             None,
-            run(MergePolicy::Auto),
+            run(),
         );
         assert!(failed.is_empty(), "{failed:?}");
-        // Under `ask` the person is the one who lands it, and in the desktop nobody
-        // types a command: the line tells the coordinator to point at the Accept button.
-        let asked = notices(
-            &[plan.clone(), review(true, 2)],
-            None,
-            run(MergePolicy::Ask),
-        );
-        assert_eq!(asked.len(), 1, "{asked:?}");
-        assert!(
-            asked[0]
-                .line
-                .contains("Review and Accept it in the Tasks pane"),
-            "{}",
-            asked[0].line
-        );
-        assert!(
-            !asked[0].line.contains("shprd approve"),
-            "{}",
-            asked[0].line
-        );
-        assert!(
-            !asked[0].line.contains("shprd agent integrate"),
-            "the pre-M9 flow is gone: {}",
-            asked[0].line
-        );
+        // A passed review is never typed into the chat either way: no task waits
+        // for the person, so the coordinator is not told to point at an Accept.
+        let ran = notices(&[plan.clone(), review(true, 2)], None, run());
+        assert!(ran.is_empty(), "{ran:?}");
         let integrated = notices(
             &[
                 plan,
@@ -5697,7 +5660,7 @@ project_dirs = []
                 ),
             ],
             None,
-            run(MergePolicy::Auto),
+            run(),
         );
         assert_eq!(integrated.len(), 1, "{integrated:?}");
         assert_eq!(

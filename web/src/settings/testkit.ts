@@ -85,8 +85,6 @@ export function settings(overrides: SettingsValueDto[] = [], extra: Partial<Sett
     row("roles.reviewer.prompt", "prompt:reviewer"),
     row("roles.reviewer.readonly", true),
     row("roles.reviewer.agent", "codex", "you"),
-    row("tasks.merge", "ask"),
-    row("tasks.review_rounds", 3),
     row("tasks.must_fix", "major"),
     row("tasks.proof", true),
     row("tasks.max_running", 4),

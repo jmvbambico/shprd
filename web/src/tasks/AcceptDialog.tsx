@@ -75,7 +75,6 @@ export function AcceptDialog({
   onClose,
 }: AcceptDialogProps) {
   const task = taskById(board.state, taskId);
-  const [policy, setPolicy] = useState<string | null>(null);
   const [changes, setChanges] = useState<TaskChangesDto | null>(null);
   const [changesError, setChangesError] = useState<string | null>(null);
   const [details, setDetails] = useState(false);
@@ -90,24 +89,6 @@ export function AcceptDialog({
   const [noPassword, setNoPassword] = useState(false);
   const [password, setPassword] = useState("");
   const readAt = useRef(0);
-
-  // The merge policy decides whether an acceptance is a decision at all; a
-  // service that cannot say leaves Accept showing and lets the engine refuse it.
-  useEffect(() => {
-    let live = true;
-    client
-      .settings()
-      .then((settings) => {
-        const row = settings.values.find((entry) => entry.key === "tasks.merge");
-        if (live) {
-          setPolicy(typeof row?.value === "string" ? row.value : null);
-        }
-      })
-      .catch(() => undefined);
-    return () => {
-      live = false;
-    };
-  }, [client]);
 
   // The branch is a git read at the service: asked for when the task or its
   // attempt moves, not on every wake-up.
@@ -247,10 +228,10 @@ export function AcceptDialog({
     void send(again.verb, again.extra);
   }, [busy, client, noPassword, password, send]);
 
-  const wired = verbs(task, policy, changes);
+  const wired = verbs(task);
   const said = words(task);
   const settled = task !== null && (task.status === "integrated" || task.status === "dropped");
-  const title = !task ? WORDS.title : wired.accept ? WORDS.question(task.id) : task.id;
+  const title = !task ? WORDS.title : WORDS.question(task.id);
   const counts = changeCounts(changes);
   const commits = commitRows(changes);
   const listed = changeRows(changes);
@@ -536,17 +517,6 @@ export function AcceptDialog({
                     onClick={() => void send("task.override")}
                   >
                     {busy === "task.override" ? WORDS.overriding : WORDS.override}
-                  </button>
-                ) : null}
-                {wired.accept ? (
-                  <button
-                    type="button"
-                    className="primary-button"
-                    disabled={busy !== null || wired.acceptBlocked !== null}
-                    title={wired.acceptBlocked ?? undefined}
-                    onClick={() => void send("task.accept")}
-                  >
-                    {busy === "task.accept" ? WORDS.accepting : WORDS.accept}
                   </button>
                 ) : null}
               </>

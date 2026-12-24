@@ -479,7 +479,6 @@ export function forRepo(scope: ScopeId): boolean {
 
 /** One number's bounds, as the service checks them. */
 export const RANGE: Record<string, [number, number]> = {
-  "tasks.review_rounds": [1, 10],
   "tasks.max_running": [1, 10],
   "tasks.archive_after": [0, 3650],
   "tasks.min_free_gb": [0, 100000],
@@ -509,23 +508,6 @@ export interface WorkflowSpec {
 
 /** The Tasks page's rows, in the core's order. */
 export const WORKFLOW: WorkflowSpec[] = [
-  {
-    key: "tasks.merge",
-    title: "When a task lands",
-    about: "What has to be true before a finished task is merged.",
-    kind: "choice",
-    choices: [
-      ["ask", "Ask me"],
-      ["checks", "Checks pass"],
-      ["auto", "By itself"],
-    ],
-  },
-  {
-    key: "tasks.review_rounds",
-    title: "Rounds before the coordinator looks",
-    about: "How many failed reviews a task may have before the coordinator looks at it; the coordinator decides what happens next.",
-    kind: "number",
-  },
   {
     key: "tasks.must_fix",
     title: "Must-fix findings",

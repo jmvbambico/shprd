@@ -643,13 +643,62 @@ fn the_tasks_only_coordinator_words_are_retired_and_upgrade() {
     assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
 }
 
-/// SHPR-74: the coordinator points the person at the Tasks pane to accept, never
-/// at a command or the forge.
+/// SHP-25: no task is accepted one by one. The coordinator says the flow (goal,
+/// delegate, work, review, the run's pull request is ready, the person approves)
+/// and never points at a per-task Accept, a command or the forge.
 #[test]
-fn the_coordinator_says_accept_in_the_tasks_pane() {
-    let text = shipped_prompt("assistant").expect("shipped").text;
-    assert!(text.contains("Accept it in the Tasks pane"));
+fn the_coordinator_says_the_flow_and_no_per_task_accept() {
+    let shipped = shipped_prompt("assistant").expect("shipped");
+    let text = &shipped.text;
+    assert!(text.contains("the person gives a goal"), "{text}");
+    assert!(text.contains("the run's pull request is ready"), "{text}");
+    assert!(text.contains("the person approves that one pull request"));
+    assert!(text.contains("never accepts a single task"));
+    assert!(text.contains("listed under its own heading"));
     assert!(text.contains("Never tell them to run `shprd approve`"));
+    for gone in [
+        "Accept it in the Tasks pane",
+        "their Accept",
+        "Rounds before the coordinator looks",
+    ] {
+        assert!(
+            !text.contains(gone),
+            "the coordinator prompt still says {gone:?}"
+        );
+    }
+    assert_eq!(
+        digest(ASSISTANT_M14_PRE_NO_ACCEPT.as_bytes()),
+        ASSISTANT_M14_PRE_NO_ACCEPT_DIGEST
+    );
+    assert!(shipped.old.contains(&ASSISTANT_M14_PRE_NO_ACCEPT_DIGEST));
+    let temp = dir();
+    std::fs::create_dir_all(temp.path()).expect("dir");
+    std::fs::write(
+        temp.path().join("assistant.md"),
+        ASSISTANT_M14_PRE_NO_ACCEPT,
+    )
+    .expect("an old install");
+    let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+}
+
+/// SHP-25: the worker no longer says the person's accept lands a task.
+#[test]
+fn the_worker_prompt_says_the_engine_lands_a_task() {
+    let shipped = shipped_prompt("worker").expect("shipped");
+    assert!(!shipped.text.contains("the person's accept"));
+    assert!(shipped.text.contains("the engine lands it"));
+    assert_eq!(
+        digest(WORKER_M14_PRE_NO_ACCEPT.as_bytes()),
+        WORKER_M14_PRE_NO_ACCEPT_DIGEST
+    );
+    assert!(shipped.old.contains(&WORKER_M14_PRE_NO_ACCEPT_DIGEST));
+    let temp = dir();
+    std::fs::create_dir_all(temp.path()).expect("dir");
+    std::fs::write(temp.path().join("worker.md"), WORKER_M14_PRE_NO_ACCEPT)
+        .expect("an old install");
+    let installed = ensure(temp.path(), "worker").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
 }
 
 /// SHPR-79: the coordinator uses only shprd's verbs, and the wording that
@@ -773,11 +822,7 @@ fn the_condensed_coordinator_replaces_the_long_one() {
     let body = strip_leading_comment(shipped.text);
     assert!(!body.contains("Shepherdr"), "{body}");
     assert!(!body.contains("shepherdr"), "{body}");
-    for needed in [
-        "shprd settings set",
-        "Accept it in the Tasks pane",
-        "never approve, push, merge",
-    ] {
+    for needed in ["shprd settings set", "never approve, push, merge"] {
         assert!(body.contains(needed), "the brief must say {needed:?}");
     }
     let temp = dir();
@@ -1272,7 +1317,7 @@ fn the_coordinator_writes_requested_documents_itself() {
         "**Documents the person asks for**",
         "a progress report, a work log entry",
         "write them directly in the person's checkout, or where the person says",
-        "No task, no worker, no review, no Accept",
+        "No task, no worker, no review.",
         "ask in chat before you write it, and never make a number up",
         "\"add a login page\" or \"update the install guide\" goes to workers",
     ] {
@@ -1336,7 +1381,7 @@ fn the_pre_accept_anyway_coordinator_words_are_retired_and_upgrade() {
             .old
             .contains(&ASSISTANT_M14_PRE_ACCEPT_ANYWAY_DIGEST)
     );
-    assert!(shipped.text.contains("Accept anyway"));
+    assert!(shipped.text.contains("take it as it is"));
     assert!(shipped.text.contains("Never raise an override proposal"));
     let temp = dir();
     std::fs::create_dir_all(temp.path()).expect("dir");
@@ -1359,7 +1404,7 @@ fn the_pre_stall_guard_coordinator_words_are_retired_and_upgrade() {
         ASSISTANT_M14_PRE_STALL_GUARD_DIGEST
     );
     assert!(shipped.old.contains(&ASSISTANT_M14_PRE_STALL_GUARD_DIGEST));
-    assert!(shipped.text.contains("Rounds before the coordinator looks"));
+    assert!(shipped.text.contains("rounds the engine allows were spent"));
     assert!(shipped.text.contains("only what you chose"));
     let temp = dir();
     std::fs::create_dir_all(temp.path()).expect("dir");

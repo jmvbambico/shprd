@@ -527,10 +527,7 @@ fn ready_at(seq: u64, tip: &(TempDir, String, String)) -> Vec<Event> {
 /// The config a pass runs under: `merge`, four slots.
 fn config(merge: shprd_core::config::MergePolicy) -> Config {
     Config {
-        land: Land {
-            merge,
-            protected: Vec::new(),
-        },
+        land: Land { merge },
         ..Config::default()
     }
 }

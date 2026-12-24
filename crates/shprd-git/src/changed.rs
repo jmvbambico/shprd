@@ -309,8 +309,10 @@ pub fn protected_hold_for_task(
 pub const PROTECTED_UNKNOWN: &str = "(unknown: git could not list what this branch changes)";
 
 /// The protected paths the run's integration branch changes against its base
-/// branch that no task of the run declared: the one line the milestone pull
-/// request carries. Best effort: a branch git cannot read flags nothing.
+/// branch: the one line the run's pull request carries for the person's single
+/// review. A task that touched one landed like any other, so a declared scope
+/// does not hide a path here: the person sees every protected path the run
+/// changed. Best effort: a branch git cannot read flags nothing.
 pub fn protected_for_run(
     repo: &Path,
     home: Option<&Path>,
@@ -319,20 +321,8 @@ pub fn protected_for_run(
     let Some(run) = state.run.as_ref() else {
         return Vec::new();
     };
-    let declared: Vec<String> = state
-        .tasks
-        .values()
-        .filter(|task| task.status != shprd_core::state::TaskStatus::Dropped)
-        .flat_map(|task| task.scope.iter().cloned())
-        .collect();
-    protected_touches(
-        repo,
-        home,
-        &run.base_branch,
-        &run.integration_branch,
-        &declared,
-    )
-    .unwrap_or_default()
+    protected_touches(repo, home, &run.base_branch, &run.integration_branch, &[])
+        .unwrap_or_default()
 }
 
 /// The paths that differ between `base` and `head`.

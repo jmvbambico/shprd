@@ -712,9 +712,11 @@ pub(crate) fn apply_row_action(snapshot: &mut SnapshotDto) {
     }
 }
 
-/// The review button's word for one task: Accept when it waits on the person.
+/// The review button's word for one task. No task waits for an Accept any more
+/// (the run's pull request is the person's one gate), so the word is Review,
+/// or the verb that works where the rules refuse a landing.
 pub(crate) fn row_action_of(task: &TaskDto) -> RowActionDto {
-    // A Ready row whose Accept is refused names the button that works.
+    // A Ready row whose landing is refused names the button that works.
     if task.derived.status == DerivedStatusDto::Ready
         && task
             .accept_blocked
@@ -727,14 +729,7 @@ pub(crate) fn row_action_of(task: &TaskDto) -> RowActionDto {
             RowActionDto::Reopen
         };
     }
-    if task.derived.status == DerivedStatusDto::NeedsYou
-        || task.derived.for_you
-        || task.awaits_accept
-    {
-        RowActionDto::Accept
-    } else {
-        RowActionDto::Review
-    }
+    RowActionDto::Review
 }
 
 /// Words for a failed task whose retry already waits for a worker slot.
@@ -857,8 +852,10 @@ fn task_of_indexed(
     now_ms: u64,
 ) -> TaskDto {
     let derived = status::reading_indexed(state, index, &task.id, now_ms).unwrap_or_default();
-    let accept_anyway = shprd_core::gate::spent_review_card(state, task, now_ms).is_some()
-        && !shprd_core::rules::accepted_after_failure(task);
+    // A stalled review is the coordinator's to settle: no row offers the person
+    // an "Accept anyway".
+    let accept_anyway = false;
+    let _ = now_ms;
     TaskDto {
         id: task.id.clone(),
         title: task.title.clone(),

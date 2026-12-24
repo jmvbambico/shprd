@@ -93,13 +93,13 @@ describe("TaskThread", () => {
 
   it("Review shows only for work that is ready, and opens the card", () => {
     const { props } = open([task("T1", "ready", { attempts: [attemptWithReport()] })]);
-    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    fireEvent.click(screen.getByRole("button", { name: "Review" }));
     expect(props.onReview).toHaveBeenCalledWith("T1");
     fireEvent.click(screen.getByRole("button", { name: "‹ Tasks" }));
     expect(props.onBack).toHaveBeenCalled();
     cleanup();
     open([task("T1", "working")]);
-    expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Review" })).toBeNull();
   });
 
   it("puts the question card in the timeline and answers with a choice", async () => {
