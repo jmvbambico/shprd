@@ -15,15 +15,22 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# macOS runners are sometimes never assigned: the job is cancelled at about
+# 15 minutes without running a step (seen on PR #773, while the same commit's
+# push run passed). That is a runner outage, not a failing change, so:
+#
+# - `check (ubuntu-latest)` is the gate: it must pass.
+# - `check (macos-latest)` runs the same checks with `continue-on-error`, so
+#   its own red/green mark never decides the run, and `timeout-minutes` bounds
+#   the test run itself (the Test step has its own limit too).
+# - `macOS result` reads that job back after it ends. A job with no step run
+#   is reported as "runner unavailable" (a warning and a summary line, the
+#   check passes); a job that ran steps and failed fails this check.
 jobs:
   check:
-    runs-on: ${{ matrix.os }}
+    name: check (ubuntu-latest)
+    runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -49,6 +56,76 @@ jobs:
       # app itself, and the `release` job proves a release build carries it.
       - name: Test
         run: cargo test --workspace
+
+  check-macos:
+    name: check (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: 1.99.1
+          components: rustfmt, clippy
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # The web app is embedded with rust-embed, built with `allow_missing`:
+      # this (debug) job does not need Node, and a checkout without `web/dist`
+      # compiles and serves the API. The `web` job below builds and checks the
+      # app itself, and the `release` job proves a release build carries it.
+      - name: Test
+        timeout-minutes: 25
+        run: cargo test --workspace
+
+  macos-result:
+    name: macOS result
+    needs: check-macos
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    steps:
+      - name: Report the macOS job
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          # `needs.<job>.result` reads "success" under continue-on-error, so read
+          # the job's real conclusion and steps from the API.
+          RESULT="$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" \
+            --jq '.jobs[] | select(.name == "check (macos-latest)") | .conclusion')"
+          # Steps that ran: started and finished as success or failure.
+          ran="$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" \
+            --jq '[.jobs[] | select(.name == "check (macos-latest)") | .steps[]?
+                   | select(.name != "Set up job" and (.conclusion == "success" or .conclusion == "failure"))]
+                  | length')"
+          echo "macOS job result: $RESULT; steps run: ${ran:-0}"
+          if [ "$RESULT" = "success" ]; then
+            echo "macOS check passed." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "${ran:-0}" = "0" ]; then
+            msg="macOS runner unavailable: the job ($RESULT) never ran a step. Not a test failure; re-run the job."
+            echo "::warning title=macOS runner unavailable::$msg"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error title=macOS check failed::the macOS job ran and ended $RESULT"
+            echo "macOS check failed ($RESULT)." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
   web:
     runs-on: ubuntu-latest
