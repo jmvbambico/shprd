@@ -358,6 +358,29 @@ export default class Tasks extends View {
   }
 
   /**
+   * Answers a coordinator's proposal from its task's row: Confirm runs the verb
+   * (the service writes it as the person), Decline leaves it. `POST /api/asks/answer`.
+   */
+  async answerProposal(task, act) {
+    if (this.busy.has(task.id)) return;
+    this.busy.set(task.id, { id: act.id, label: "Sending…" });
+    this.actionError = null;
+    this.cx.notify();
+    try {
+      if (!(this.client || (await ensureClient(this)))) {
+        this.actionError = downNotice();
+      } else {
+        await this.client.answerAsk(task.id, act.ask, act.answer);
+      }
+    } catch (err) {
+      this.actionError = `${act.label}: ${reason(err)}`;
+    }
+    this.busy.delete(task.id);
+    await this.refresh();
+    this.cx.notify();
+  }
+
+  /**
    * Drops what was read from the service that just went away.
    *
    * The board itself is replaced by the next read; what is kept is what was said
@@ -1780,7 +1803,8 @@ export default class Tasks extends View {
       cx.stop_propagation();
       if (this.busy.has(task.id) || (task.pending && task.pending.kind !== "review")) return;
       // Review is the card, as a dialog: the panel underneath stays as it was.
-      if (act.id === "answer") this.openChat(task);
+      if (act.kind === "answer") this.answerProposal(task, act);
+      else if (act.id === "answer") this.openChat(task);
       else if (act.action === null) {
         this.busy.set(task.id, { id: act.id, label: "Opening…" });
         // The row says "Reviewing…" in every pane until the card is closed.
