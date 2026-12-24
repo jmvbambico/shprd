@@ -376,13 +376,14 @@ export default class Tasks extends View {
   async answerQuestion(question, option) {
     if (this.busy.has(`QUESTION:${question.id}`)) return;
     const busy = this.busy;
+    const key = this.shownKey;
     busy.set(`QUESTION:${question.id}`, { id: String(option), label: "Sending…" });
     this.cx.notify();
     try {
       await this.client.answerQuestion("coordinator", question.id, { option });
       this.question = null;
     } catch (err) {
-      this.actionError = `Answer: ${reason(err)}`;
+      if (key === this.shownKey) this.actionError = `Answer: ${reason(err)}`;
     }
     busy.delete(`QUESTION:${question.id}`);
     await this.refresh();
@@ -395,6 +396,7 @@ export default class Tasks extends View {
   async answerProposal(task, act) {
     if (this.busy.has(task.id)) return;
     const busy = this.busy;
+    const key = this.shownKey;
     busy.set(task.id, { id: act.id, label: "Sending…" });
     this.actionError = null;
     this.cx.notify();
@@ -405,7 +407,7 @@ export default class Tasks extends View {
         await this.client.answerAsk(task.id, act.ask, act.answer);
       }
     } catch (err) {
-      this.actionError = `${act.label}: ${reason(err)}`;
+      if (key === this.shownKey) this.actionError = `${act.label}: ${reason(err)}`;
     }
     busy.delete(task.id);
     await this.refresh();
@@ -1937,14 +1939,16 @@ export default class Tasks extends View {
       if (act.kind === "answer") this.answerProposal(task, act);
       else if (act.id === "answer") this.openChat(task);
       else if (act.action === null) {
-        this.busy.set(task.id, { id: act.id, label: "Opening…" });
+        // This space's own map: a switch inside the release window must not leave the pill stuck.
+        const busy = this.busy;
+        busy.set(task.id, { id: act.id, label: "Opening…" });
         // The row says "Reviewing…" in every pane until the card is closed.
         if (act.id === "review") startReview(task, this.client?.folder ?? activeFolder() ?? null);
         cx.notify();
         openAccept({ task: task.id, title: task.title, drop: act.id === "drop", snapshot: task });
         // The dialog is its own window; the pill is released once it has had time to appear.
         cx.timer.after(900, (cx) => {
-          this.busy.delete(task.id);
+          busy.delete(task.id);
           cx.notify();
         });
       } else this.verb(task, act.action, act);

@@ -248,3 +248,25 @@ test("a confirm answered after the person moved on settles in its own space only
   assert.equal(view.endingRun, null, "the answered confirm closed in its own space");
   assert.equal(view.endBusy, false);
 });
+
+test("an Opening… pill released after a space switch clears in its own space, not the one shown", () => {
+  const view = pane({ run: RUN, run_end: { can_close: false, leaves: LEAVES } });
+  view.cache.set("/work/blog", { seq: 1, finished: false, paused: false, run: { ...RUN, id: "r8" }, tasks: [T("SHP-9")], run_end: { can_close: false, leaves: [] } });
+  const shopBusy = view.busy;
+  shopBusy.set("SHP-4", { id: "accept", label: "Opening…" });
+  herdr.setSpaces([
+    { folder: "/work/shop", active: false },
+    { folder: "/work/blog", active: true },
+  ]);
+  view.sync();
+  assert.notEqual(view.busy, shopBusy);
+  view.busy.set("SHP-4", { id: "pause", label: "Sending…" });
+  shopBusy.delete("SHP-4"); // what the release timer does: on the map the click used
+  assert.ok(view.busy.has("SHP-4"), "the other space's pill is untouched");
+  herdr.setSpaces([
+    { folder: "/work/shop", active: true },
+    { folder: "/work/blog", active: false },
+  ]);
+  view.sync();
+  assert.ok(!view.busy.has("SHP-4"), "the pill is gone in the space that set it");
+});
