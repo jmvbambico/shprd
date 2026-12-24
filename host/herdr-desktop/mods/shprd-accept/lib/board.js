@@ -18,6 +18,7 @@
 // Shared: the source is `mods/lib/board.js`; `bin/sync-shared` copies it into
 // every mod folder as `lib/board.js`. Edit the source, never a copy.
 
+import { PROPOSE_PREFIX, proposalLabel } from "./asks.js";
 import { NEED, STATUS, STATUS_ORDER, isDropped, isOver, statusColor, status as statusOf } from "./tokens.js";
 
 /** How many characters a row's second line may hold (Shepherdr `LINE_MAX`). */
@@ -747,6 +748,8 @@ export const OVERRIDE_REASON = "overridden from the board";
  */
 export function extraActions(task, state = null) {
   const extra = [];
+  // A proposal on the row is the decision in front of the person: no other act beside it.
+  if (openProposal(state, task)) return extra;
   const status = task?.status;
   if (status === "reported" || status === "passed") extra.push({ ...CARD_ACTS.reopen });
   const blocked = String(task?.accept_blocked ?? "");
@@ -774,6 +777,34 @@ function drySet(state) {
     DRY.set(state, dry);
   }
   return dry;
+}
+
+/**
+ * The open coordinator proposal (`shprd agent propose`) on a task, or null.
+ *
+ * A proposal is a decision whatever state its task is in (queued, waiting,
+ * stuck), so a row reads it before anything else it would offer.
+ */
+export function openProposal(state, task) {
+  const id = typeof task === "string" ? task : task?.id;
+  if (!id) return null;
+  return (
+    (state?.asks ?? []).find(
+      (ask) => ask?.task === id && String(ask?.id ?? "").startsWith(PROPOSE_PREFIX) && (ask?.options ?? []).length > 0,
+    ) ?? null
+  );
+}
+
+/** A proposal's Confirm and Decline: one act per choice, answered where the row is. */
+function proposalActs(ask) {
+  return (ask.options ?? []).map((option, n) => ({
+    id: `answer:${ask.id}:${n}`,
+    kind: "answer",
+    label: proposalLabel(ask, option),
+    action: null,
+    ask: ask.id,
+    answer: option,
+  }));
 }
 
 /** A needs-you row's acts from its newest decision card, or null to use the default. */
@@ -809,6 +840,10 @@ export function rowActions(task, state = null) {
   const word = task?.derived?.status;
   const status = task?.status;
   if (!isLive(task) || task?.synthetic) return [];
+  // A coordinator's proposal on the task, in any state: its Confirm and Decline
+  // are the row's acts, so the person decides it where they read it.
+  const proposal = openProposal(state, task);
+  if (proposal) return proposalActs(proposal);
   // A review that spent its rounds: Accept anyway records the override and lands
   // the task in one press; Reopen sends it back to a worker; Drop gives it up.
   if (task?.accept_anyway === true) {

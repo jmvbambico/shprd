@@ -7,7 +7,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { json, scripted } from "../settings/testkit";
-import { board, snapshot, task } from "./fixtures";
+import { board, proposeDrop, snapshot, task } from "./fixtures";
 import { TasksScreen } from "./TasksScreen";
 
 beforeEach(() => {
@@ -462,5 +462,50 @@ describe("TasksScreen add a task", () => {
     fireEvent.click(screen.getByRole("button", { name: /^Add and start/ }));
     await waitFor(() => expect(screen.getByText("scope escapes the repo")).toBeDefined());
     expect(screen.getByRole("form", { name: "New task" })).toBeDefined();
+  });
+});
+
+describe("TasksScreen coordinator proposals", () => {
+  /** SHP-30's case: a queued task (the server reads it Needs you) with an open propose-drop card. */
+  const queued = () =>
+    task("T1", "needs_you", { status: "queued", derived: { status: "needs_you", need: "asks", for_you: true, reason: "T1: run `drop`?" } });
+
+  it("shows Confirm and Decline on a queued task's row, in For you, and Confirm answers the card", async () => {
+    const answerAsk = vi.fn(async () => ({ ok: true }));
+    const reload = vi.fn(async () => undefined);
+    const api = { ...none(), answerAsk } as never;
+    render(
+      <TasksScreen
+        client={api}
+        board={board(snapshot([queued()], { asks: [proposeDrop("T1")] }), { reload })}
+        onOpen={vi.fn()}
+        onReview={vi.fn()}
+      />,
+    );
+    const group = document.querySelector('[data-group="you"]');
+    expect(group).not.toBeNull();
+    expect(within(group as HTMLElement).getByRole("button", { name: "Decline T1" })).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Start T1" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm T1" }));
+    await waitFor(() => expect(answerAsk).toHaveBeenCalledWith({ task: "T1", ask: "propose-drop-1", answer: "confirm drop" }));
+    await waitFor(() => expect(reload).toHaveBeenCalled());
+  });
+
+  it("Decline sends the card's own leave-it choice", async () => {
+    const answerAsk = vi.fn(async () => ({ ok: true }));
+    const api = { ...none(), answerAsk } as never;
+    render(<TasksScreen client={api} board={board(snapshot([queued()], { asks: [proposeDrop("T1")] }))} onOpen={vi.fn()} onReview={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Decline T1" }));
+    await waitFor(() => expect(answerAsk).toHaveBeenCalledWith({ task: "T1", ask: "propose-drop-1", answer: "leave it" }));
+  });
+
+  it("a Ready task whose Accept is recorded (read as Merging) offers no Accept", () => {
+    const accepted = task("T2", "merging", {
+      status: "passed",
+      derived: { status: "merging", for_you: false, reason: "Accepted: waiting to land" },
+    });
+    render(<TasksScreen client={none()} board={board(snapshot([accepted]))} onOpen={vi.fn()} onReview={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: /Accept T2/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Review T2/ })).toBeNull();
   });
 });
