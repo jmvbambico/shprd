@@ -685,6 +685,9 @@ impl TaskSignal {
                 .asks
                 .values()
                 .filter(|ask| ask.task == id && ask.answer.is_none())
+                // A question the coordinator has yet to answer is not the
+                // person's: the task reads Working, and no card shows.
+                .filter(|ask| !state.awaits_coordinator(&ask.task, &ask.id))
                 .filter(|_| !matches!(task.status, TaskStatus::Integrated | TaskStatus::Dropped))
                 .filter(|ask| !ask.is_retired_by_newer_attempt(task))
                 .filter(|ask| !shprd_core::ask::is_scope_card(&ask.id))

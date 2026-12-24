@@ -330,6 +330,13 @@ pub struct TaskDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "export-ts", ts(optional))]
     pub last_status: Option<TaskProgressDto>,
+    /// The newest question this task's worker put to the coordinator: still
+    /// waiting on it, or with the coordinator's own answer. Absent when the
+    /// worker asked none, or the coordinator passed the last one on to the
+    /// person (that one is a card).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub coordinator_ask: Option<CoordinatorAskDto>,
     /// Attempts made so far, in order.
     pub attempts: Vec<AttemptDto>,
     /// The task's own pull request, once a landing opened one.
@@ -516,6 +523,21 @@ pub struct TaskProgressDto {
     pub progress: Option<u8>,
     /// The log sequence that recorded it.
     pub seq: u64,
+}
+
+/// A worker's question to the coordinator, and what the coordinator said.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "CoordinatorAskDto.ts"))]
+pub struct CoordinatorAskDto {
+    /// The ask's id, unique inside the task.
+    pub id: String,
+    /// What the worker asked.
+    pub question: String,
+    /// The coordinator's answer; absent while it has not answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub answer: Option<String>,
 }
 
 /// One attempt at a task.
@@ -2897,6 +2919,7 @@ pub fn exports(cfg: &ts_rs::Config) -> Result<Vec<(String, String)>, ts_rs::Expo
         one::<CommitDto>(cfg)?,
         one::<TaskChangesDto>(cfg)?,
         one::<TaskProgressDto>(cfg)?,
+        one::<CoordinatorAskDto>(cfg)?,
         one::<AttemptDto>(cfg)?,
         one::<ReportDto>(cfg)?,
         one::<CheckDto>(cfg)?,

@@ -224,6 +224,15 @@ const WORKER_M14_PRE_NO_ACCEPT: &str =
 
 /// The SHA-256 of [`WORKER_M14_PRE_NO_ACCEPT`].
 const WORKER_M14_PRE_NO_ACCEPT_DIGEST: &str =
+    "dc83bb906d552ce3aff45ef5f7f83c347282a79db3c40370e727c70ceb444479";
+
+/// The worker wording before a worker's question went to the coordinator first.
+#[cfg(test)]
+const WORKER_M14_PRE_COORDINATOR_ASKS: &str =
+    include_str!("../../../data/templates/history/worker-m14-pre-coordinator-asks.md");
+
+/// The SHA-256 of [`WORKER_M14_PRE_COORDINATOR_ASKS`].
+const WORKER_M14_PRE_COORDINATOR_ASKS_DIGEST: &str =
     "35cae45875c09834667924fd40a2180aaeaec4cfadf0f519686dad53c2274227";
 
 /// The worker's retired defaults.
@@ -244,6 +253,7 @@ const WORKER_OLD: &[&str] = &[
     WORKER_M14_PRE_ENGINE_CHECKS_DIGEST,
     WORKER_M14_PRE_SELF_REVIEW_DIGEST,
     WORKER_M14_PRE_NO_ACCEPT_DIGEST,
+    WORKER_M14_PRE_COORDINATOR_ASKS_DIGEST,
 ];
 
 /// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
@@ -254,6 +264,7 @@ const WORKER_OLD: &[&str] = &[
     WORKER_M14_PRE_ENGINE_CHECKS_DIGEST,
     WORKER_M14_PRE_SELF_REVIEW_DIGEST,
     WORKER_M14_PRE_NO_ACCEPT_DIGEST,
+    WORKER_M14_PRE_COORDINATOR_ASKS_DIGEST,
 ];
 
 /// The backup wording M9.5 shipped, retired for the same reason as the worker's:
@@ -533,7 +544,17 @@ const ASSISTANT_M14_PRE_NO_ACCEPT: &str =
 
 /// The SHA-256 of [`ASSISTANT_M14_PRE_NO_ACCEPT`].
 const ASSISTANT_M14_PRE_NO_ACCEPT_DIGEST: &str =
-    "d3a0d56522f6695f9d2cad01c0972a2c1064f5fb7f0818868121b7b5e839321e";
+    "e09ba05be35f9d80cab699db227376a6e1e8de77f3ce553cd954cfb0b20e6f0f";
+
+/// The coordinator wording that left a worker's question as a card for the
+/// person, before the coordinator answered it first.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_COORDINATOR_ASKS: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-coordinator-asks.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_COORDINATOR_ASKS`].
+const ASSISTANT_M14_PRE_COORDINATOR_ASKS_DIGEST: &str =
+    "16c1384a14955586a9373322743cabac0ac580b795a3bf0b2887d391a798441f";
 
 /// The coordinator's retired defaults.
 #[cfg(test)]
@@ -561,6 +582,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_STALL_GUARD_DIGEST,
     ASSISTANT_M14_PRE_NO_COMMANDS_DIGEST,
     ASSISTANT_M14_PRE_NO_ACCEPT_DIGEST,
+    ASSISTANT_M14_PRE_COORDINATOR_ASKS_DIGEST,
 ];
 
 /// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
@@ -578,6 +600,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_STALL_GUARD_DIGEST,
     ASSISTANT_M14_PRE_NO_COMMANDS_DIGEST,
     ASSISTANT_M14_PRE_NO_ACCEPT_DIGEST,
+    ASSISTANT_M14_PRE_COORDINATOR_ASKS_DIGEST,
 ];
 
 /// The reviewer wording M9.6 shipped, which did not name the asks the packet

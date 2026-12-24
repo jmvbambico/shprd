@@ -45,6 +45,7 @@ import {
   commitRows,
   protectedLine,
   canReview,
+  coordinatorLine,
   dropReason,
   findings,
   VIEW,
@@ -500,6 +501,7 @@ export default class Accept extends View {
     const segs = threadViews(task, { live: agent !== null, shown, termChild });
     const shape = task ? taskLook(task) : { glyph: "ring", tone: "dim" };
     const said = reportLine(task);
+    const coordinator = coordinatorLine(task);
     const back = h_flex()
       .id("accept-back")
       .h(24)
@@ -618,6 +620,24 @@ export default class Accept extends View {
                           .text_color(t.muted)
                           .child(said ?? ""),
                       ),
+                  )
+                  .when(coordinator !== null, (el) =>
+                    el.child(
+                      h_flex()
+                        .id("accept-coordinator")
+                        .h(16)
+                        .min_w(0)
+                        .items_center()
+                        .child(
+                          div()
+                            .flex_1()
+                            .min_w(0)
+                            .truncate()
+                            .text_size(TEXT.label)
+                            .text_color(t.muted)
+                            .child(coordinator),
+                        ),
+                    ),
                   ),
               ),
           ),
