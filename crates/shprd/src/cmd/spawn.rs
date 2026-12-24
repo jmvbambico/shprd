@@ -265,6 +265,51 @@ pub fn spawn(
     spawn_locked(mux, env, req, &_lock)
 }
 
+/// The free-space reader a start uses: the host's `df`. A unit test must not
+/// depend on the machine's real disk, so under test it reads plenty.
+fn host_free_space() -> shprd_server::disk::FreeSpace {
+    #[cfg(test)]
+    {
+        std::sync::Arc::new(|_| Some(1 << 40))
+    }
+    #[cfg(not(test))]
+    {
+        shprd_server::disk::df_free_space()
+    }
+}
+
+/// The disk floor (`tasks.min_free_gb`) for a start: see
+/// [`shprd_server::disk::guard`]. What it freed is printed as one line; a start
+/// that stays under the floor is refused.
+pub(crate) fn guard_disk(
+    env: &SpawnEnv<'_>,
+    state: &shprd_core::state::RunState,
+    read: &shprd_server::disk::FreeSpace,
+) -> Result<(), CliError> {
+    let floor_gb = env.settings.resolve(None).tasks().min_free_gb;
+    let busy: Vec<String> = state
+        .tasks
+        .values()
+        .filter(|task| task.status == shprd_core::state::TaskStatus::Working)
+        .map(|task| task.id.to_string())
+        .collect();
+    match shprd_server::disk::guard(
+        read,
+        &env.layout,
+        &env.repo_name,
+        state.run.as_ref().map(|run| run.run_id.as_str()),
+        &busy,
+        floor_gb,
+    ) {
+        Ok(Some(line)) => {
+            eprintln!("{line}");
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(line) => Err(CliError::Invalid(anyhow!("{line}"))),
+    }
+}
+
 /// [`spawn`] for a caller that already holds the run's start lock.
 pub(crate) fn spawn_locked(
     mux: &dyn Host,
@@ -294,6 +339,10 @@ pub(crate) fn spawn_locked(
     if let Some(queued) = queued_for_slot(env, &state, &task.id) {
         return Err(CliError::Invalid(anyhow!("{queued}")));
     }
+    // Every start honours the disk floor, not only the tick's: below it shprd
+    // frees its own build cache first, and a start still under the floor is
+    // refused with the free space and the floor.
+    guard_disk(env, &state, &host_free_space())?;
     // The slot and the task are held until the attempt is recorded, though the
     // start lock is let go across the readiness wait (NS30): another start
     // sees this one counted, and a second start of the same task is refused.
@@ -1146,14 +1195,15 @@ pub(crate) fn open_agent(
             data: env.data_dir.env_value().map(Path::to_path_buf),
         },
     ));
-    // The run's tasks share one build cache, so this worker's first build
-    // reuses what earlier tasks compiled (`tasks.build_cache`).
+    // The worker builds in a folder of its own (`tasks.build_cache`): cargo
+    // names every worktree's artifacts alike, so a shared folder crosses tasks.
     pairs.extend(shprd_git::build_cache::env(
         &env.settings.resolve(None).tasks().build_cache,
         &worktree.path,
         &env.layout,
         &env.repo_name,
         &env.run,
+        task,
     ));
     // An older coordinator launch left an edit-deny rule in its shell; a worker
     // started from that shell must not inherit it.
@@ -3990,6 +4040,7 @@ pub(crate) fn ensure_coordinator(
         tidy_window_tabs(mux, env, space, None);
         return Ok(CoordinatorStart::Running(found.pane));
     }
+    guard_disk(env, &env.ctx.state()?, &host_free_space())?;
     end_other_coordinators(mux, &env.ctx.root, space, None);
     // No coordinator is running, so a tab of ours that still holds a finished
     // one is cleared: the new agent takes the tab's place, not a second pane.
@@ -4066,7 +4117,7 @@ pub(crate) fn ensure_coordinator(
         &env.base_env,
         EnvRole::Orchestrator,
         &EnvContext {
-            actor: format!("agent:{}", pick.agent),
+            actor: "orchestrator".to_string(),
             task: None,
             run: None,
             repo: env.ctx.root.clone(),
@@ -7348,6 +7399,29 @@ project_dirs = []
             .unwrap_or_default()
     }
 
+    /// A coordinator session acts as the orchestrator, so its `shprd land`
+    /// needs no `--as`; a worker stays an agent.
+    #[test]
+    fn a_coordinator_acts_as_the_orchestrator() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let home = tempfile::TempDir::new().unwrap_or_else(|err| panic!("{err}"));
+        let mut env = scratch.spawn_env_with(&ctx, COORDINATOR_ON_CLAUDE);
+        private_env(&mut env, home.path());
+        env.programs = vec![Program {
+            spec: claude_spec(),
+            installed: true,
+        }];
+        env.workers = Vec::new();
+        let mux = FakeMux::default().with_ready_agent();
+        started(&mux, &env, &scratch).unwrap_or_else(|err| panic!("{err}"));
+        let pairs = coordinator_env(&mux);
+        assert!(
+            pairs.contains(&("SHPRD_ACTOR".to_string(), Some("orchestrator".to_string()))),
+            "{pairs:?}"
+        );
+    }
+
     /// A claude coordinator is launched with no tool denied and in a
     /// repository it already trusts, so no folder dialog opens.
     #[test]
@@ -7754,10 +7828,10 @@ project_dirs = []
         );
     }
 
-    /// A worker starts with its build tools pointed at the run's shared cache,
-    /// and not at all when the setting is `off`.
+    /// A worker starts with its build tools pointed at a folder of its own
+    /// task, and not at all when the setting is `off`.
     #[test]
-    fn spawn_points_the_workers_build_cache_at_the_runs_shared_folder() {
+    fn spawn_points_the_workers_build_cache_at_the_tasks_own_folder() {
         let started_with = |setting: &str| {
             let scratch = Scratch::new();
             let ctx = scratch.ctx();
@@ -7779,6 +7853,7 @@ project_dirs = []
                 .join(&env.repo_name)
                 .join(".build-cache")
                 .join("t1")
+                .join("task-T1")
                 .join("gocache");
             (pairs, shared)
         };
@@ -7792,6 +7867,49 @@ project_dirs = []
             !pairs.iter().any(|(name, _)| name == "GOCACHE"),
             "{pairs:?}"
         );
+    }
+
+    /// A worker's build runs without incremental output: the setting reaches the
+    /// environment the worker's CLI is started with.
+    #[test]
+    fn spawn_turns_cargo_incremental_off_for_the_worker() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env_with(&ctx, "[tasks]\nbuild_cache = \"CARGO_TARGET_DIR\"\n");
+        let mux = FakeMux::default().with_ready_agent();
+        spawn(&mux, &env, &request()).unwrap_or_else(|err| panic!("{err}"));
+        let pairs = mux
+            .calls()
+            .into_iter()
+            .find_map(|call| match call {
+                Call::Spawn(_, _, _, pairs, _) => Some(pairs),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the CLI was not started"));
+        assert!(
+            pairs.contains(&("CARGO_INCREMENTAL".to_string(), Some("0".to_string()))),
+            "{pairs:?}"
+        );
+    }
+
+    /// A start under the disk floor is refused with the free space and the floor.
+    #[test]
+    fn a_start_under_the_disk_floor_is_refused_with_free_space_and_floor() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.spawn_env_with(&ctx, "[tasks]\nmin_free_gb = 5\n");
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        let low: shprd_server::disk::FreeSpace = std::sync::Arc::new(|_| Some(1 << 30));
+        let err = match guard_disk(&env, &state, &low) {
+            Err(err) => err.to_string(),
+            Ok(()) => panic!("the start was not refused"),
+        };
+        assert!(
+            err.contains("1.0 GB") && err.contains("floor is 5 GB"),
+            "{err}"
+        );
+        let plenty: shprd_server::disk::FreeSpace = std::sync::Arc::new(|_| Some(100 << 30));
+        assert!(guard_disk(&env, &state, &plenty).is_ok());
     }
 
     #[test]
@@ -7827,7 +7945,7 @@ project_dirs = []
         // task's own, with the inherited values below it.
         assert!(brief.contains("## Your settings"), "{brief}");
         assert!(brief.contains("- Program: sh (this task)"), "{brief}");
-        assert!(brief.contains("- Merge: ask (built in)"), "{brief}");
+        assert!(!brief.contains("- Merge:"), "{brief}");
         // The tab id is recorded beside the brief, so a later prompt reaches
         // this exact tab even when another tab carries the same title.
         let recorded = tab_path(

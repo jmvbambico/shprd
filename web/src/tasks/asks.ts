@@ -130,6 +130,25 @@ export function freeText(kind: AskKindDto, options: string[] | undefined): boole
   return kind === "question" || (options ?? []).length === 0;
 }
 
+/** The id every coordinator proposal (`shprd agent propose`) begins with. */
+export const PROPOSE_PREFIX = "propose-";
+
+/**
+ * The word a proposal card's button wears: `confirm <verb> …` is Confirm and `leave it` is
+ * Decline (the desktop's `proposalLabel`). The answer sent stays the choice as written; any
+ * other ask keeps its choice as the label.
+ */
+export function proposalLabel(ask: { id?: string | null }, option: string): string {
+  const text = option.trim();
+  if (!String(ask.id ?? "").startsWith(PROPOSE_PREFIX)) {
+    return text;
+  }
+  if (/^confirm(\s|$)/i.test(text)) {
+    return "Confirm";
+  }
+  return /^leave it$/i.test(text) ? "Decline" : text;
+}
+
 /** How long an ask has left, in words, or "" when it does not expire. */
 export function expiry(expiresAt: number | null | undefined, now = Date.now()): string {
   if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) {
@@ -157,7 +176,7 @@ function fromAsk(ask: AskDto): Card {
     notice: false,
     title: KIND[ask.kind] ?? KIND.question,
     text: ask.text,
-    options: ask.options.map((option) => ({ label: option, answer: option })),
+    options: ask.options.map((option) => ({ label: proposalLabel(ask, option), answer: option })),
     buttons: [],
     freeText: freeText(ask.kind, ask.options),
     verb: null,

@@ -391,6 +391,7 @@ mod tests {
                 paused: false,
                 run_end: None,
                 integration_pr: None,
+                release_flow: None,
                 spaces: vec![],
                 live_agents: vec![],
                 role_titles: Default::default(),

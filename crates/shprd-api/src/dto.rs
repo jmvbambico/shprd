@@ -330,6 +330,13 @@ pub struct TaskDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "export-ts", ts(optional))]
     pub last_status: Option<TaskProgressDto>,
+    /// The newest question this task's worker put to the coordinator: still
+    /// waiting on it, or with the coordinator's own answer. Absent when the
+    /// worker asked none, or the coordinator passed the last one on to the
+    /// person (that one is a card).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub coordinator_ask: Option<CoordinatorAskDto>,
     /// Attempts made so far, in order.
     pub attempts: Vec<AttemptDto>,
     /// The task's own pull request, once a landing opened one.
@@ -516,6 +523,21 @@ pub struct TaskProgressDto {
     pub progress: Option<u8>,
     /// The log sequence that recorded it.
     pub seq: u64,
+}
+
+/// A worker's question to the coordinator, and what the coordinator said.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "CoordinatorAskDto.ts"))]
+pub struct CoordinatorAskDto {
+    /// The ask's id, unique inside the task.
+    pub id: String,
+    /// What the worker asked.
+    pub question: String,
+    /// The coordinator's answer; absent while it has not answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub answer: Option<String>,
 }
 
 /// One attempt at a task.
@@ -1057,6 +1079,12 @@ pub struct SnapshotDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "export-ts", ts(optional))]
     pub integration_pr: Option<IntegrationPrDto>,
+    /// The release flow the engine read from the repository's own docs when the
+    /// space was made, that differs from the settings and waits for one click:
+    /// Confirm writes it for this repository, Dismiss keeps the settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub release_flow: Option<ReleaseFlowDto>,
     /// The spaces the sidebar's tree draws: one per repository this service
     /// serves.
     #[serde(default)]
@@ -1069,6 +1097,38 @@ pub struct SnapshotDto {
     /// role shows this word.
     #[serde(default)]
     pub role_titles: std::collections::BTreeMap<String, String>,
+}
+
+/// A release flow read from a repository's docs, waiting for the person's word.
+///
+/// Only the parts that differ from the settings in force are set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ReleaseFlowDto.ts"))]
+pub struct ReleaseFlowDto {
+    /// The doc it was read from, e.g. `CONTRIBUTING.md`.
+    pub source: String,
+    /// The branch work lands on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub target: Option<String>,
+    /// How a release branch syncs to it: `merge`, `rebase` or `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub sync: Option<String>,
+    /// The checks that gate a release.
+    #[serde(default)]
+    pub checks: Vec<String>,
+}
+
+/// The body of `POST /api/release-flow`: the person's answer to the card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ReleaseFlowAnswerDto.ts"))]
+pub struct ReleaseFlowAnswerDto {
+    /// `confirm` writes the detected flow for this repository; `dismiss` keeps
+    /// the settings as they are. Either way the card goes.
+    pub answer: String,
 }
 
 /// How an open run can be ended, as the board's run controls draw it.
@@ -1421,10 +1481,10 @@ pub struct NewTaskDto {
     /// Tasks that must be integrated first.
     #[serde(default)]
     pub deps: Vec<String>,
-    /// Add the task and start it. Left out, or `false`, the task is only
-    /// queued: nothing starts it until a person presses Start on its row. The
-    /// board's add form sends `true` for Add and start, its default.
-    #[serde(default)]
+    /// Add the task and start it. Left out it is `true`, as `shprd agent task
+    /// add` does without `--queue`; `false` only queues it, and nothing starts
+    /// it until a person presses Start on its row.
+    #[serde(default = "yes")]
     pub start: bool,
     /// What the task is for. Left out it is a code task; `research` and `chat`
     /// change no code, run no checks, are not reviewed and land nothing.
@@ -1705,9 +1765,9 @@ pub enum Action {
     ///
     /// A solo maintainer cannot approve their own pull request on a forge, so
     /// the approval is recorded in the log, pinned to the commit it was given
-    /// for. It only means something where `tasks.merge` is `ask`: with `checks`
-    /// or `auto` the task lands without an approval, and the service refuses
-    /// this action rather than recording a decision nothing waits on.
+    /// for. No task waits for one any more: a reviewed task lands by itself once
+    /// its checks pass, so the service refuses this action wherever the engine
+    /// lands the task itself, rather than recording a decision nothing waits on.
     #[serde(rename = "task.accept")]
     TaskAccept {
         /// The task to accept.
@@ -2267,7 +2327,7 @@ pub struct SettingsDto {
 #[cfg_attr(feature = "export-ts", derive(TS))]
 #[cfg_attr(feature = "export-ts", ts(export_to = "SettingsPutDto.ts"))]
 pub struct SettingsPutDto {
-    /// The key to write, e.g. `tasks.merge`.
+    /// The key to write, e.g. `tasks.must_fix`.
     pub key: String,
     /// The value to store, or absent to remove the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2410,6 +2470,12 @@ pub struct ProgramDto {
     /// that would start a program dims the ones it cannot find; a service that
     /// was told no `PATH` answers `false` rather than guessing.
     pub installed: bool,
+    /// The command that signs the CLI in, e.g. `claude auth login`, for a
+    /// "Sign in" button that opens a pane running it. Absent when the harness
+    /// table names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub signin_hint: Option<String>,
     /// The vendor that ships the CLI, e.g. `anthropic`.
     pub vendor: String,
     /// Whether the CLI runs other vendors' models, so a model names its own.
@@ -2866,6 +2932,8 @@ pub fn exports(cfg: &ts_rs::Config) -> Result<Vec<(String, String)>, ts_rs::Expo
         one::<SeverityDto>(cfg)?,
         one::<RunDto>(cfg)?,
         one::<RunEndDto>(cfg)?,
+        one::<ReleaseFlowDto>(cfg)?,
+        one::<ReleaseFlowAnswerDto>(cfg)?,
         one::<LeftTaskDto>(cfg)?,
         one::<FailedStepDto>(cfg)?,
         one::<LastTickDto>(cfg)?,
@@ -2892,6 +2960,7 @@ pub fn exports(cfg: &ts_rs::Config) -> Result<Vec<(String, String)>, ts_rs::Expo
         one::<CommitDto>(cfg)?,
         one::<TaskChangesDto>(cfg)?,
         one::<TaskProgressDto>(cfg)?,
+        one::<CoordinatorAskDto>(cfg)?,
         one::<AttemptDto>(cfg)?,
         one::<ReportDto>(cfg)?,
         one::<CheckDto>(cfg)?,

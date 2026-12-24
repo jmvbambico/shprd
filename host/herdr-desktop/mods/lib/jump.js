@@ -42,14 +42,14 @@ export const JUMP_WORDS = {
  * the always-shown mod that hears them). Kept here so a test holds `mod.json` to it.
  */
 export const PALETTE = [
-  { title: "shprd: Accept task…", command: "shprd-tabs.palette-accept", words: "accept ready merge approve task shprd" },
+  { title: "shprd: Review task…", command: "shprd-tabs.palette-accept", words: "review ready merge task shprd" },
   { title: "shprd: Open task…", command: "shprd-tabs.palette-open", words: "open go task tab chat shprd" },
   { title: "shprd: New task…", command: "shprd-tabs.palette-new", words: "new add create task shprd" },
 ];
 
 /** The box's words for a palette pick. */
 export const PICK_WORDS = {
-  accept: { placeholder: "Accept which task? (Ready tasks)", empty: "No task is ready to accept." },
+  accept: { placeholder: "Review which task? (Ready tasks)", empty: "No task is ready to review." },
   open: { placeholder: "Open which task?", empty: "No tasks yet." },
 };
 

@@ -325,7 +325,7 @@ fn require_person_for(
     confirm::require_human(
         actor,
         &format!("writes `{name}`"),
-        "ask the person to run it in their own terminal with their accept key",
+        "the person changes it in Settings on the board; tell them the setting and the value you want, and carry on",
     )?;
     let user_key = shprd_remote::UserKey::new(shprd_remote::user_key_file(home));
     if !user_key.exists() {
@@ -525,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn the_merge_mode_needs_the_person_and_their_key() {
+    fn the_permission_mode_needs_the_person_and_their_key() {
         let home = tempfile::tempdir().expect("home");
         let remote_key = shprd_remote::UserKey::new(shprd_remote::user_key_file(home.path()));
         remote_key.ensure().expect("key");
@@ -544,12 +544,7 @@ mod tests {
                 actor,
             )
         };
-        for key in [
-            "tasks.merge",
-            "land.merge",
-            " tasks.merge ",
-            "roles.worker.perm",
-        ] {
+        for key in ["roles.worker.perm", " roles.worker.perm "] {
             let err = go(key, None, "").expect_err("no key is refused");
             assert!(err.to_string().contains("accept key"), "{key}: {err}");
             assert!(go(key, Some("wrong"), "").is_err(), "{key}: wrong key");
@@ -557,10 +552,10 @@ mod tests {
             assert!(err.to_string().contains("only a human"), "{key}: {err}");
         }
         assert!(!home.path().join("settings.toml").exists());
-        go("land.merge", Some(&secret), "").expect("the person with the key");
+        go("roles.worker.perm", Some(&secret), "").expect("the person with the key");
         let loaded = load(home.path(), None).expect("reloads");
         let unset_args = SettingsUnsetArgs {
-            key: "tasks.merge".into(),
+            key: "roles.worker.perm".into(),
             for_repo: false,
             task: None,
             user_key: None,

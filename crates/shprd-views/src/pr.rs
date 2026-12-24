@@ -67,6 +67,16 @@ pub fn pr_body_flagged(state: &RunState, events: &[Event], protected: &[String])
     }
 
     out.push(String::new());
+    out.push("## Screenshots".to_string());
+    out.push(String::new());
+    let screenshots = screenshot_lines(&tasks);
+    if screenshots.is_empty() {
+        out.push("none".to_string());
+    } else {
+        out.extend(screenshots);
+    }
+
+    out.push(String::new());
     out.push("## Protected paths".to_string());
     out.push(String::new());
     out.push(shprd_core::gate::protected_line(protected).unwrap_or_else(|| "none".to_string()));
@@ -126,6 +136,27 @@ pub fn pr_body_flagged(state: &RunState, events: &[Event], protected: &[String])
         }
     }
     out.join("\n")
+}
+
+/// One bullet per task that handed in screenshots: the names of its image
+/// proofs, so the person checks them here when a text-only reviewer could not.
+fn screenshot_lines(tasks: &[&Task]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for task in tasks {
+        let Some(report) = task.latest_attempt().and_then(|a| a.report.as_ref()) else {
+            continue;
+        };
+        let names: Vec<String> = report
+            .proofs
+            .iter()
+            .filter(|proof| shprd_core::event::is_image_proof(proof))
+            .map(|proof| format!("`{}`", cell(proof)))
+            .collect();
+        if !names.is_empty() {
+            lines.push(format!("- {}: {}", task.id, names.join(", ")));
+        }
+    }
+    lines
 }
 
 /// One bullet per landed task: its one-line summary, how its review went, and
@@ -1058,6 +1089,32 @@ mod tests {
             pr_body(&fixture::many_tasks(1), &[]).contains("## Dropped\n\nnone"),
             "a run that dropped nothing says none"
         );
+    }
+
+    #[test]
+    fn the_run_body_lists_each_tasks_screenshots() {
+        let mut state = fixture::state();
+        let none = pr_body(&state, &[]);
+        assert!(none.contains("## Screenshots\n\nnone"), "{none}");
+        let report = state
+            .task_mut("M1.1")
+            .and_then(|t| t.attempts.last_mut())
+            .and_then(|a| a.report.as_mut());
+        match report {
+            Some(report) => {
+                report.proofs = vec![
+                    ".shprd/proof/ui.png".to_string(),
+                    ".shprd/proof/run.txt".to_string(),
+                ];
+            }
+            None => panic!("the fixture's M1.1 has a report"),
+        }
+        let body = pr_body(&state, &[]);
+        assert!(
+            body.contains("## Screenshots\n\n- M1.1: `.shprd/proof/ui.png`"),
+            "{body}"
+        );
+        assert!(!body.contains("run.txt"), "{body}");
     }
 
     #[test]

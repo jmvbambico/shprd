@@ -66,6 +66,7 @@ struct Fixture {
     token: String,
     state: TempDir,
     _repo: TempDir,
+    _home: TempDir,
     clock: Arc<FakeClock>,
 }
 
@@ -78,8 +79,11 @@ impl Fixture {
         let state = tempfile::tempdir().expect("state dir");
         let app =
             App::prepare(repo.path(), PORT, &Actor::Human, state.path(), None).expect("prepare");
+        let home = tempfile::tempdir().expect("home dir");
         let clock = FakeClock::at(1_700_000_000_000);
-        let app = app.with_clock(clock.clone());
+        let app = app
+            .with_clock(clock.clone())
+            .with_home(home.path().to_path_buf());
         let token = std::fs::read_to_string(app.info().token_path)
             .expect("the token file")
             .trim()
@@ -89,6 +93,7 @@ impl Fixture {
             token,
             state,
             _repo: repo,
+            _home: home,
             clock,
         }
     }
@@ -964,6 +969,41 @@ async fn the_password_file_path_is_not_told_to_a_browser_session() {
         "a browser is not told the path: {:?}",
         session.body
     );
+}
+
+/// A browser may set the very first password (the web Accept card's inline
+/// field), and never change or clear one that exists.
+#[tokio::test]
+async fn a_browser_session_sets_only_the_first_password() {
+    let fixture = Fixture::new().with_password();
+    let id = fixture.login(PASSWORD).await;
+    let cookie = Fixture::cookie(&id);
+    let write = |body: serde_json::Value| {
+        Call::post("/api/password", body)
+            .with_cookie(&cookie)
+            .with_origin(ORIGIN)
+            .with_write_header()
+    };
+    // A password exists: a browser cannot change or clear it.
+    let changed = fixture
+        .send(write(
+            json!({"password": "a different long password", "current": PASSWORD}),
+        ))
+        .await;
+    assert_eq!(changed.status, StatusCode::CONFLICT, "{:?}", changed.body);
+    let cleared = fixture
+        .send(write(json!({"clear": true, "current": PASSWORD})))
+        .await;
+    assert_eq!(cleared.status, StatusCode::CONFLICT, "{:?}", cleared.body);
+    // None set (file removed by hand): the first one may be set from the browser.
+    let file = PasswordStore::new(fixture.state.path())
+        .path()
+        .to_path_buf();
+    std::fs::remove_file(&file).expect("the file goes");
+    let set = fixture
+        .send(write(json!({"password": "a first long password 2099"})))
+        .await;
+    assert_eq!(set.status, StatusCode::OK, "{:?}", set.body);
 }
 
 /// NS10 (rest of S32): a stale session may not chat, answer an ask or add a

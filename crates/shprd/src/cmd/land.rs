@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::anyhow;
 use shprd_core::config::{self, Config, MergePolicy};
-use shprd_core::event::{Event, EventKind, LandOutcome, ResourceAction, ResourceKind};
+use shprd_core::event::{Actor, Event, EventKind, LandOutcome, ResourceAction, ResourceKind};
 use shprd_core::rules;
 use shprd_core::state::{RunState, Task, TaskStatus};
 #[cfg(any(test, debug_assertions))]
@@ -63,6 +63,9 @@ const SHORT_SHA: usize = 7;
 
 /// Lands one task, or with no task opens the run's pull request.
 pub fn land_verb(ctx: &Ctx, args: &LandArgs, home: Option<&Path>) -> Result<(), CliError> {
+    // Before anything slow: a landing an agent may not record is refused in
+    // seconds, not after the long pre-push check.
+    require_may_record(ctx)?;
     if let Some(task) = &args.task {
         return land_task(ctx, args, home, task);
     }
@@ -139,6 +142,27 @@ pub fn land_verb(ctx: &Ctx, args: &LandArgs, home: Option<&Path>) -> Result<(), 
         return merge(ctx, &config, &home, &worktree, &head);
     }
     open(ctx, &home, &state, &events, &worktree, &integrated)
+}
+
+/// Refuses at once unless the actor may record a landing and its pull request:
+/// a human, the orchestrator (a coordinator session) or the engine.
+///
+/// The log refuses the same record after the pre-push check and the push, so
+/// asking here keeps a refusal from costing minutes.
+fn require_may_record(ctx: &Ctx) -> Result<(), CliError> {
+    if matches!(
+        ctx.actor,
+        Actor::Human | Actor::Orchestrator | Actor::Engine
+    ) {
+        return Ok(());
+    }
+    let name = crate::ctx::actor_name(&ctx.actor);
+    Err(CliError::Invalid(anyhow!(
+        "`shprd land` records the pull request, and only the person, the run's coordinator or \
+         shprd itself may do that; this session acts as {name}. Ask the coordinator to land it, \
+         or have the person run `shprd land` from their own terminal. Nothing was checked or \
+         pushed."
+    )))
 }
 
 /// Where the run's work stands against the forge and the release target.
@@ -422,7 +446,9 @@ fn land_task(
         checks_accepted: rules::accepted_failed_ci(task),
     };
     let forge = forge(&worktree, &gh_user(&home, &ctx.root))?;
-    let policy = config.land.policy_for(&base);
+    // A task's landing never waits for a person: only the run's own pull
+    // request into a protected branch does.
+    let policy = config.land.merge;
     let landed = match land::land(forge.as_ref(), &git, &landing, policy, approved) {
         Ok(landed) => landed,
         // A branch that clashes with what landed after it is closed out and
@@ -492,7 +518,8 @@ fn land_task_local(
     // meanwhile would move the branch under the merge.
     let _lock = run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run.run_id)?;
     let layout = resolve_layout(Some(&home), &ctx.root)?;
-    let policy = config.land.policy_for(&run.integration_branch);
+    // A task's landing never waits for a person (see the forge landing above).
+    let policy = config.land.merge;
     // A repository with no remote lands on the branch the person's own
     // checkout is on, so the work is in their folder without a manual merge.
     if let Some(target) = land::checkout_target(&ctx.root, &run.integration_branch) {

@@ -106,6 +106,21 @@ export function failedGate(state: SnapshotDto | null, task: string): { gate: str
   return { gate: gate.gate, words: clip(gate.findings[0]?.title ?? `${gate.gate} failed`) };
 }
 
+/**
+ * The toast for a task the board's dialog just added: it says whether the task
+ * started or is waiting, in the words the coordinator uses for the same thing,
+ * so the two ways of adding a task read alike.
+ */
+export function addedNews(task: string, title: string, started: boolean): NewsItem {
+  return {
+    id: `added:${task}`,
+    level: "success",
+    title: `${task} · ${started ? "Added and started" : "Added, waiting for Start"}`,
+    body: clip(title),
+    task,
+  };
+}
+
 /** The toasts a batch of change events asks for, newest last. */
 export function newsItems(changes: EventNoticeDto[], state: SnapshotDto | null): NewsItem[] {
   const items: NewsItem[] = [];

@@ -122,12 +122,9 @@ shprd doctor                 # CLIs, sign-ins, git, gh; says what to fix
    workers), with model, effort and access per role, for every repository or
    just this one. Settings › Look has the layout options (pane gaps, space
    marks).
-6. **Set a login password** (needed to Accept work, and for the web app), at a
-   terminal so it never travels over the web:
-
-   ```
-   shprd web password set
-   ```
+6. **Accept works as soon as you are in the desktop**: no password needed. Set
+   a **login password** only for the web app and phone (footer › **shprd** ›
+   Settings › Remote), or inline from the Accept card there.
 
 7. **Ask for something** in the chat. Tasks appear in the Tasks panel; when one
    is ready, review it and press **Accept**.
@@ -151,10 +148,10 @@ shprd doctor                 # CLIs, sign-ins, git, gh; says what to fix
 #### Phone and browser (optional)
 
 The web app shows the same board, chat and Accept from anywhere, behind the
-login password from step 6:
+login password (step 6):
 
 ```
-shprd web up                # tailscale by default; or --tunnel cloudflared|ngrok|tunnl
+shprd web up                # this machine's local network IP by default; or --tunnel cloudflared|ngrok|tailscale|tunnl
 shprd web status --show-url
 shprd web down
 ```
@@ -195,7 +192,7 @@ access through the shprd web app, tuios-web or SSH.
 | The **shprd** layout is missing in Herdr | run `shprd install herdr-desktop` again; it also puts back a layout Herdr pruned |
 | The install stops on a clash | a file or key it wants is yours; it names each one and writes nothing; move it aside or keep yours |
 | The footer says the service did not answer | `shprd doctor`, then reopen the space |
-| Accept asks for a password you never set | `shprd web password set` at a terminal |
+| Accept from the web asks for a password you never set | the Accept card offers to set it right there; on the desktop Accept needs none |
 | An agent shows as not signed in | sign in with that CLI, then `shprd roster` |
 
 ## What it does
@@ -210,7 +207,7 @@ access through the shprd web app, tuios-web or SSH.
   the diff and the contract and decides. Whether work may land is decided by
   rules, not by a model's mood.
 - **You stay in charge.** Accept, Reopen, Drop and Override are yours, guarded
-  by your login password. Changes to protected paths are flagged before you
+  by your Herdr window (no password) or your login password (web). Changes to protected paths are flagged before you
   accept.
 - **Strays come back.** When an agent runs out of quota, stalls or exits,
   shprd notices, keeps its work and hands the task to the next agent in line.

@@ -11,7 +11,7 @@ import type { SettingsAlsoDto } from "./SettingsAlsoDto";
  */
 export type SettingsPutDto = { 
 /**
- * The key to write, e.g. `tasks.merge`.
+ * The key to write, e.g. `tasks.must_fix`.
  */
 key: string, 
 /**

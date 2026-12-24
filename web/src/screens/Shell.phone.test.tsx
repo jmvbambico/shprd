@@ -239,6 +239,6 @@ describe("the phone: needs-you strip and Review", () => {
     const dialog = await screen.findByRole("dialog", { name: /SHP-2/ });
     expect(dialog.className).toContain("sheet");
     expect((await screen.findByTestId("accept-space")).textContent).toContain("shprd");
-    expect(screen.getByRole("button", { name: "Accept" })).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
   });
 });

@@ -12,7 +12,6 @@ use std::time::{Duration, SystemTime};
 
 use shprd_agents::spec::TranscriptFormat;
 use shprd_agents::transcript::cwd_slug;
-use shprd_core::config::MergePolicy;
 use shprd_core::event::{Actor, Event, EventKind, Finding, ReportStatus, Severity};
 use shprd_core::gate::{REVIEW_GATE, findings_repeat};
 use shprd_core::log::{Clock, SystemClock};
@@ -169,7 +168,19 @@ pub(crate) fn close_stale_asks(
         // is the person's: it stays open so their answer is recorded and the
         // next attempt's brief carries it. It closes when it expires, or when
         // its task lands or is dropped.
+        // The one exception: the person answered it in the worker's own
+        // terminal (or the coordinator relayed an answer there) and the
+        // worker carried on. The worker's record holds that answer, so the
+        // card closes with it instead of staying a stale Needs you.
         if record.kind == shprd_core::ask::AskKind::Question {
+            let Some(answer) = state
+                .tasks
+                .get(task)
+                .and_then(|task| terminal_answer(env, task, &record.text, record.created_at_ms))
+            else {
+                continue;
+            };
+            close_with_answer(&queue, &engine, task, ask, answer, now_ms, lines);
             continue;
         }
         // A card with an owner closes only when that process has gone: a live
@@ -192,20 +203,77 @@ pub(crate) fn close_stale_asks(
         // The card closes with its own reason, never a refusal or choice nobody
         // made; nothing is committed when the queue write fails.
         let answer = shprd_core::state::CLOSED_PROMPT_GONE.to_string();
-        if let Err(err) = queue.close(task, ask, &answer, now_ms) {
-            eprintln!("warning: could not close the card {ask} of {task}: {err}");
-            continue;
-        }
-        match engine.commit(EventKind::AskAnswered {
-            task: task.clone(),
-            ask: ask.clone(),
-            answer,
-        }) {
-            Ok(_) => lines.push(format!(
-                "closed the card {ask} of {task}: its prompt is gone"
-            )),
-            Err(err) => eprintln!("warning: could not close the card {ask} of {task}: {err}"),
-        }
+        close_with_answer(&queue, &engine, task, ask, answer, now_ms, lines);
+    }
+}
+
+/// The most of the end of a worker's record read for an answer.
+const RECORD_TAIL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// What the person answered to the question `text` in the worker's own
+/// terminal, read from its Claude Code record, or `None` when the record shows
+/// no answer (or no record is readable).
+fn terminal_answer(
+    env: &SpawnEnv<'_>,
+    task: &Task,
+    text: &str,
+    raised_at_ms: u64,
+) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let attempt = task.attempts.last()?;
+    let slug = cwd_slug(TranscriptFormat::ClaudeJsonl, Path::new(&attempt.worktree));
+    let dir = env
+        .transcript_roots
+        .claude_dir()
+        .join("projects")
+        .join(slug);
+    let mut file = std::fs::File::open(newest_jsonl(&dir)?).ok()?;
+    // A record not written since the card was raised holds no answer to it.
+    let written = file.metadata().ok()?.modified().ok()?;
+    let written_ms = written
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|since| since.as_millis() as u64)?;
+    if written_ms < raised_at_ms {
+        return None;
+    }
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(RECORD_TAIL_BYTES)))
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    shprd_agents::transcript::claude_answered_question(&bytes, text, raised_at_ms)
+}
+
+/// Closes one card in the queue and the log with `answer`, as the engine.
+///
+/// Nothing is committed when the queue write fails.
+fn close_with_answer(
+    queue: &shprd_core::ask::AskQueue,
+    engine: &Ctx,
+    task: &str,
+    ask: &str,
+    answer: String,
+    now_ms: u64,
+    lines: &mut Vec<String>,
+) {
+    if let Err(err) = queue.close(task, ask, &answer, now_ms) {
+        eprintln!("warning: could not close the card {ask} of {task}: {err}");
+        return;
+    }
+    let closed_by_pane = answer == shprd_core::state::CLOSED_PROMPT_GONE;
+    match engine.commit(EventKind::AskAnswered {
+        task: task.to_string(),
+        ask: ask.to_string(),
+        answer,
+    }) {
+        Ok(_) if closed_by_pane => lines.push(format!(
+            "closed the card {ask} of {task}: its prompt is gone"
+        )),
+        Ok(_) => lines.push(format!(
+            "closed the card {ask} of {task}: answered in the worker's terminal"
+        )),
+        Err(err) => eprintln!("warning: could not close the card {ask} of {task}: {err}"),
     }
 }
 
@@ -906,7 +974,6 @@ impl Watcher {
             })
             .collect();
         let run = Run {
-            merge: tasks.merge,
             review_rounds: tasks.review_rounds,
             allowances: &allowances,
             must_fix: tasks.must_fix,
@@ -1071,9 +1138,6 @@ const REVIEW_START_GRACE_MS: u64 = 2 * 60_000;
 /// What the watch knows about the run when it decides which news to send.
 #[derive(Debug, Clone, Copy)]
 struct Run<'a> {
-    /// The run's merge policy, which the passed-review line states so the
-    /// notice and the tick agree about who lands the task.
-    merge: MergePolicy,
     /// The review rounds a task may spend (`tasks.review_rounds`); 0 is review off.
     review_rounds: u32,
     /// The allowance of a task a coordinator granted rounds to
@@ -1172,7 +1236,7 @@ fn review_requested_for(events: &[Event], task: &str, attempt: u32) -> bool {
 ///
 /// Which news wakes the coordinator is decided in one place,
 /// [`NewsEvent::reaches_coordinator`]: this only names the kind each log event
-/// is and asks that list. A passed review under `ask`, an escalation, a
+/// is and asks that list. An escalation, a
 /// hand-in whose review has not started after a grace, and a failed review
 /// whose rounds are spent are "needs you"; every other hand-in or failed review
 /// is routine (the tick starts the review, or sends the task back).
@@ -1185,11 +1249,6 @@ fn action_line(
 ) -> Option<String> {
     let kind = &event.kind;
     let news = match kind {
-        EventKind::GatePassed { gate, .. }
-            if gate == REVIEW_GATE && run.merge == MergePolicy::Ask =>
-        {
-            NewsEvent::NeedsYou
-        }
         EventKind::Escalated { .. } => NewsEvent::NeedsYou,
         EventKind::Reported {
             status: ReportStatus::Completed,
@@ -1218,11 +1277,6 @@ fn action_line(
         return None;
     }
     match kind {
-        EventKind::GatePassed { .. } => Some(format!(
-            "[{task}] review passed: it is ready to land, and its merge policy is ask: \
-             tell the person to Review and Accept it in the Tasks pane (they never type \
-             a command){asked}"
-        )),
         EventKind::Reported { .. } => Some(format!(
             "[{task}] handed in, but its review has not started: ask the human whether to \
              retry the review or take it as it is (the tick has not requested one){asked}"
@@ -5495,10 +5549,9 @@ project_dirs = []
     }
 
     /// A run with the default two review rounds, and a clock far past any grace.
-    fn run(merge: MergePolicy) -> Run<'static> {
+    fn run() -> Run<'static> {
         static NONE: BTreeMap<String, u32> = BTreeMap::new();
         Run {
-            merge,
             review_rounds: 2,
             allowances: &NONE,
             must_fix: Severity::Major,
@@ -5529,10 +5582,10 @@ project_dirs = []
             )
         };
         let events = vec![failed(1, 1, "one"), failed(2, 2, "two")];
-        let spent = review_stall(&events, "T1", run(MergePolicy::Auto));
+        let spent = review_stall(&events, "T1", run());
         assert_eq!(spent.as_deref(), Some("no round is left"));
         let granted: BTreeMap<String, u32> = BTreeMap::from([("T1".to_string(), 4)]);
-        let mut with_grant = run(MergePolicy::Auto);
+        let mut with_grant = run();
         with_grant.allowances = &granted;
         assert_eq!(review_stall(&events, "T1", with_grant), None);
         let repeat = vec![failed(1, 1, "same"), failed(2, 2, "same")];
@@ -5579,43 +5632,14 @@ project_dirs = []
         );
         // Routine: the tick lands it (or sends it back) by itself, so neither a
         // passed review under `auto` nor a failed one is typed into the chat.
-        let passed = notices(
-            &[plan.clone(), review(true, 2)],
-            None,
-            run(MergePolicy::Auto),
-        );
+        let passed = notices(&[plan.clone(), review(true, 2)], None, run());
         assert!(passed.is_empty(), "{passed:?}");
-        let failed = notices(
-            &[plan.clone(), review(false, 2)],
-            None,
-            run(MergePolicy::Auto),
-        );
+        let failed = notices(&[plan.clone(), review(false, 2)], None, run());
         assert!(failed.is_empty(), "{failed:?}");
-        // Under `ask` the person is the one who lands it, and in the desktop nobody
-        // types a command: the line tells the coordinator to point at the Accept button.
-        let asked = notices(
-            &[plan.clone(), review(true, 2)],
-            None,
-            run(MergePolicy::Ask),
-        );
-        assert_eq!(asked.len(), 1, "{asked:?}");
-        assert!(
-            asked[0]
-                .line
-                .contains("Review and Accept it in the Tasks pane"),
-            "{}",
-            asked[0].line
-        );
-        assert!(
-            !asked[0].line.contains("shprd approve"),
-            "{}",
-            asked[0].line
-        );
-        assert!(
-            !asked[0].line.contains("shprd agent integrate"),
-            "the pre-M9 flow is gone: {}",
-            asked[0].line
-        );
+        // A passed review is never typed into the chat either way: no task waits
+        // for the person, so the coordinator is not told to point at an Accept.
+        let ran = notices(&[plan.clone(), review(true, 2)], None, run());
+        assert!(ran.is_empty(), "{ran:?}");
         let integrated = notices(
             &[
                 plan,
@@ -5628,7 +5652,7 @@ project_dirs = []
                 ),
             ],
             None,
-            run(MergePolicy::Auto),
+            run(),
         );
         assert_eq!(integrated.len(), 1, "{integrated:?}");
         assert_eq!(
@@ -5815,6 +5839,100 @@ project_dirs = []
             .unwrap_or_else(|err| panic!("{err}"))
             .unwrap_or_else(|| panic!("the landed task's card has an answer file: {lines:?}"));
         assert_eq!(closed.text, "a");
+    }
+
+    /// SHP-23: a question the person answered in the worker's own terminal (or
+    /// the coordinator relayed there) closes its card with that answer once the
+    /// worker's record shows it; a question still waiting stays open.
+    #[test]
+    fn a_question_answered_in_the_workers_terminal_closes_its_card() {
+        use shprd_core::ask::{Ask, AskKind, AskQueue};
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = scratch.env(&ctx, &["sh", "pi"]);
+        env.transcript_roots = shprd_agents::transcript::Roots::new(scratch.home.path(), None);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+        let worktree = state.tasks["T1"].attempts[0].worktree.clone();
+        let queue = AskQueue::for_repo(&ctx.root);
+        // "late" has the words of an old, answered dialog but was raised long
+        // after it (by `ask raise`, with no dialog of its own): it stays open.
+        for (id, text, at) in [
+            ("answered", "Which host?", 1_000),
+            ("waiting", "Which port?", 1_000),
+            ("late", "Which host?", 1_000_000_000_000),
+        ] {
+            let ask = Ask::new(id, "T1", AskKind::Question, text, at)
+                .with_options(vec!["a".to_string(), "b".to_string()])
+                .expires_at(4_102_444_800_000);
+            queue.raise(&ask).unwrap_or_else(|err| panic!("{err}"));
+            ctx.commit(EventKind::AskRaised {
+                task: "T1".to_string(),
+                ask: id.to_string(),
+                ask_kind: AskKind::Question,
+                text: text.to_string(),
+                options: vec!["a".to_string(), "b".to_string()],
+                created_at_ms: at,
+                expires_at_ms: Some(4_102_444_800_000),
+            })
+            .unwrap_or_else(|err| panic!("{err}"));
+        }
+        // The worker's record: both questions asked, only the first answered
+        // (in words that are not one of the card's choices).
+        let call = |id: &str, question: &str| {
+            serde_json::json!({"type": "assistant", "timestamp": "1970-01-01T00:00:01Z",
+                "message": {"role": "assistant",
+                "content": [{"type": "tool_use", "id": id, "name": "AskUserQuestion",
+                "input": {"questions": [{"header": "Q", "question": question,
+                    "multiSelect": false, "options": [{"label": "a", "description": ""}]}]}}]}})
+        };
+        let result = serde_json::json!({"type": "user", "message": {"role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "t1", "content":
+            "User has answered your questions: \"Which host?\"=\"use the second one\". You can now continue with the user's answers in mind."}]}});
+        let slug = cwd_slug(TranscriptFormat::ClaudeJsonl, Path::new(&worktree));
+        let dir = env
+            .transcript_roots
+            .claude_dir()
+            .join("projects")
+            .join(slug);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|err| panic!("{err}"));
+        std::fs::write(
+            dir.join("s.jsonl"),
+            format!(
+                "{}\n{}\n{}\n",
+                call("t1", "Which host?"),
+                call("t2", "Which port?"),
+                result
+            ),
+        )
+        .unwrap_or_else(|err| panic!("{err}"));
+
+        let mut watcher = Watcher::new(Policy::default());
+        let lines = watcher.sweep(&mux, &env, 1_700_000_000_000);
+        let (state, _) = ctx.load().unwrap_or_else(|err| panic!("{err}"));
+        let answer_of = |id: &str| {
+            state.asks[&("T1".to_string(), id.to_string())]
+                .answer
+                .as_ref()
+                .map(|a| a.text.clone())
+        };
+        assert_eq!(
+            answer_of("answered").as_deref(),
+            Some("use the second one"),
+            "{lines:?}"
+        );
+        assert_eq!(answer_of("waiting"), None, "a waiting question stays open");
+        assert_eq!(
+            answer_of("late"),
+            None,
+            "an older dialog's answer is not its"
+        );
+        let closed = queue
+            .answer_of("T1", "answered")
+            .unwrap_or_else(|err| panic!("{err}"))
+            .unwrap_or_else(|| panic!("the queue holds the answer too"));
+        assert_eq!(closed.text, "use the second one");
     }
 
     /// NS24: only the lines under the last marker count, so an answered prompt

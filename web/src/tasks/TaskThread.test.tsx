@@ -82,6 +82,21 @@ describe("TaskThread", () => {
     expect(screen.getByText("Start of conversation")).toBeDefined();
   });
 
+  it("shows the coordinator's answer to the worker's question under the status line", () => {
+    open([
+      task("T1", "working", {
+        coordinator_ask: { id: "q1", question: "Keep two arguments?", answer: "Keep two arguments" },
+      }),
+    ]);
+    expect(screen.getByText("Coordinator answered: Keep two arguments (asked: Keep two arguments?)")).toBeDefined();
+    cleanup();
+    open([task("T1", "working", { coordinator_ask: { id: "q1", question: "Keep two arguments?" } })]);
+    expect(screen.getByText("Asked the coordinator: Keep two arguments?")).toBeDefined();
+    cleanup();
+    open([task("T1", "working")]);
+    expect(document.querySelector("[data-coordinator]")).toBeNull();
+  });
+
   it("says when there is nothing yet, and when the chat cannot be read", async () => {
     const quiet = { ...chatPage, messages: [], note: "claude has not written a session yet" };
     open([task("T1", "working")], {}, { "GET /api/chat": json(200, quiet) });
@@ -93,13 +108,13 @@ describe("TaskThread", () => {
 
   it("Review shows only for work that is ready, and opens the card", () => {
     const { props } = open([task("T1", "ready", { attempts: [attemptWithReport()] })]);
-    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    fireEvent.click(screen.getByRole("button", { name: "Review" }));
     expect(props.onReview).toHaveBeenCalledWith("T1");
     fireEvent.click(screen.getByRole("button", { name: "‹ Tasks" }));
     expect(props.onBack).toHaveBeenCalled();
     cleanup();
     open([task("T1", "working")]);
-    expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Review" })).toBeNull();
   });
 
   it("puts the question card in the timeline and answers with a choice", async () => {

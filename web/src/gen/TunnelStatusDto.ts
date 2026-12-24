@@ -42,7 +42,7 @@ at: number,
  */
 version?: string, 
 /**
- * Whether a login password is set: without one, no public provider starts.
+ * Whether a login password is set: without one, only Tailscale starts.
  */
 password_set: boolean, 
 /**

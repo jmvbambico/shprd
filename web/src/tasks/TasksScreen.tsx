@@ -16,12 +16,14 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 
 import { ApiError, type ApiClient } from "../api/client";
-import type { NewTaskDto, TaskDto, TaskModeDto } from "../gen";
+import type { AskDto, NewTaskDto, TaskDto, TaskModeDto } from "../gen";
 import { APPROVE_NOTE, counts, filterChips, isLive, listView, look, modeLabel, newTask, prSummary, progressOf, ref, rowActions, secondLine, STATUS } from "./board";
 import { InlinePassword } from "../screens/InlinePassword";
 import { Glyph } from "./Glyph";
-import { RunStrip, StartRunBlock } from "./RunStrip";
+import { NO_TASKS, RunStrip } from "./RunStrip";
 import { reason, type Board } from "./useBoard";
+import { addedNews, type NewsItem } from "./toasts";
+import { ReleaseFlowCard } from "./ReleaseFlowCard";
 
 /** What the screen needs. */
 export interface TasksScreenProps {
@@ -113,6 +115,8 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
   // The verb the service refused for a stale password: sent again once the person
   // has entered it, so the tap they made is not lost.
   const refused = useRef<{ task: TaskDto; action: "task.start" | "task.retry" | "task.reopen" | "task.stop" | "task.accept" } | null>(null);
+  // A proposal's answer the service refused for a stale password, sent again likewise.
+  const refusedAnswer = useRef<{ task: TaskDto; ask: string; answer: string } | null>(null);
   const seen = useRef(reauthed);
   useEffect(() => {
     if (reauthed === seen.current) {
@@ -124,6 +128,11 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
     if (again) {
       void verb(again.task, again.action);
     }
+    const answerAgain = refusedAnswer.current;
+    refusedAnswer.current = null;
+    if (answerAgain) {
+      void answerProposal(answerAgain.task, answerAgain.ask, answerAgain.answer);
+    }
     // `verb` closes over the board only through `reload`; the count is the trigger.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reauthed]);
@@ -134,8 +143,34 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
     if (reauthCancelled !== cancelledSeen.current) {
       cancelledSeen.current = reauthCancelled;
       refused.current = null;
+      refusedAnswer.current = null;
     }
   }, [reauthCancelled]);
+
+  /** Answers a coordinator's proposal from its row: Confirm runs the verb, Decline leaves it. */
+  async function answerProposal(task: TaskDto, ask: string, answer: string) {
+    if (sending.current.has(task.id)) {
+      return;
+    }
+    sending.current.add(task.id);
+    setActionError(null);
+    try {
+      await client.answerAsk({ task: task.id, ask, answer });
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.code === "reauth") {
+        refusedAnswer.current = { task, ask, answer };
+      }
+      setActionError(`${task.id}: ${reason(failure)}`);
+    } finally {
+      sending.current.delete(task.id);
+    }
+    // A refused answer (already answered, expired) leaves a dead card: read the board again either way.
+    try {
+      await board.reload();
+    } catch {
+      // The refusal stays on the screen.
+    }
+  }
 
   async function verb(task: TaskDto, action: "task.start" | "task.retry" | "task.reopen" | "task.stop" | "task.accept") {
     if (sending.current.has(task.id)) {
@@ -194,8 +229,6 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
           </button>
         ) : null}
       </header>
-
-      <RunStrip client={client} board={board} />
 
       {noRun ? null : (
       <>
@@ -272,12 +305,16 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
             {actionError}
           </p>
         ) : null}
+        {state?.release_flow ? (
+          <ReleaseFlowCard client={client} flow={state.release_flow} onAnswered={() => board.reload()} />
+        ) : null}
         {adding ? (
           <AddTask
             client={client}
             known={(board.state?.tasks ?? []).filter(isLive).map((task) => task.id)}
-            onDone={async () => {
+            onDone={async (told) => {
               setAdding(false);
+              board.tell(told);
               await board.reload();
             }}
             onCancel={() => setAdding(false)}
@@ -297,7 +334,7 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
             </button>
           </div>
         ) : state !== null && state.run === null ? (
-          <StartRunBlock client={client} board={board} />
+          <p className="note">{NO_TASKS}</p>
         ) : (state?.tasks ?? []).length === 0 && view.groups.length === 0 && !searching ? (
           <div className="note">
             <p>No tasks yet.</p>
@@ -344,7 +381,7 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
                   {group.shut ? null : (
                     <ul className="tasks-rows">
                       {group.tasks.map((task) => (
-                        <TaskRow key={task.id} task={task} onOpen={onOpen} onReview={onReview} onDrop={onDrop} onVerb={verb} />
+                        <TaskRow key={task.id} task={task} asks={state?.asks ?? null} onOpen={onOpen} onReview={onReview} onDrop={onDrop} onVerb={verb} onAnswer={answerProposal} />
                       ))}
                       {(group.runWide ?? []).map((need) => (
                         <li key={`run-wide:${need.key}`} className="task-row" data-status="needs_you" data-row="run-wide">
@@ -439,6 +476,8 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
           </>
         )}
       </div>
+
+      <RunStrip client={client} board={board} />
     </section>
   );
 }
@@ -475,19 +514,23 @@ function Chip({
 /** One task: a two-line row, its glyph at the left, the act at the end. */
 function TaskRow({
   task,
+  asks,
   onOpen,
   onReview,
   onDrop,
   onVerb,
+  onAnswer,
 }: {
   task: TaskDto;
+  asks: readonly AskDto[] | null;
+  onAnswer: (task: TaskDto, ask: string, answer: string) => void;
   onOpen: (id: string) => void;
   onReview: (id: string) => void;
   onDrop?: (id: string) => void;
   onVerb: (task: TaskDto, action: "task.start" | "task.retry" | "task.reopen" | "task.stop" | "task.accept") => void;
 }) {
   const shape = look(task);
-  const acts = rowActions(task);
+  const acts = rowActions(task, asks);
   const mains = acts.filter((a) => a.id !== "drop");
   const drop = acts.find((a) => a.id === "drop");
   return (
@@ -520,13 +563,15 @@ function TaskRow({
       </button>
       {mains.map((act) => (
         <button
-          key={act.id}
+          key={`${act.id}:${act.label}`}
           type="button"
           className="pill"
           data-act={act.id}
           aria-label={`${act.label} ${task.id}`}
           onClick={() => {
-            if (act.action === null) {
+            if (act.id === "answer" && act.ask !== undefined && act.answer !== undefined) {
+              onAnswer(task, act.ask, act.answer);
+            } else if (act.action === null) {
               onReview(task.id);
             } else {
               onVerb(task, act.action);
@@ -563,7 +608,8 @@ function AddTask({
   client: ApiClient;
   /** The ids of the tasks on the board, which "After" may name. */
   known: readonly string[];
-  onDone: () => Promise<void>;
+  /** Called with the toast that says whether the task started or waits. */
+  onDone: (told: NewsItem) => Promise<void>;
   onCancel: () => void;
 }) {
   const [title, setTitle] = useState("");
@@ -605,8 +651,8 @@ function AddTask({
     setError(null);
     setHeld(null);
     try {
-      await client.addTask(body, { inlineReauth: true });
-      await onDone();
+      const reply = await client.addTask(body, { inlineReauth: true });
+      await onDone(addedNews(reply.task?.id ?? body.title, body.title, body.start));
     } catch (failure) {
       if (failure instanceof ApiError && failure.code === "reauth") {
         setHeld(body);

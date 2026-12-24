@@ -121,7 +121,6 @@ a live one is refused. The mods follow a restarted service, on the same port or 
 one.
 
 The remote settings are `web.tunnel` (the provider `shprd web up` uses without
-`--tunnel`), `web.stable`, `web.cloudflared_name` and `web.cloudflared_host` (the
-last two name a `cloudflared-named` tunnel and its hostname). A repository's
+`--tunnel`; `local` unless you changed it) and `web.stable`. A repository's
 committed settings file cannot set any `web.*` key: where a shell is exposed is
 your decision, not a cloned repo's.

@@ -45,6 +45,7 @@ pub fn dispatch(
         AgentCommand::Gate(args) => gate(ctx, &args),
         AgentCommand::ReviewVerdict(args) => crate::cmd::verdict::verdict_verb(ctx, &args, home),
         AgentCommand::Escalate(args) => escalate(ctx, &args),
+        AgentCommand::Answer(args) => crate::cmd::answer::answer_verb(ctx, &args),
         AgentCommand::Override(args) => override_rule(ctx, &args),
         AgentCommand::Integrate(args) => {
             crate::cmd::integrate::verb(&spawn::real_mux(), ctx, &args, home)
@@ -63,6 +64,7 @@ fn is_coordinator_verb(cmd: &AgentCommand) -> bool {
             | AgentCommand::Review(_)
             | AgentCommand::Handoff(_)
             | AgentCommand::Propose(_)
+            | AgentCommand::Answer(_)
     )
 }
 
@@ -123,6 +125,11 @@ fn task_add(ctx: &Ctx, args: &TaskAddArgs) -> Result<(), CliError> {
     // once never get the same one.
     // Added with --queue, the task is held in the same write; otherwise it starts.
     let event = ctx.commit_task_added(args.id.clone(), kind, args.queue, mode)?;
+    // A task that starts is started by the service now, not at its next
+    // interval: nobody has to run `shprd tick`.
+    if !args.queue {
+        shprd_server::tick::request_tick(&ctx.root);
+    }
     if !ctx.json
         && let EventKind::TaskAdded { task, .. } = &event.kind
     {
@@ -132,7 +139,7 @@ fn task_add(ctx: &Ctx, args: &TaskAddArgs) -> Result<(), CliError> {
     emit(ctx, &event)
 }
 
-/// Releases a queued task's hold, so the next `shprd tick` starts it.
+/// Releases a queued task's hold and asks the service for a pass, so it starts now.
 fn task_start(ctx: &Ctx, args: &TaskStartArgs) -> Result<(), CliError> {
     let state = ctx.state()?;
     let task = state.tasks.get(&args.task).ok_or_else(|| {
@@ -143,7 +150,7 @@ fn task_start(ctx: &Ctx, args: &TaskStartArgs) -> Result<(), CliError> {
     })?;
     if !task.held {
         if !ctx.json {
-            println!("task {} is not held: it starts on the next tick", args.task);
+            println!("task {} is not held: the service starts it", args.task);
         }
         return Ok(());
     }
@@ -151,8 +158,9 @@ fn task_start(ctx: &Ctx, args: &TaskStartArgs) -> Result<(), CliError> {
         task: args.task.clone(),
         held: false,
     })?;
+    shprd_server::tick::request_tick(&ctx.root);
     if !ctx.json {
-        println!("task {} released: it starts on the next tick", args.task);
+        println!("task {} released: the service starts it now", args.task);
     }
     emit(ctx, &event)
 }
@@ -872,8 +880,8 @@ fn run_engine_checks(
             args.task
         )));
     };
-    // The checks build in the run's shared cache, as the worker's own builds do.
-    let cache_env = build_cache_env(ctx, home, &worktree);
+    // The checks build in the task's own folder, as the worker's own builds do.
+    let cache_env = build_cache_env(ctx, home, &worktree, &args.task);
     let run_all = || -> Vec<CheckReport> {
         commands
             .iter()
@@ -952,6 +960,7 @@ fn build_cache_env(
     ctx: &Ctx,
     home: Option<&Path>,
     worktree: &Path,
+    task: &str,
 ) -> Vec<(String, Option<String>)> {
     use shprd_core::settings::Loaded;
 
@@ -974,6 +983,7 @@ fn build_cache_env(
         &layout,
         &repo_name,
         &run.run_id,
+        task,
     )
 }
 

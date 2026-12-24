@@ -350,11 +350,20 @@ fn ask_lines(state: &RunState) -> Vec<String> {
     asks.iter()
         .map(|ask| {
             let said = clock::clip(&ask.text, TEXT_CHARS);
+            let who = if state.answered_by_coordinator(&ask.task, &ask.id) {
+                "the coordinator"
+            } else {
+                "the person"
+            };
             match &ask.answer {
                 Some(answer) => format!(
-                    "  {}: asked \"{said}\", the person answered \"{}\"",
+                    "  {}: asked \"{said}\", {who} answered \"{}\"",
                     ask.task,
                     clock::clip(&answer.text, TEXT_CHARS)
+                ),
+                None if state.awaits_coordinator(&ask.task, &ask.id) => format!(
+                    "  {}: asked \"{said}\", waiting on the coordinator (answer it, or escalate it)",
+                    ask.task
                 ),
                 None => format!("  {}: asked \"{said}\", not answered yet", ask.task),
             }
@@ -766,15 +775,17 @@ fn asking_section(route: AskRoute) -> String {
         AskRoute::Hook => "\n## Asking the person\n\n\
             This program's CLI has an ask hook: ask with your CLI's own question tool (Claude Code: \
             `AskUserQuestion`, with 2-4 clear options and your recommendation first) and the hook \
-            turns it into a needs-you card the person answers, from the board or their phone. The \
-            tool waits until they do, so your next turn carries their answer.\n"
+            sends it to the coordinator, who answers it or, when the decision is the person's, \
+            passes it on as a card for them. The tool waits until it is answered, so your next turn \
+            carries the answer. A permission prompt for something destructive or outside your \
+            worktree always goes to the person.\n"
             .to_string(),
         AskRoute::Command => {
             let mut out = String::from(
                 "\n## Asking the person\n\n\
                  This program's CLI has no ask hook, so a question with its own question tool reaches \
-                 nobody: nothing turns it into a card and the person never sees it. Raise the card \
-                 yourself, from your worktree, and wait for the answer:\n\n",
+                 nobody: nothing sends it to the coordinator. Raise it yourself, from your \
+                 worktree, and wait for the answer:\n\n",
             );
             out.push_str("```\n");
             out.push_str("shprd ask raise --kind question \\\n");
@@ -784,9 +795,11 @@ fn asking_section(route: AskRoute) -> String {
             );
             out.push_str("```\n\n");
             out.push_str(
-                "It blocks until the person answers, prints their answer on stdout and exits 0: carry \
-                 on with that answer. `--kind permission` asks to run a tool and `--kind plan` offers a \
-                 plan; a permission offers Allow and Deny and a plan Approve and Reject, unless you name your own options. If it exits non-zero, \
+                "It blocks until it is answered (by the coordinator, or by the person when the \
+                 coordinator passes it on), prints the answer on stdout and exits 0: carry on with \
+                 that answer. `--kind permission` asks the person to run a tool (a destructive or \
+                 out-of-worktree action always goes to the person) and `--kind plan` offers a plan \
+                 to the coordinator; a permission offers Allow and Deny and a plan Approve and Reject, unless you name your own options. If it exits non-zero, \
                  nobody answered within its wait (30 minutes by default; `--timeout-secs` changes it): the \
                  card stays open, so raise it again if the decision still blocks you, or hand in as \
                  `blocked` with the question in your summary.\n",
@@ -901,7 +914,6 @@ pub fn settings_block(
     }
     // (name, key, shown even when built in, value when nothing sets it)
     for (name, key, always, absent) in [
-        ("Merge", TaskKey::Merge, true, "ask"),
         ("Review rounds", TaskKey::ReviewRounds, true, "0 (off)"),
         ("Must fix", TaskKey::MustFix, true, "major"),
         ("Proof", TaskKey::Proof, true, "none"),
@@ -1126,7 +1138,7 @@ mod tests {
             },
             Value::Text("high".to_owned()),
         );
-        repo.set(Key::Task(TaskKey::Merge), Value::Text("checks".to_owned()));
+        repo.set(Key::Task(TaskKey::MustFix), Value::Text("major".to_owned()));
         file.repos.insert("shprd".to_owned(), repo);
         let mut task = Layer::new();
         task.set(
@@ -1273,9 +1285,8 @@ Each line ends with the layer that set it: `this task`, `this repo`, `you`, `the
 - Program: claude (this task)
 - Model: opus (you)
 - Effort: high (this repo)
-- Merge: checks (this repo)
 - Review rounds: 2 (you)
-- Must fix: major (built in)
+- Must fix: major (this repo)
 - Proof: on (built in)
 - Base branch: main (the repo's file)
 ";
@@ -1313,7 +1324,7 @@ Each line ends with the layer that set it: `this task`, `this repo`, `you`, `the
         let block = settings_block(&resolved, None, None);
         assert!(!block.contains("- Program:"), "{block}");
         assert!(!block.contains("- Fast mode:"), "{block}");
-        assert!(block.contains("- Merge: "), "{block}");
+        assert!(block.contains("- Review rounds: "), "{block}");
     }
 
     #[test]
@@ -1389,7 +1400,7 @@ A finding below the line, or one you judge wrong, goes in your summary with why.
 
 ## Asking the person
 
-This program's CLI has an ask hook: ask with your CLI's own question tool (Claude Code: `AskUserQuestion`, with 2-4 clear options and your recommendation first) and the hook turns it into a needs-you card the person answers, from the board or their phone. The tool waits until they do, so your next turn carries their answer.
+This program's CLI has an ask hook: ask with your CLI's own question tool (Claude Code: `AskUserQuestion`, with 2-4 clear options and your recommendation first) and the hook sends it to the coordinator, who answers it or, when the decision is the person's, passes it on as a card for them. The tool waits until it is answered, so your next turn carries the answer. A permission prompt for something destructive or outside your worktree always goes to the person.
 
 ## Your settings
 
@@ -1398,9 +1409,8 @@ Each line ends with the layer that set it: `this task`, `this repo`, `you`, `the
 - Program: claude (this task)
 - Model: opus (you)
 - Effort: high (this repo)
-- Merge: checks (this repo)
 - Review rounds: 2 (you)
-- Must fix: major (built in)
+- Must fix: major (this repo)
 - Proof: on (built in)
 - Base branch: main (the repo's file)
 ";
@@ -1629,7 +1639,7 @@ Each line ends with the layer that set it: `this task`, `this repo`, `you`, `the
         let text = plain_brief(AskRoute::Hook);
         assert!(
             text.ends_with(
-                "\n## Asking the person\n\nThis program's CLI has an ask hook: ask with your CLI's own question tool (Claude Code: `AskUserQuestion`, with 2-4 clear options and your recommendation first) and the hook turns it into a needs-you card the person answers, from the board or their phone. The tool waits until they do, so your next turn carries their answer.\n"
+                "\n## Asking the person\n\nThis program's CLI has an ask hook: ask with your CLI's own question tool (Claude Code: `AskUserQuestion`, with 2-4 clear options and your recommendation first) and the hook sends it to the coordinator, who answers it or, when the decision is the person's, passes it on as a card for them. The tool waits until it is answered, so your next turn carries the answer. A permission prompt for something destructive or outside your worktree always goes to the person.\n"
             ),
             "{text}"
         );
@@ -1642,7 +1652,7 @@ Each line ends with the layer that set it: `this task`, `this repo`, `you`, `the
     #[test]
     fn a_program_without_an_ask_hook_is_told_the_raise_verb_and_how_it_waits() {
         let text = plain_brief(AskRoute::Command);
-        let expected = "\n## Asking the person\n\nThis program's CLI has no ask hook, so a question with its own question tool reaches nobody: nothing turns it into a card and the person never sees it. Raise the card yourself, from your worktree, and wait for the answer:\n\n```\nshprd ask raise --kind question \\\n    --text \"Which date format should the export use?\" \\\n    --option \"ISO 8601\" --option \"Day first\" --option \"Ask me later\"\n```\n\nIt blocks until the person answers, prints their answer on stdout and exits 0: carry on with that answer. `--kind permission` asks to run a tool and `--kind plan` offers a plan; a permission offers Allow and Deny and a plan Approve and Reject, unless you name your own options. If it exits non-zero, nobody answered within its wait (30 minutes by default; `--timeout-secs` changes it): the card stays open, so raise it again if the decision still blocks you, or hand in as `blocked` with the question in your summary.\n";
+        let expected = "\n## Asking the person\n\nThis program's CLI has no ask hook, so a question with its own question tool reaches nobody: nothing sends it to the coordinator. Raise it yourself, from your worktree, and wait for the answer:\n\n```\nshprd ask raise --kind question \\\n    --text \"Which date format should the export use?\" \\\n    --option \"ISO 8601\" --option \"Day first\" --option \"Ask me later\"\n```\n\nIt blocks until it is answered (by the coordinator, or by the person when the coordinator passes it on), prints the answer on stdout and exits 0: carry on with that answer. `--kind permission` asks the person to run a tool (a destructive or out-of-worktree action always goes to the person) and `--kind plan` offers a plan to the coordinator; a permission offers Allow and Deny and a plan Approve and Reject, unless you name your own options. If it exits non-zero, nobody answered within its wait (30 minutes by default; `--timeout-secs` changes it): the card stays open, so raise it again if the decision still blocks you, or hand in as `blocked` with the question in your summary.\n";
         let Some(start) = text.find("\n## Asking the person") else {
             panic!("the brief has an Asking section: {text}");
         };
@@ -1765,10 +1775,7 @@ Each line ends with the layer that set it: `this task`, `this repo`, `you`, `the
     fn a_landed_tasks_old_escalations_are_resolved_with_the_landing_seq() {
         // The sweatbrain shape (seq 27, 34, 36): ready-to-land and land-failure cards, then the landing.
         let (state, events) = with_extra(vec![
-            escalated(
-                "M1.1",
-                "M1.1 is ready to land: Review and Accept it in the Tasks pane",
-            ),
+            escalated("M1.1", "M1.1 is ready to land: it waits for its checks"),
             escalated(
                 "M1.1",
                 "landing M1.1 failed: 'prototype' is already checked out",

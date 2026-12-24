@@ -40,7 +40,7 @@ pub fn drop_task(
     args: &DropArgs,
     home: Option<&Path>,
 ) -> Result<(), CliError> {
-    ctx.require_human("drops a task", "ask the maintainer to run `shprd drop`")?;
+    ctx.require_human("drops a task", "raise a Confirm card with `shprd agent propose drop <task> --reason \"<why>\"` and the person presses Confirm on the board")?;
     let state = ctx.state()?;
     let run = state.run.as_ref().ok_or_else(|| {
         CliError::Invalid(anyhow!(

@@ -327,6 +327,18 @@ pub fn is_proof_file(path: &str) -> bool {
     }
 }
 
+/// Whether a proof path names a picture, by its extension.
+///
+/// The review packet and the run's pull request body both ask this one
+/// predicate, so the screenshots a reviewer could not see are the ones the
+/// pull request lists for the person.
+pub fn is_image_proof(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"]
+        .iter()
+        .any(|ext| lower.ends_with(&format!(".{ext}")))
+}
+
 /// The extensions a review packet copies as proof: the pictures and notes a
 /// reviewer can read.
 pub const PACKET_PROOF_EXTENSIONS: [&str; 7] = ["png", "jpg", "jpeg", "gif", "webp", "md", "txt"];
@@ -787,6 +799,19 @@ pub enum EventKind {
         ask: AskId,
         /// What the person answered.
         answer: String,
+    },
+    /// The coordinator judged a worker's question to be the person's decision
+    /// and passed it on: from now on it is a needs-you card.
+    ///
+    /// Until then a worker's question or plan is the coordinator's to answer
+    /// (see [`crate::state::RunState::awaits_coordinator`]) and no card shows.
+    /// The ask itself stays as it was: the person's answer reaches the waiting
+    /// worker exactly as before.
+    AskEscalated {
+        /// The task it belongs to.
+        task: TaskId,
+        /// The ask.
+        ask: AskId,
     },
     /// A gate passed for an attempt.
     GatePassed {
@@ -1380,6 +1405,7 @@ impl EventKind {
             | Self::ChecksFailed { task, .. }
             | Self::AskRaised { task, .. }
             | Self::AskAnswered { task, .. }
+            | Self::AskEscalated { task, .. }
             | Self::GatePassed { task, .. }
             | Self::GateFailed { task, .. }
             | Self::Integrated { task, .. }

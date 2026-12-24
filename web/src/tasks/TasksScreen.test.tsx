@@ -7,7 +7,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { json, scripted } from "../settings/testkit";
-import { board, snapshot, task } from "./fixtures";
+import { board, proposeDrop, snapshot, task } from "./fixtures";
 import { TasksScreen } from "./TasksScreen";
 
 beforeEach(() => {
@@ -30,7 +30,7 @@ describe("TasksScreen pause", () => {
       <TasksScreen client={api} board={board(snapshot([]), { reload })} onOpen={vi.fn()} onReview={vi.fn()} />,
     );
     expect(screen.queryByText("Paused")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+    fireEvent.click(screen.getByRole("button", { name: /Pause/ }));
     await waitFor(() => expect(action).toHaveBeenCalledWith({ kind: "run.pause" }));
     await waitFor(() => expect(reload).toHaveBeenCalled());
 
@@ -38,10 +38,8 @@ describe("TasksScreen pause", () => {
       <TasksScreen client={api} board={board(snapshot([], { paused: true }), { reload })} onOpen={vi.fn()} onReview={vi.fn()} />,
     );
     expect(screen.getByText("Paused")).toBeDefined();
-    expect(screen.getByTestId("run-note").textContent).toBe(
-      "Paused. No new tasks start and nothing merges. Agents already working keep going.",
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    expect(screen.queryByTestId("run-note")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Resume/ }));
     await waitFor(() => expect(action).toHaveBeenCalledWith({ kind: "run.resume" }));
   });
 });
@@ -76,7 +74,8 @@ describe("TasksScreen end of run", () => {
       <TasksScreen client={api} board={board(snapshot([], { run_end: unfinished }))} onOpen={vi.fn()} onReview={vi.fn()} />,
     );
     expect(screen.queryByRole("button", { name: "Close run" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /End run/ }));
+    fireEvent.click(screen.getByRole("button", { name: "More run actions" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /End run/ }));
     expect(screen.getByTestId("end-run").textContent).toContain("T1, working");
     expect(action).not.toHaveBeenCalled();
     fireEvent.click(within(screen.getByTestId("end-run")).getByRole("button", { name: "End run" }));
@@ -116,19 +115,11 @@ describe("TasksScreen states", () => {
     expect(screen.getByText("No tasks yet.")).toBeDefined();
   });
 
-  it("with no run open it offers Start run, and the person's confirm posts run.start", async () => {
-    const { api, calls } = scripted({ "POST /api/action": json(200, { ok: true, seq: 2 }) });
-    const reload = vi.fn(async () => undefined);
+  it("with no run open it offers no Start run: the first message or task opens one", () => {
     const state = { ...snapshot([]), run: null } as never;
-    render(<TasksScreen client={api} board={board(state, { reload })} onOpen={vi.fn()} onReview={vi.fn()} />);
-    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
-    expect(calls).toHaveLength(0);
-    expect(screen.getByText("Start a new run?")).toBeDefined();
-    fireEvent.click(screen.getByRole("button", { name: "Start run" }));
-    await waitFor(() => expect(reload).toHaveBeenCalled());
-    const body = calls[0]?.body as { kind: string; run_id: string };
-    expect(body.kind).toBe("run.start");
-    expect(body.run_id).toMatch(/^r\d+$/);
+    render(<TasksScreen client={none()} board={board(state)} onOpen={vi.fn()} onReview={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: "Start run" })).toBeNull();
+    expect(screen.getByText("No tasks yet. Tell the coordinator what you want built.")).toBeDefined();
   });
 
   it("a search that hides every row says no match, not 'No tasks yet'", () => {
@@ -162,13 +153,13 @@ describe("TasksScreen with data", () => {
     expect(screen.getByLabelText("1 ready")).toBeDefined();
   });
 
-  it("opens a task's thread from its row, and its Accept card from the Review pill", () => {
+  it("opens a task's thread from its row, and its review card from the Review pill", () => {
     const onOpen = vi.fn();
     const onReview = vi.fn();
     render(<TasksScreen client={none()} board={board(state)} onOpen={onOpen} onReview={onReview} />);
     fireEvent.click(screen.getByText("Title of T3"));
     expect(onOpen).toHaveBeenCalledWith("T3");
-    fireEvent.click(screen.getByRole("button", { name: "Accept T2" }));
+    fireEvent.click(screen.getByRole("button", { name: "Review T2" }));
     expect(onReview).toHaveBeenCalledWith("T2");
     expect(onOpen).toHaveBeenCalledTimes(1);
   });
@@ -218,23 +209,16 @@ describe("TasksScreen verbs", () => {
     expect(calls.find((c) => c.method === "POST")?.body).toEqual({ kind, task: "T4" });
   });
 
-  it("a task whose review rounds are spent lists its findings and lands in one press of Accept anyway (SHP-50)", async () => {
-    const { api, calls } = scripted({ "POST /api/action": json(200, { ok: true, seq: 5 }) });
-    const reload = vi.fn(async () => undefined);
+  it("a task whose review rounds are spent offers no Accept anyway: the coordinator settles it (SHP-25)", () => {
+    const { api } = scripted({});
     const spent = task("T4", "needs_you", {
       status: "failed",
       accept_anyway: true,
       spent_findings: ["major: shprd test finding (a.rs:2)"],
     });
-    render(<TasksScreen client={api} board={board(snapshot([spent]), { reload })} onOpen={vi.fn()} onReview={vi.fn()} onDrop={vi.fn()} />);
-    expect(screen.getByText("major: shprd test finding (a.rs:2)")).toBeDefined();
-    expect(screen.getByRole("button", { name: "Reopen T4" })).toBeDefined();
-    expect(screen.getByRole("button", { name: "Drop T4" })).toBeDefined();
-    fireEvent.click(screen.getByRole("button", { name: "Accept anyway T4" }));
-    await waitFor(() => expect(reload).toHaveBeenCalled());
-    const posts = calls.filter((c) => c.method === "POST");
-    expect(posts).toHaveLength(1);
-    expect(posts[0]?.body).toEqual({ kind: "task.accept", task: "T4" });
+    render(<TasksScreen client={api} board={board(snapshot([spent]))} onOpen={vi.fn()} onReview={vi.fn()} onDrop={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: /Accept/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Accept anyway T4" })).toBeNull();
   });
 
   it("Start posts the engine's verb and reads the board again", async () => {
@@ -387,7 +371,8 @@ describe("TasksScreen add a task", () => {
     for (const how of ["start", "only", "key"] as const) {
       const { api, calls } = scripted({ "POST /api/tasks": json(200, { ok: true, seq: 6 }) });
       const reload = vi.fn(async () => undefined);
-      const view = render(<TasksScreen client={api} board={board(snapshot([]), { reload })} onOpen={vi.fn()} onReview={vi.fn()} />);
+      const tell = vi.fn();
+      const view = render(<TasksScreen client={api} board={board(snapshot([]), { reload, tell })} onOpen={vi.fn()} onReview={vi.fn()} />);
       fireEvent.click(screen.getByRole("button", { name: "Add a task" }));
       const form = screen.getByRole("form", { name: "New task" });
       const primary = within(form).getByRole("button", { name: /Enter/ });
@@ -406,6 +391,10 @@ describe("TasksScreen add a task", () => {
       }
       await waitFor(() => expect(reload).toHaveBeenCalled());
       expect((calls.find((c) => c.method === "POST")?.body as { start: boolean }).start).toBe(how === "start");
+      // The toast says which: the same words whichever way the task was added.
+      expect(tell).toHaveBeenCalledWith(
+        expect.objectContaining({ title: expect.stringContaining(how === "start" ? "Added and started" : "Added, waiting for Start") }),
+      );
       view.unmount();
     }
   });
@@ -508,5 +497,50 @@ describe("TasksScreen integration pull request", () => {
       />,
     );
     expect(screen.queryByRole("button", { name: "Approve & merge" })).toBeNull();
+  });
+});
+
+describe("TasksScreen coordinator proposals", () => {
+  /** SHP-30's case: a queued task (the server reads it Needs you) with an open propose-drop card. */
+  const queued = () =>
+    task("T1", "needs_you", { status: "queued", derived: { status: "needs_you", need: "asks", for_you: true, reason: "T1: run `drop`?" } });
+
+  it("shows Confirm and Decline on a queued task's row, in For you, and Confirm answers the card", async () => {
+    const answerAsk = vi.fn(async () => ({ ok: true }));
+    const reload = vi.fn(async () => undefined);
+    const api = { ...none(), answerAsk } as never;
+    render(
+      <TasksScreen
+        client={api}
+        board={board(snapshot([queued()], { asks: [proposeDrop("T1")] }), { reload })}
+        onOpen={vi.fn()}
+        onReview={vi.fn()}
+      />,
+    );
+    const group = document.querySelector('[data-group="you"]');
+    expect(group).not.toBeNull();
+    expect(within(group as HTMLElement).getByRole("button", { name: "Decline T1" })).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Start T1" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm T1" }));
+    await waitFor(() => expect(answerAsk).toHaveBeenCalledWith({ task: "T1", ask: "propose-drop-1", answer: "confirm drop" }));
+    await waitFor(() => expect(reload).toHaveBeenCalled());
+  });
+
+  it("Decline sends the card's own leave-it choice", async () => {
+    const answerAsk = vi.fn(async () => ({ ok: true }));
+    const api = { ...none(), answerAsk } as never;
+    render(<TasksScreen client={api} board={board(snapshot([queued()], { asks: [proposeDrop("T1")] }))} onOpen={vi.fn()} onReview={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Decline T1" }));
+    await waitFor(() => expect(answerAsk).toHaveBeenCalledWith({ task: "T1", ask: "propose-drop-1", answer: "leave it" }));
+  });
+
+  it("a Ready task whose Accept is recorded (read as Merging) offers no Accept", () => {
+    const accepted = task("T2", "merging", {
+      status: "passed",
+      derived: { status: "merging", for_you: false, reason: "Accepted: waiting to land" },
+    });
+    render(<TasksScreen client={none()} board={board(snapshot([accepted]))} onOpen={vi.fn()} onReview={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: /Accept T2/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Review T2/ })).toBeNull();
   });
 });

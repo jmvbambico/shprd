@@ -116,7 +116,7 @@ impl Fixture {
     }
 
     /// `PUT /api/settings`, as the desktop sends it: with the person's user key
-    /// when `with_key`, which the merge mode and a role's permission need (NS2).
+    /// when `with_key`, which a role's permission needs (NS2).
     async fn put_as(&self, body: Value, with_key: bool) -> (StatusCode, Value) {
         let key_file = shprd_remote::user_key_file(self.home.path());
         // Only the writes the person alone may make carry the key, so only they
@@ -213,8 +213,8 @@ async fn get_answers_every_key_with_the_layer_it_came_from() {
         document["repo"].is_string(),
         "the repo is named: {document}"
     );
-    assert_eq!(row(&document, "tasks.merge")["value"], "ask");
-    assert_eq!(row(&document, "tasks.merge")["source"], "built_in");
+    assert_eq!(row(&document, "tasks.must_fix")["value"], "major");
+    assert_eq!(row(&document, "tasks.must_fix")["source"], "built_in");
     assert_eq!(row(&document, "roles.worker.agent")["value"], Value::Null);
     assert_eq!(document["problems"], json!([]));
     assert!(
@@ -227,33 +227,36 @@ async fn get_answers_every_key_with_the_layer_it_came_from() {
 async fn put_stores_a_value_and_get_reads_it_back() {
     let fixture = Fixture::new();
     let (status, reply) = fixture
-        .put(json!({"key": "tasks.merge", "value": "checks"}))
+        .put(json!({"key": "tasks.must_fix", "value": "minor"}))
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["outcome"], "stored");
-    assert_eq!(row(&reply["settings"], "tasks.merge")["value"], "checks");
-    assert_eq!(row(&reply["settings"], "tasks.merge")["source"], "you");
+    assert_eq!(row(&reply["settings"], "tasks.must_fix")["value"], "minor");
+    assert_eq!(row(&reply["settings"], "tasks.must_fix")["source"], "you");
     assert!(
-        fixture.settings_text().contains("merge = \"checks\""),
+        fixture.settings_text().contains("must_fix = \"minor\""),
         "{}",
         fixture.settings_text()
     );
 
     let document = fixture.settings().await;
-    assert_eq!(row(&document, "tasks.merge")["value"], "checks");
+    assert_eq!(row(&document, "tasks.must_fix")["value"], "minor");
 }
 
 #[tokio::test]
 async fn a_value_equal_to_the_inherited_one_is_not_stored() {
     let fixture = Fixture::new();
     let (status, reply) = fixture
-        .put(json!({"key": "tasks.merge", "value": "ask"}))
+        .put(json!({"key": "tasks.must_fix", "value": "major"}))
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["outcome"], "equal_to_inherited");
-    assert_eq!(row(&reply["settings"], "tasks.merge")["source"], "built_in");
+    assert_eq!(
+        row(&reply["settings"], "tasks.must_fix")["source"],
+        "built_in"
+    );
     assert!(
-        fixture.settings_text().is_empty() || !fixture.settings_text().contains("merge"),
+        fixture.settings_text().is_empty() || !fixture.settings_text().contains("must_fix"),
         "the equal value is not written: {}",
         fixture.settings_text()
     );
@@ -287,12 +290,12 @@ async fn put_for_repo_writes_that_repositorys_entry() {
         .to_string_lossy()
         .into_owned();
     let (status, reply) = fixture
-        .put(json!({"key": "tasks.merge", "value": "auto", "for_repo": true}))
+        .put(json!({"key": "tasks.must_fix", "value": "critical", "for_repo": true}))
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["outcome"], "stored");
     assert_eq!(
-        row(&reply["settings"], "tasks.merge")["source"],
+        row(&reply["settings"], "tasks.must_fix")["source"],
         "repo_entry"
     );
     assert!(
@@ -309,30 +312,30 @@ async fn a_row_this_repo_sets_reports_the_persons_own_value_beneath_it() {
     let fixture = Fixture::new();
     // The repository sets it and nothing is underneath: no `yours`.
     let (status, reply) = fixture
-        .put(json!({"key": "tasks.merge", "value": "auto", "for_repo": true}))
+        .put(json!({"key": "tasks.must_fix", "value": "critical", "for_repo": true}))
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
-    let merge = row(&reply["settings"], "tasks.merge");
+    let merge = row(&reply["settings"], "tasks.must_fix");
     assert_eq!(merge["source"], "repo_entry");
     assert!(merge.get("yours").is_none(), "{merge}");
     // An Everywhere write underneath it: the answer to that very write says so,
     // so it reads the files as the write left them.
     let (status, reply) = fixture
-        .put(json!({"key": "tasks.merge", "value": "checks"}))
+        .put(json!({"key": "tasks.must_fix", "value": "minor"}))
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
-    let merge = row(&reply["settings"], "tasks.merge");
+    let merge = row(&reply["settings"], "tasks.must_fix");
     assert_eq!(merge["source"], "repo_entry");
-    assert_eq!(merge["value"], "auto");
-    assert_eq!(merge["yours"], "checks", "{merge}");
+    assert_eq!(merge["value"], "critical");
+    assert_eq!(merge["yours"], "minor", "{merge}");
     // A read says the same; a row the person's layer answers carries none.
     let (_, document) = fixture.send(Method::GET, "/api/settings", None).await;
-    assert_eq!(row(&document, "tasks.merge")["yours"], "checks");
+    assert_eq!(row(&document, "tasks.must_fix")["yours"], "minor");
     let (status, reply) = fixture
-        .put(json!({"key": "tasks.merge", "for_repo": true}))
+        .put(json!({"key": "tasks.must_fix", "for_repo": true}))
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
-    let merge = row(&reply["settings"], "tasks.merge");
+    let merge = row(&reply["settings"], "tasks.must_fix");
     assert_eq!(merge["source"], "you");
     assert!(merge.get("yours").is_none(), "{merge}");
 }
@@ -433,7 +436,7 @@ async fn a_value_the_key_does_not_take_is_a_bad_request() {
     );
 
     let (status, reply) = fixture
-        .put(json!({"key": "tasks.merge", "value": {}}))
+        .put(json!({"key": "tasks.must_fix", "value": {}}))
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
 }
@@ -448,7 +451,7 @@ async fn a_write_needs_the_write_header() {
         .header(header::AUTHORIZATION, format!("Bearer {}", fixture.token))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
-            json!({"key": "tasks.merge", "value": "checks"}).to_string(),
+            json!({"key": "tasks.must_fix", "value": "minor"}).to_string(),
         ))
         .expect("the request");
     let response = fixture
@@ -466,12 +469,15 @@ async fn a_broken_settings_file_is_reported_not_hidden() {
     let fixture = Fixture::new();
     let path = fixture.settings_file();
     fs::create_dir_all(path.parent().expect("the config dir")).expect("the dir");
-    fs::write(&path, "[tasks]\nmerge = \"sometimes\"\n").expect("the file");
+    fs::write(&path, "[tasks]\nmust_fix = \"sometimes\"\n").expect("the file");
     let (status, reply) = fixture.send(Method::GET, "/api/settings", None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{reply}");
     let message = reply["message"].as_str().unwrap_or_default();
-    assert!(message.contains("tasks.merge"), "{reply}");
-    assert!(message.contains("ask, checks, auto"), "{reply}");
+    assert!(message.contains("tasks.must_fix"), "{reply}");
+    assert!(
+        message.contains("critical, major, minor, trivial"),
+        "{reply}"
+    );
 }
 
 #[tokio::test]
@@ -756,18 +762,14 @@ async fn every_harness_is_accepted_in_every_slot() {
     assert!(accepted > 40, "{accepted}");
 }
 
-/// NS2: over the token door the merge mode and a role's permission need the
-/// person's proof, so an agent holding only the token cannot skip Accept.
+/// NS2: over the token door a role's permission needs the person's proof, so an
+/// agent holding only the token cannot widen what runs unattended.
 #[tokio::test]
-async fn the_merge_mode_and_a_role_permission_need_the_user_key() {
+async fn a_role_permission_needs_the_user_key() {
     let fixture = Fixture::new();
-    for body in [
-        json!({"key": "tasks.merge", "value": "auto"}),
-        json!({"key": "roles.worker.perm", "value": "auto"}),
-    ] {
-        let (status, reply) = fixture.put_as(body.clone(), false).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED, "no key: {reply}");
-    }
+    let body = json!({"key": "roles.worker.perm", "value": "auto"});
+    let (status, reply) = fixture.put_as(body.clone(), false).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "no key: {reply}");
     assert!(!fixture.settings_file().exists(), "nothing was written");
     // A setting that is not the person's own decision still goes through.
     let (status, reply) = fixture
@@ -777,24 +779,20 @@ async fn the_merge_mode_and_a_role_permission_need_the_user_key() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
-    // With the key the merge mode is written.
-    let (status, reply) = fixture
-        .put(json!({"key": "tasks.merge", "value": "auto"}))
-        .await;
+    // With the key the permission is written.
+    let (status, reply) = fixture.put(body).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
 }
 
-/// MS2: the check reads the parsed key, so the old name `land.merge`, padding
-/// around the key and a role id in another case go round nothing.
+/// MS2: the check reads the parsed key, so padding around the key and a role id
+/// in another case go round nothing; the retired merge mode is no key at all.
 #[tokio::test]
-async fn an_alias_or_padded_merge_key_needs_the_user_key_too() {
+async fn a_padded_permission_key_needs_the_user_key_too() {
     let fixture = Fixture::new();
     for key in [
-        "land.merge",
-        " tasks.merge",
-        "tasks.merge  ",
-        "\tland.merge\n",
         "roles.Worker.perm ",
+        " roles.worker.perm",
+        "\troles.worker.perm\n",
     ] {
         let (status, reply) = fixture
             .put_as(json!({"key": key, "value": "auto"}), false)
@@ -806,10 +804,10 @@ async fn an_alias_or_padded_merge_key_needs_the_user_key_too() {
         );
     }
     assert!(!fixture.settings_file().exists(), "nothing was written");
-    let (status, reply) = fixture
-        .put(json!({"key": "land.merge", "value": "auto"}))
-        .await;
-    assert_eq!(status, StatusCode::OK, "the alias with the key: {reply}");
+    for key in ["tasks.merge", "land.merge"] {
+        let (status, reply) = fixture.put(json!({"key": key, "value": "auto"})).await;
+        assert_ne!(status, StatusCode::OK, "`{key}` is not a setting: {reply}");
+    }
 }
 
 /// ND16: a password file that cannot be read is refused in words that name it,

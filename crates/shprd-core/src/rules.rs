@@ -504,6 +504,32 @@ pub enum RuleError {
         /// The ask.
         ask: crate::ask::AskId,
     },
+    /// The ask is not waiting on the coordinator, so there is nothing to
+    /// escalate: it is the person's already, or it was answered.
+    #[error("ask {ask:?} of task {task:?} is not waiting on the coordinator")]
+    NotWithCoordinator {
+        /// The task.
+        task: TaskId,
+        /// The ask.
+        ask: crate::ask::AskId,
+    },
+    /// The coordinator tried to answer a card that is the person's: a
+    /// permission, a question already passed on, or an engine card. The message
+    /// says which board button the person presses instead.
+    #[error(
+        "ask {ask:?} of task {task:?} is {why}: the coordinator does not answer it; the person \
+         presses {buttons} on its card on the board"
+    )]
+    PersonsCard {
+        /// The task.
+        task: TaskId,
+        /// The ask.
+        ask: crate::ask::AskId,
+        /// Why it is the person's.
+        why: &'static str,
+        /// The button(s) the person presses, as text.
+        buttons: String,
+    },
     /// The ask timed out before anyone answered it.
     #[error("ask {ask:?} of task {task:?} expired at {expires_at_ms}")]
     AskExpired {
@@ -727,7 +753,7 @@ pub fn landing_conflict(task: &Task) -> bool {
 }
 
 /// The gate a landing records as failed when the pull request's CI checks
-/// failed under `tasks.merge = checks`.
+/// failed.
 ///
 /// Like [`LANDING_CONFLICT_GATE`] it sends the task back at once without
 /// spending a review round; its finding names the failing check and carries the
@@ -1050,6 +1076,7 @@ fn check_with(
         EventKind::AskAnswered {
             task, ask, answer, ..
         } => check_ask_answered(state, actor, task, ask, answer, now_ms, provenance),
+        EventKind::AskEscalated { task, ask } => check_ask_escalated(state, actor, task, ask),
         EventKind::TaskDropped { task, reason } => {
             check_task_dropped(state, actor, task, reason, provenance)
         }
@@ -2046,6 +2073,43 @@ fn check_ask_raised(
     Ok(())
 }
 
+/// Rules for passing a worker's question to the person: only the coordinator
+/// (or the person) does it, the ask is the coordinator's to answer and still
+/// open.
+fn check_ask_escalated(
+    state: &RunState,
+    actor: &Actor,
+    task: &str,
+    ask: &str,
+) -> Result<(), RuleError> {
+    if !matches!(actor, Actor::Orchestrator | Actor::Human) {
+        return Err(RuleError::ActorNotAllowed {
+            actor: actor.clone(),
+            kind: "an escalation of a worker's question",
+        });
+    }
+    task_in(state, task)?;
+    let Some(record) = state.asks.get(&(task.to_string(), ask.to_string())) else {
+        return Err(RuleError::UnknownAsk {
+            task: task.to_string(),
+            ask: ask.to_string(),
+        });
+    };
+    if record.answer.is_some() {
+        return Err(RuleError::AskAlreadyAnswered {
+            task: task.to_string(),
+            ask: ask.to_string(),
+        });
+    }
+    if !state.awaits_coordinator(task, ask) {
+        return Err(RuleError::NotWithCoordinator {
+            task: task.to_string(),
+            ask: ask.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Rules for answering an ask: the log knows it, it has no answer yet, it has
 /// not timed out, and the answer says something.
 fn check_ask_answered(
@@ -2087,6 +2151,40 @@ fn check_ask_answered(
             expires_at_ms: until,
         });
     }
+    // The coordinator answers only what waits on it. A permission, a question
+    // it already passed to the person and an engine card whose answer releases
+    // a gate only a person may release are the person's to answer.
+    if provenance == Provenance::Required
+        && matches!(actor, Actor::Orchestrator)
+        && !state.awaits_coordinator(task, ask)
+        // An engine card the coordinator may answer (retry a stalled review)
+        // stays answerable; only one whose answer releases a gate is the person's.
+        && (!crate::ask::is_engine_card(ask) || crate::gate::answer_releases_gate(ask, answer))
+    {
+        let why = if crate::ask::is_engine_card(ask) {
+            "an engine card whose answer releases a gate only a person may release"
+        } else if record.kind == crate::ask::AskKind::Permission {
+            "a permission card"
+        } else {
+            "a question already passed on to the person (or a chat task's)"
+        };
+        let buttons = if record.options.is_empty() {
+            "the answer button".to_string()
+        } else {
+            record
+                .options
+                .iter()
+                .map(|option| format!("`{option}`"))
+                .collect::<Vec<_>>()
+                .join(" or ")
+        };
+        return Err(RuleError::PersonsCard {
+            task: task.to_string(),
+            ask: ask.to_string(),
+            why,
+            buttons,
+        });
+    }
     if answer.trim().is_empty() {
         return Err(RuleError::EmptyAsk {
             task: task.to_string(),
@@ -2103,7 +2201,10 @@ fn check_ask_answered(
     let engine_close = matches!(actor, Actor::Engine)
         && ((ask.starts_with(crate::gate::CHECKS_STUCK_ASK_PREFIX)
             && answer == crate::state::CLOSED_CHECKS_STARTED)
-            || answer == crate::state::CLOSED_PROMPT_GONE);
+            || answer == crate::state::CLOSED_PROMPT_GONE
+            // The engine records what the person answered in the worker's own
+            // terminal: their words, not one of the card's choices.
+            || record.kind == crate::ask::AskKind::Question);
     if provenance == Provenance::Required
         && !engine_close
         && !record.options.is_empty()
@@ -6797,6 +6898,31 @@ mod tests {
             task: "a".to_string(),
             ask: "p1".to_string(),
             answer: crate::state::CLOSED_PROMPT_GONE.to_string(),
+        };
+        assert!(state.check_as(&Actor::Engine, &closing, 2_000).is_ok());
+        assert!(matches!(
+            state.check_as(&Actor::Human, &closing, 2_000),
+            Err(RuleError::AskNotAChoice { .. })
+        ));
+    }
+
+    /// SHP-23: the engine records a person's own words, answered in the worker's
+    /// terminal, on a question card; nobody else may answer outside its choices.
+    #[test]
+    fn only_the_engine_records_a_terminal_answer_on_a_question() {
+        let mut raised = ask_raised(3, "a", "q1");
+        if let EventKind::AskRaised {
+            options, ask_kind, ..
+        } = &mut raised.kind
+        {
+            *options = vec!["Yes".to_string(), "No".to_string()];
+            *ask_kind = crate::ask::AskKind::Question;
+        }
+        let state = folded(&[started(1), added(2, "a", &["src/a"], &[]), raised]);
+        let closing = EventKind::AskAnswered {
+            task: "a".to_string(),
+            ask: "q1".to_string(),
+            answer: "something else entirely".to_string(),
         };
         assert!(state.check_as(&Actor::Engine, &closing, 2_000).is_ok());
         assert!(matches!(

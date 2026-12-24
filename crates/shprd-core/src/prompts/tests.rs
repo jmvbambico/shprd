@@ -643,13 +643,62 @@ fn the_tasks_only_coordinator_words_are_retired_and_upgrade() {
     assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
 }
 
-/// SHPR-74: the coordinator points the person at the Tasks pane to accept, never
-/// at a command or the forge.
+/// SHP-25: no task is accepted one by one. The coordinator says the flow (goal,
+/// delegate, work, review, the run's pull request is ready, the person approves)
+/// and never points at a per-task Accept, a command or the forge.
 #[test]
-fn the_coordinator_says_accept_in_the_tasks_pane() {
-    let text = shipped_prompt("assistant").expect("shipped").text;
-    assert!(text.contains("Accept it in the Tasks pane"));
+fn the_coordinator_says_the_flow_and_no_per_task_accept() {
+    let shipped = shipped_prompt("assistant").expect("shipped");
+    let text = &shipped.text;
+    assert!(text.contains("the person gives a goal"), "{text}");
+    assert!(text.contains("the run's pull request is ready"), "{text}");
+    assert!(text.contains("the person approves that one pull request"));
+    assert!(text.contains("never accepts a single task"));
+    assert!(text.contains("listed under its own heading"));
     assert!(text.contains("Never tell them to run `shprd approve`"));
+    for gone in [
+        "Accept it in the Tasks pane",
+        "their Accept",
+        "Rounds before the coordinator looks",
+    ] {
+        assert!(
+            !text.contains(gone),
+            "the coordinator prompt still says {gone:?}"
+        );
+    }
+    assert_eq!(
+        digest(ASSISTANT_M14_PRE_NO_ACCEPT.as_bytes()),
+        ASSISTANT_M14_PRE_NO_ACCEPT_DIGEST
+    );
+    assert!(shipped.old.contains(&ASSISTANT_M14_PRE_NO_ACCEPT_DIGEST));
+    let temp = dir();
+    std::fs::create_dir_all(temp.path()).expect("dir");
+    std::fs::write(
+        temp.path().join("assistant.md"),
+        ASSISTANT_M14_PRE_NO_ACCEPT,
+    )
+    .expect("an old install");
+    let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+}
+
+/// SHP-25: the worker no longer says the person's accept lands a task.
+#[test]
+fn the_worker_prompt_says_the_engine_lands_a_task() {
+    let shipped = shipped_prompt("worker").expect("shipped");
+    assert!(!shipped.text.contains("the person's accept"));
+    assert!(shipped.text.contains("the engine lands it"));
+    assert_eq!(
+        digest(WORKER_M14_PRE_NO_ACCEPT.as_bytes()),
+        WORKER_M14_PRE_NO_ACCEPT_DIGEST
+    );
+    assert!(shipped.old.contains(&WORKER_M14_PRE_NO_ACCEPT_DIGEST));
+    let temp = dir();
+    std::fs::create_dir_all(temp.path()).expect("dir");
+    std::fs::write(temp.path().join("worker.md"), WORKER_M14_PRE_NO_ACCEPT)
+        .expect("an old install");
+    let installed = ensure(temp.path(), "worker").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
 }
 
 /// SHPR-79: the coordinator uses only shprd's verbs, and the wording that
@@ -773,11 +822,7 @@ fn the_condensed_coordinator_replaces_the_long_one() {
     let body = strip_leading_comment(shipped.text);
     assert!(!body.contains("Shepherdr"), "{body}");
     assert!(!body.contains("shepherdr"), "{body}");
-    for needed in [
-        "shprd settings set",
-        "Accept it in the Tasks pane",
-        "never approve, push, merge",
-    ] {
+    for needed in ["shprd settings set", "never approve, push, merge"] {
         assert!(body.contains(needed), "the brief must say {needed:?}");
     }
     let temp = dir();
@@ -1272,7 +1317,7 @@ fn the_coordinator_writes_requested_documents_itself() {
         "**Documents the person asks for**",
         "a progress report, a work log entry",
         "write them directly in the person's checkout, or where the person says",
-        "No task, no worker, no review, no Accept",
+        "No task, no worker, no review.",
         "ask in chat before you write it, and never make a number up",
         "\"add a login page\" or \"update the install guide\" goes to workers",
     ] {
@@ -1336,7 +1381,7 @@ fn the_pre_accept_anyway_coordinator_words_are_retired_and_upgrade() {
             .old
             .contains(&ASSISTANT_M14_PRE_ACCEPT_ANYWAY_DIGEST)
     );
-    assert!(shipped.text.contains("Accept anyway"));
+    assert!(shipped.text.contains("take it as it is"));
     assert!(shipped.text.contains("Never raise an override proposal"));
     let temp = dir();
     std::fs::create_dir_all(temp.path()).expect("dir");
@@ -1359,7 +1404,7 @@ fn the_pre_stall_guard_coordinator_words_are_retired_and_upgrade() {
         ASSISTANT_M14_PRE_STALL_GUARD_DIGEST
     );
     assert!(shipped.old.contains(&ASSISTANT_M14_PRE_STALL_GUARD_DIGEST));
-    assert!(shipped.text.contains("Rounds before the coordinator looks"));
+    assert!(shipped.text.contains("rounds the engine allows were spent"));
     assert!(shipped.text.contains("only what you chose"));
     let temp = dir();
     std::fs::create_dir_all(temp.path()).expect("dir");
@@ -1370,4 +1415,117 @@ fn the_pre_stall_guard_coordinator_words_are_retired_and_upgrade() {
     .expect("an old install");
     let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
     assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+}
+
+/// SHP-15: a coordinator never hands the person a terminal command. A refused
+/// step is redone with its own verbs or becomes a card with a button.
+#[test]
+fn the_coordinator_prompt_never_hands_the_person_a_command() {
+    let shipped = shipped_prompt("assistant").expect("shipped");
+    assert_eq!(
+        digest(ASSISTANT_M14_PRE_NO_COMMANDS.as_bytes()),
+        ASSISTANT_M14_PRE_NO_COMMANDS_DIGEST
+    );
+    assert!(shipped.old.contains(&ASSISTANT_M14_PRE_NO_COMMANDS_DIGEST));
+    assert!(
+        shipped
+            .text
+            .contains("Never tell the person to run a command in a terminal")
+    );
+    assert!(shipped.text.contains("--as orchestrator"));
+    assert!(shipped.text.contains("shprd agent propose <verb>"));
+    assert!(
+        shipped
+            .text
+            .contains("only actions are board buttons and approving the run's pull request")
+    );
+    // The rule itself names the forbidden act, so it is the one thing set aside.
+    let text = shipped
+        .text
+        .to_lowercase()
+        .replace("never tell the person to run", "");
+    for phrase in TERMINAL_COMMAND_PHRASES {
+        assert!(
+            !text.contains(phrase),
+            "the coordinator prompt tells the person to run a command: {phrase:?}"
+        );
+    }
+    let temp = dir();
+    std::fs::create_dir_all(temp.path()).expect("dir");
+    std::fs::write(
+        temp.path().join("assistant.md"),
+        ASSISTANT_M14_PRE_NO_COMMANDS,
+    )
+    .expect("an old install");
+    let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+}
+
+/// Wording that hands the person a shell command; no coordinator prompt may
+/// carry any of it, and the shipped-text test fails when one does.
+const TERMINAL_COMMAND_PHRASES: &[&str] = &[
+    "ask the person to run",
+    "tell the person to run",
+    "ask the maintainer to run",
+    "the maintainer runs",
+    "the person runs `",
+    "in their own terminal",
+    "run it in a terminal",
+    "run this in a terminal",
+    "in their terminal",
+];
+
+/// SHP-26: a worker's question goes to the coordinator first, and a permission
+/// for a destructive or out-of-worktree action still goes to the person. The
+/// old "never answer a plan in the worker's place" rule is replaced by it.
+#[test]
+fn the_prompts_say_a_workers_question_goes_to_the_coordinator_first() {
+    assert_eq!(
+        digest(ASSISTANT_M14_PRE_COORDINATOR_ASKS.as_bytes()),
+        ASSISTANT_M14_PRE_COORDINATOR_ASKS_DIGEST
+    );
+    assert_eq!(
+        digest(WORKER_M14_PRE_COORDINATOR_ASKS.as_bytes()),
+        WORKER_M14_PRE_COORDINATOR_ASKS_DIGEST
+    );
+    let assistant = shipped_prompt("assistant").expect("shipped");
+    assert!(
+        assistant
+            .old
+            .contains(&ASSISTANT_M14_PRE_COORDINATOR_ASKS_DIGEST)
+    );
+    for needle in [
+        "shprd agent answer --task <ID>",
+        "--escalate",
+        "product direction, money, credentials, or anything irreversible",
+        "A permission prompt for a destructive or out-of-worktree action never comes to you",
+    ] {
+        assert!(
+            assistant.text.contains(needle),
+            "the coordinator lacks {needle:?}"
+        );
+    }
+    assert!(
+        !assistant
+            .text
+            .contains("never answer a permission or a plan in the worker's place"),
+        "the old rule is replaced"
+    );
+    let worker = shipped_prompt("worker").expect("shipped");
+    assert!(worker.old.contains(&WORKER_M14_PRE_COORDINATOR_ASKS_DIGEST));
+    for needle in [
+        "Your question goes to the coordinator first",
+        "permission prompts for a destructive or out-of-worktree action always go to the person",
+    ] {
+        assert!(worker.text.contains(needle), "the worker lacks {needle:?}");
+    }
+    for (role, old) in [
+        ("assistant", ASSISTANT_M14_PRE_COORDINATOR_ASKS),
+        ("worker", WORKER_M14_PRE_COORDINATOR_ASKS),
+    ] {
+        let temp = dir();
+        std::fs::write(path_of(temp.path(), role), old).expect("an old install");
+        let installed = ensure(temp.path(), role).expect("the upgrade runs");
+        assert_eq!(installed.change, Change::Upgraded, "{role}: {installed:?}");
+    }
 }
