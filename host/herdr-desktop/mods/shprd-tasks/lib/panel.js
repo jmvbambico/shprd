@@ -829,7 +829,7 @@ export function openAddTask() {
 }
 
 /**
- * The shared key the palette's "Accept task…" and "Open task…" write before they open
+ * The shared key the palette's "Review task…" and "Open task…" write before they open
  * Jump (`{mode: "accept" | "open", at}`): a palette entry can open a mod but cannot hand
  * it props, so the mode travels in shared state and Jump takes it once, as it opens.
  */

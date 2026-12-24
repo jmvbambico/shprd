@@ -478,9 +478,9 @@ export function review(task: TaskDto | null | undefined): ReviewDto | null {
 
 /** The one act a row offers. `action` is null for Review, which opens the Accept card. */
 export interface RowAct {
-  id: "review" | "start" | "retry" | "stop" | "drop" | "accept_anyway" | "reopen" | "answer";
+  id: "review" | "start" | "retry" | "stop" | "drop" | "reopen" | "answer";
   label: string;
-  action: "task.start" | "task.retry" | "task.reopen" | "task.stop" | "task.accept" | null;
+  action: "task.start" | "task.retry" | "task.reopen" | "task.stop" | null;
   /** For `answer`: the proposal ask it answers, and the choice it sends. */
   ask?: string;
   answer?: string;
@@ -497,15 +497,11 @@ export function openProposal(asks: readonly AskDto[] | null | undefined, task: P
 }
 
 /** The word on a review button, on a row and in the thread head alike (the desktop's `rowVerb`). */
-export function rowVerb(task: TaskDto): "Accept" | "Review" | "Reopen" | "Override" {
-  // The service decides it once (`row_action`); an older service sent none.
-  if (task.row_action === "accept") return "Accept";
-  if (task.row_action === "review") return "Review";
+export function rowVerb(task: TaskDto): "Review" | "Reopen" | "Override" {
+  // The service decides it once (`row_action`); no row offers an Accept.
   if (task.row_action === "reopen") return "Reopen";
   if (task.row_action === "override") return "Override";
-  return task.derived.status === "needs_you" || task.derived.for_you === true || task.awaits_accept === true
-    ? "Accept"
-    : "Review";
+  return "Review";
 }
 
 /**
@@ -530,15 +526,6 @@ export function rowActions(task: TaskDto | null | undefined, asks?: readonly Ask
   }
   const word = task.derived.status;
   const status = task.status;
-  // A review that spent its rounds: one press on Accept anyway records the override
-  // and lands the task. Reopen sends it back to a worker; Drop gives it up.
-  if (task.accept_anyway === true) {
-    return [
-      { id: "accept_anyway", label: "Accept anyway", action: "task.accept" },
-      { id: "reopen", label: "Reopen", action: "task.retry" },
-      { id: "drop", label: "Drop", action: null },
-    ];
-  }
   // A task that is stuck (stopped, failed, waiting on the person) can be given
   // up from its row. Drop needs a reason, so it opens the card's Drop step.
   const drop: RowAct[] =
@@ -546,7 +533,7 @@ export function rowActions(task: TaskDto | null | undefined, asks?: readonly Ask
   const handedIn = status === "passed" || status === "reported";
   // Review only where the row reads Ready, or needs the person about a hand-in:
   // a task the engine is landing (merging) or still gating has nothing to review.
-  // A Ready row whose Accept is withheld says why in its line and offers what works
+  // A Ready row whose landing is withheld says why in its line and offers what works
   // instead: Reopen (a send-back for a failed task) and Drop, never a button that is refused.
   if (word === "ready" && typeof task.accept_blocked === "string" && task.accept_blocked !== "") {
     return [

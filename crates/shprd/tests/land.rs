@@ -1525,65 +1525,21 @@ fn a_second_landing_of_a_merged_task_records_nothing() {
 }
 
 #[test]
-fn a_repository_config_merge_auto_with_no_settings_lands_as_ask() {
+fn a_config_naming_the_retired_merge_mode_lands_after_checks() {
+    // `ask` in the person's file and `auto` in the repository's: neither is a
+    // setting any more, so the task lands once its checks pass, with no approval.
     let (fixture, head) = landing_task_fixture("ask");
-    // No settings: only the repository file, which now says `auto`.
-    let _ = std::fs::remove_file(fixture.home.join(".config/shprd/settings.toml"));
     write(
         &fixture.root.join(".shprd/config.toml"),
-        "[gates]\nworker = [\"true\"]\nintegration = [\"true\"]\n\n[land]\nmerge = \"auto\"\nprotected = []\n",
+        "[gates]\nworker = [\"true\"]\nintegration = [\"true\"]\n\n[land]\nmerge = \"auto\"\n",
     );
     fixture.script_forge(&task_script("shprd/r1/T1", &head, Some(true), false));
-    let printed = fixture.ok(&["land", "T1"]);
-    assert!(
-        printed.contains("waiting for your approval"),
-        "the repository file cannot turn on auto: {printed}"
-    );
-    assert!(calls_with(&fixture.forge_calls(), "merge").is_empty());
-}
-
-#[test]
-fn ask_landing_waits_for_the_human_then_merges_after_approve() {
-    let (fixture, head) = landing_task_fixture("ask");
-    fixture.script_forge(&task_script("shprd/r1/T1", &head, Some(true), false));
-    let printed = fixture.ok(&["land", "T1"]);
-    assert!(
-        printed.contains("waiting for your approval: run `shprd approve T1`"),
-        "{printed}"
-    );
-    assert!(
-        calls_with(&fixture.forge_calls(), "merge").is_empty(),
-        "nothing merges before the human: {:?}",
-        fixture.forge_calls()
-    );
-    assert!(
-        fixture.landed_outcomes("T1").is_empty(),
-        "a waiting landing has no outcome"
-    );
-
-    let approved = fixture.ok(&["approve", "T1", "--yes"]);
-    assert!(
-        approved.contains("approved https://example.invalid/pull/1"),
-        "{approved}"
-    );
-    let head_approved = fixture
-        .events()
-        .into_iter()
-        .find_map(|event| match event.kind {
-            EventKind::TaskApproved {
-                task,
-                number,
-                head_sha,
-            } if task == "T1" && number == 1 => Some(head_sha),
-            _ => None,
-        });
-    assert_eq!(head_approved.as_deref(), Some(head.as_str()));
-
-    fixture.script_forge(&task_script("shprd/r1/T1", &head, Some(true), true));
     let printed = fixture.ok(&["land", "T1"]);
     assert!(printed.contains("merged"), "{printed}");
-    let outcomes = fixture.landed_outcomes("T1");
-    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert_eq!(
+        calls_with(&fixture.forge_calls(), &format!("merge 1 {head}")).len(),
+        1
+    );
 }
 
 #[test]
@@ -1675,22 +1631,17 @@ fn a_task_whose_checks_failed_is_refused_until_they_pass() {
 }
 
 #[test]
-fn a_protected_base_waits_for_a_human_even_under_auto() {
+fn a_task_lands_after_checks_even_into_a_protected_base() {
+    // Only the run's own pull request waits for the person: a task's landing
+    // asks for no Accept whatever its base is.
     let fixture = Fixture::new();
-    fixture.write_land_config("auto", &["main"]);
+    fixture.write_land_config("ask", &["main"]);
     fixture.start();
     let (_, head) = fixture.landable_task("T1", "shprd/r1/T1");
     fixture.script_forge(&task_script("shprd/r1/T1", &head, Some(true), false));
     let printed = fixture.ok(&["land", "T1"]);
-    assert!(
-        printed.contains("waiting for your approval: run `shprd approve T1`"),
-        "{printed}"
-    );
-    assert!(
-        calls_with(&fixture.forge_calls(), "merge").is_empty(),
-        "a protected base is never merged without the human: {:?}",
-        fixture.forge_calls()
-    );
+    assert!(printed.contains("merged"), "{printed}");
+    assert!(!printed.contains("waiting for your approval"), "{printed}");
 }
 
 /// The cards-hidden-2 bug: a landing after an override merged in shprd's own

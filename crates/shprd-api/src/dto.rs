@@ -1742,9 +1742,9 @@ pub enum Action {
     ///
     /// A solo maintainer cannot approve their own pull request on a forge, so
     /// the approval is recorded in the log, pinned to the commit it was given
-    /// for. It only means something where `tasks.merge` is `ask`: with `checks`
-    /// or `auto` the task lands without an approval, and the service refuses
-    /// this action rather than recording a decision nothing waits on.
+    /// for. No task waits for one any more: a reviewed task lands by itself once
+    /// its checks pass, so the service refuses this action wherever the engine
+    /// lands the task itself, rather than recording a decision nothing waits on.
     #[serde(rename = "task.accept")]
     TaskAccept {
         /// The task to accept.
@@ -2287,7 +2287,7 @@ pub struct SettingsDto {
 #[cfg_attr(feature = "export-ts", derive(TS))]
 #[cfg_attr(feature = "export-ts", ts(export_to = "SettingsPutDto.ts"))]
 pub struct SettingsPutDto {
-    /// The key to write, e.g. `tasks.merge`.
+    /// The key to write, e.g. `tasks.must_fix`.
     pub key: String,
     /// The value to store, or absent to remove the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]

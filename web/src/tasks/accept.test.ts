@@ -3,7 +3,6 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  asksFirst,
   canReview,
   changeCounts,
   changeRows,
@@ -112,62 +111,46 @@ describe("proof", () => {
 });
 
 describe("verbs", () => {
-  it("offers Accept disabled with the reason where landing would refuse", () => {
-    const blocked = { ...ready, accept_blocked: "no review was requested" };
-    expect(verbs(blocked, "ask")).toMatchObject({
-      accept: true,
-      acceptBlocked: "no review was requested",
-      note: "Can't accept yet: no review was requested",
-    });
-    expect(verbs(ready, "ask").acceptBlocked).toBeNull();
-  });
-
-  it("offers Accept for reviewed work where tasks.merge asks", () => {
-    expect(verbs(ready, "ask")).toMatchObject({ accept: true, drop: true, sendBack: false });
-    expect(verbs(ready, null).accept).toBe(true);
-    expect(asksFirst("auto")).toBe(false);
-  });
-
-  it("offers Accept under any policy when the engine waits for the person", () => {
-    expect(verbs(ready, "checks").accept).toBe(false);
-    expect(verbs({ ...ready, awaits_accept: true }, "checks").accept).toBe(true);
-  });
-
-  it("says so, and offers no Accept, where nothing waits for an approval", () => {
-    const v = verbs(ready, "auto");
-    expect(v.accept).toBe(false);
-    expect(v.note).toBe("tasks.merge is auto: T1 lands without an approval");
-  });
-
-  it("offers Override and the block reason for a same-vendor review, in every merge mode", () => {
-    const held = { ...ready, accept_blocked: "review is not independent", override_releases: true };
-    for (const mode of ["ask", "checks", "auto"]) {
-      const v = verbs(held, mode);
-      expect(v.override).toBe(true);
-      expect(v.note).toBe("Can't accept yet: review is not independent");
+  it("never offers an Accept: a reviewed task lands by itself once its checks pass", () => {
+    for (const candidate of [ready, { ...ready, awaits_accept: true }, { ...ready, accepted_failure: true }]) {
+      expect(verbs(candidate)).toMatchObject({ drop: true, sendBack: false });
+      expect(verbs(candidate)).not.toHaveProperty("accept");
     }
-    expect(verbs({ ...held, accepted_failure: true }, "auto").override).toBe(false);
-    expect(verbs(ready, "auto").override).toBe(false);
+  });
+
+  it("says why a reviewed task will not land yet", () => {
+    const blocked = { ...ready, accept_blocked: "no review was requested" };
+    expect(verbs(blocked).note).toBe("It will not land yet: no review was requested");
+    expect(verbs(ready).note).toBeNull();
+  });
+
+  it("offers Override and the block reason for a same-vendor review", () => {
+    const held = { ...ready, accept_blocked: "review is not independent", override_releases: true };
+    const v = verbs(held);
+    expect(v.override).toBe(true);
+    expect(v.note).toBe("It will not land yet: review is not independent");
+    expect(verbs({ ...held, accepted_failure: true }).override).toBe(false);
+    expect(verbs(ready).override).toBe(false);
   });
 
   it("offers Override for a gate-held task without the flag, and tolerates a missing derived", () => {
     const gated = { ...ready, accept_blocked: "gate: review pending" };
-    expect(verbs(gated, "auto").override).toBe(true);
-    expect(verbs({ ...ready, derived: undefined } as never, "ask").sync).toBe(false);
+    expect(verbs(gated).override).toBe(true);
+    expect(verbs({ ...ready, derived: undefined } as never).sync).toBe(false);
   });
 
   it("offers Reopen for a handed-in task and Sync for one behind its base", () => {
-    expect(verbs({ ...ready, status: "reported" }, "ask").reopen).toBe(true);
-    expect(verbs({ ...ready, status: "passed" }, "ask").reopen).toBe(true);
-    expect(verbs(task("F", "queued", { status: "failed" }), "ask").reopen).toBe(false);
+    expect(verbs({ ...ready, status: "reported" }).reopen).toBe(true);
+    expect(verbs({ ...ready, status: "passed" }).reopen).toBe(true);
+    expect(verbs(task("F", "queued", { status: "failed" })).reopen).toBe(false);
     const behind = { ...ready, derived: { ...ready.derived, reason: "behind its base" } };
-    expect(verbs(behind, "ask").sync).toBe(true);
-    expect(verbs(ready, "ask").sync).toBe(false);
+    expect(verbs(behind).sync).toBe(true);
+    expect(verbs(ready).sync).toBe(false);
   });
 
   it("offers Send back only for a failed attempt, and nothing for a settled task", () => {
-    expect(verbs(task("F", "queued", { status: "failed" }), "ask").sendBack).toBe(true);
-    expect(verbs(task("D", "done"), "ask")).toEqual({ accept: false, override: false, reopen: false, sync: false, sendBack: false, drop: false, note: null, acceptBlocked: null });
+    expect(verbs(task("F", "queued", { status: "failed" })).sendBack).toBe(true);
+    expect(verbs(task("D", "done"))).toEqual({ override: false, reopen: false, sync: false, sendBack: false, drop: false, note: null });
     expect(whereNow(task("D", "done"))).toBe("Landed: its work is in the base branch.");
     expect(whereNow(null)).toBe("This task is no longer on the board.");
   });

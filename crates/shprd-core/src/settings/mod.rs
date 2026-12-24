@@ -30,7 +30,6 @@
 //! agent = "pi"
 //!
 //! [tasks]
-//! merge = "checks"
 //! review_rounds = 2
 //!
 //! [review]
@@ -105,7 +104,7 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use crate::config::{Config, ConfigLayer, MergePolicy};
+use crate::config::{Config, ConfigLayer};
 use crate::event::Severity;
 
 /// The settings format this build writes and reads.
@@ -328,9 +327,6 @@ impl Kind {
     }
 }
 
-/// The merge policies, in the words a settings file uses.
-pub const MERGE_WORDS: [&str; 3] = ["ask", "checks", "auto"];
-
 /// The ways a release branch is synced to its target, in a settings file's words.
 pub const SYNC_WORDS: [&str; 3] = ["merge", "rebase", "none"];
 
@@ -499,8 +495,6 @@ impl RoleKind {
 /// One `tasks.*` key: the workflow values, folded in from the old config file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TaskKey {
-    /// Who merges a ready task: `ask`, `checks` or `auto`.
-    Merge,
     /// Failed review rounds allowed before a human is asked.
     ReviewRounds,
     /// The least severe finding a worker must fix.
@@ -573,8 +567,7 @@ pub const DEFAULT_MIN_FREE_GB: u32 = 15;
 pub const DEFAULT_CHECK_TIMEOUT_MINS: u32 = 60;
 
 /// Every `tasks.*` key, in the order a settings UI lists them.
-pub const TASK_KEYS: [TaskKey; 27] = [
-    TaskKey::Merge,
+pub const TASK_KEYS: [TaskKey; 26] = [
     TaskKey::ReviewRounds,
     TaskKey::MustFix,
     TaskKey::Proof,
@@ -607,7 +600,6 @@ impl TaskKey {
     /// The key's name under `[tasks]`, e.g. `max_running`.
     pub fn name(self) -> &'static str {
         match self {
-            Self::Merge => "merge",
             Self::ReviewRounds => "review_rounds",
             Self::MustFix => "must_fix",
             Self::Proof => "proof",
@@ -645,7 +637,6 @@ impl TaskKey {
     /// The words this key accepts, when it accepts a fixed set.
     fn words(self) -> Option<&'static [&'static str]> {
         match self {
-            Self::Merge => Some(&MERGE_WORDS),
             Self::MustFix => Some(&MUST_FIX_WORDS),
             Self::ReleaseSync => Some(&SYNC_WORDS),
             _ => None,
@@ -749,7 +740,7 @@ pub enum Key {
 impl Key {
     /// Parse a dotted key, accepting the names the old config file used.
     ///
-    /// `land.merge`, `tick.max_running`, `tick.interval_secs`,
+    /// `tick.max_running`, `tick.interval_secs`,
     /// `janitor.archive_days`, `janitor.namespace`, `review.must_fix` and
     /// `review.rounds` are the settings keys they fold into, so a person who
     /// knows the old file can ask for them by their old names.
@@ -785,7 +776,6 @@ impl Key {
             ["web", name] => WebKey::parse(name).map(Self::Web).ok_or_else(unknown),
             ["updates", "auto"] => Ok(Self::UpdatesAuto),
             ["sounds", "enabled"] => Ok(Self::SoundsEnabled),
-            ["land", "merge"] => Ok(Self::Task(TaskKey::Merge)),
             ["land", "gh_user"] => Ok(Self::Task(TaskKey::GhUser)),
             ["tick", "max_running"] => Ok(Self::Task(TaskKey::MaxRunning)),
             ["tick", "interval_secs"] => Ok(Self::Task(TaskKey::TickSecs)),
@@ -827,7 +817,7 @@ impl Key {
                     Kind::Switch
                 }
                 TaskKey::ReleaseChecks => Kind::List,
-                TaskKey::Merge | TaskKey::MustFix | TaskKey::ReleaseSync => match key.words() {
+                TaskKey::MustFix | TaskKey::ReleaseSync => match key.words() {
                     Some(words) => Kind::OneOf(words),
                     None => Kind::Text,
                 },
@@ -859,19 +849,17 @@ impl Key {
         matches!(self, Self::Role { .. } | Self::CrossVendor)
     }
 
-    /// Whether only the person may write this key: the merge mode
-    /// (`tasks.merge`, whatever alias, padding or case it was asked by, since
-    /// this is read from the parsed key) and a role's permission mode. They
-    /// decide what runs or lands with no one watching, so they sit inside the
+    /// Whether only the person may write this key: a role's permission mode,
+    /// read from the parsed key whatever alias, padding or case it was asked by.
+    /// It decides what runs with no one watching, so it sits inside the
     /// Accept guard.
     pub fn needs_person(&self) -> bool {
         matches!(
             self,
-            Self::Task(TaskKey::Merge)
-                | Self::Role {
-                    field: RoleField::Perm,
-                    ..
-                }
+            Self::Role {
+                field: RoleField::Perm,
+                ..
+            }
         )
     }
 
@@ -1454,6 +1442,11 @@ fn parse_repo_committed(text: &str) -> Result<Layer, SettingsError> {
 /// names the key must keep loading, so it is read and ignored.
 const RETIRED_SELF_UPDATE: &str = "self_update";
 
+/// The `tasks` key that once chose who merges a finished task (`ask`, `checks`
+/// or `auto`). Every task now lands once its checks pass, so a file that still
+/// names it keeps loading and the value is ignored.
+const RETIRED_MERGE: &str = "merge";
+
 /// Says, once per process, that a settings file names the retired key.
 fn note_retired_self_update() {
     static SAID: std::sync::Once = std::sync::Once::new();
@@ -1465,7 +1458,7 @@ fn note_retired_self_update() {
 /// Parse the `roles`, `tasks` and `review` tables of one layer.
 ///
 /// `origin` prefixes the key names in error messages, so a bad key inside
-/// `[repos.mine.tasks]` reads as `repos.mine.tasks.merge`.
+/// `[repos.mine.tasks]` reads as `repos.mine.tasks.base`.
 fn parse_sections(table: &toml::Table, origin: &str, limit: Limit) -> Result<Layer, SettingsError> {
     let mut layer = Layer::new();
     for (name, item) in table {
@@ -1480,6 +1473,11 @@ fn parse_sections(table: &toml::Table, origin: &str, limit: Limit) -> Result<Lay
                 for (field, value) in section {
                     if field == RETIRED_SELF_UPDATE {
                         note_retired_self_update();
+                        continue;
+                    }
+                    // The merge mode is gone: every task lands once its checks
+                    // pass, so a file that still names one reads as that.
+                    if field == RETIRED_MERGE {
                         continue;
                     }
                     let key =
@@ -1691,10 +1689,6 @@ pub fn builtin() -> Layer {
     let config = Config::default();
     let mut layer = Layer::new();
     layer.set(
-        Key::Task(TaskKey::Merge),
-        Value::Text(merge_name(config.land.merge).to_owned()),
-    );
-    layer.set(
         Key::Task(TaskKey::ReviewRounds),
         Value::Number(i64::from(config.review.rounds)),
     );
@@ -1870,25 +1864,6 @@ impl RoleDefaults {
             RoleField::Prompt => Some(Value::Text(self.prompt.clone())),
             _ => None,
         }
-    }
-}
-
-/// The words a merge policy is stored as.
-pub fn merge_name(policy: MergePolicy) -> &'static str {
-    match policy {
-        MergePolicy::Ask => "ask",
-        MergePolicy::Checks => "checks",
-        MergePolicy::Auto => "auto",
-    }
-}
-
-/// The policy a word names, if it names one.
-pub fn merge_of(text: &str) -> Option<MergePolicy> {
-    match text {
-        "ask" => Some(MergePolicy::Ask),
-        "checks" => Some(MergePolicy::Checks),
-        "auto" | "allow" => Some(MergePolicy::Auto),
-        _ => None,
     }
 }
 
@@ -2258,8 +2233,6 @@ pub fn normalize_title(raw: &str) -> String {
 /// The resolved workflow values, typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tasks {
-    /// Who merges a ready task.
-    pub merge: MergePolicy,
     /// Failed review rounds allowed before a human is asked.
     pub review_rounds: u32,
     /// The least severe finding a worker must fix.
@@ -2507,10 +2480,6 @@ impl Resolved {
     pub fn tasks(&self) -> Tasks {
         let defaults = Config::default();
         Tasks {
-            merge: self
-                .text(TaskKey::Merge)
-                .and_then(merge_of)
-                .unwrap_or(defaults.land.merge),
             review_rounds: self.count(TaskKey::ReviewRounds, defaults.review.rounds),
             must_fix: self
                 .text(TaskKey::MustFix)

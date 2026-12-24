@@ -469,30 +469,13 @@ fn a_repository_without_a_remote_lands_locally_and_escalates_a_conflict() {
 }
 
 #[test]
-fn a_local_ask_waits_for_a_person_and_local_checks_land_on_the_report() {
+fn a_local_task_lands_on_the_hand_ins_report_with_no_accept() {
+    // A settings file that still says `ask` is read as after-checks: the person
+    // never accepts a task, and a local landing's checks are the hand-in's report.
     let fixture = Fixture::new();
     fixture.write_config("ask");
     fixture.start();
     let head = fixture.hand_in("T1", "integration/m9", "a.txt", "the task's work\n");
-    let seed = fixture.seed.clone();
-
-    // `ask` is a question, not a landing: nothing is merged and the person is
-    // told once.
-    let steps = fixture.tick();
-    assert_eq!(
-        actions(&steps),
-        vec!["needs_you:T1".to_string()],
-        "{steps:?}"
-    );
-    assert_eq!(
-        fixture.integration_head(),
-        seed,
-        "ask never lands without the person"
-    );
-
-    // `checks` has no forge to ask, so the hand-in's passing report is the
-    // checks; the next pass lands it.
-    fixture.write_config("checks");
     let steps = fixture.tick();
     assert_eq!(actions(&steps), vec!["land:T1".to_string()], "{steps:?}");
     assert_eq!(steps[0].get("ok"), Some(&Value::Bool(true)), "{steps:?}");
@@ -504,92 +487,28 @@ fn a_local_ask_waits_for_a_person_and_local_checks_land_on_the_report() {
 }
 
 #[test]
-fn a_local_ask_can_be_approved_on_the_task_itself() {
-    let fixture = Fixture::new();
-    fixture.write_config("ask");
-    fixture.start();
-    let head = fixture.hand_in("T1", "integration/m9", "a.txt", "the task's work\n");
-    let seed = fixture.seed.clone();
-
-    // The ask names what a person in the desktop actually does (the Accept button, SHPR-83:
-    // nobody types a command there): there is no pull request, so nothing points at a forge.
-    let steps = fixture.tick();
-    assert_eq!(
-        actions(&steps),
-        vec!["needs_you:T1".to_string()],
-        "{steps:?}"
-    );
-    let detail = steps[0]
-        .get("detail")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    assert!(
-        detail.contains("T1 is ready to land: Review and Accept it in the Tasks pane"),
-        "{detail}"
-    );
-    assert!(!detail.contains("pull request"), "{detail}");
-    assert_eq!(fixture.integration_head(), seed);
-
-    // The task's own approval verb works without a pull request.
-    let approved = fixture.ok(&["approve", "T1", "--yes"]);
-    assert!(
-        approved.contains("approved T1's local landing"),
-        "{approved}"
-    );
-
-    // And the next pass lands the head the person approved.
-    let steps = fixture.tick();
-    assert_eq!(actions(&steps), vec!["land:T1".to_string()], "{steps:?}");
-    assert_eq!(steps[0].get("ok"), Some(&Value::Bool(true)), "{steps:?}");
-    assert_eq!(fixture.integration_head(), head);
-    assert_eq!(
-        fixture.git(&["show", "integration/m9:a.txt"]),
-        "the task's work"
-    );
+fn every_retired_merge_word_in_the_settings_file_lands_the_same_way() {
+    // The M9 gate's bugs 2 and 6 once showed the tick and the brief reading two
+    // answers; now there is one: every word reads as after-checks.
+    for word in ["auto", "ask", "checks"] {
+        let fixture = Fixture::new();
+        // Nothing in `config.toml` says how a task lands: only the settings do.
+        std::fs::remove_file(fixture.root.join(".shprd").join("config.toml"))
+            .expect("the repo config is removed");
+        fixture.write_settings(word);
+        fixture.start();
+        let head = fixture.hand_in("T1", "integration/m9", "a.txt", "the task's work\n");
+        let steps = fixture.tick();
+        assert_eq!(
+            actions(&steps),
+            vec!["land:T1".to_string()],
+            "{word}: {steps:?}"
+        );
+        assert_eq!(fixture.integration_head(), head, "{word}");
+    }
 }
 
-#[test]
-fn the_settings_file_alone_sets_the_merge_policy_the_tick_lands_under() {
-    // The M9 gate's bugs 2 and 6 in one run: `tasks.merge` in the person's
-    // settings was what the brief printed, but the tick read the legacy
-    // `config.toml`, so `auto` needed a restart and a file nobody was editing.
-    let fixture = Fixture::new();
-    // Nothing in `config.toml` says how a task lands: only the settings do.
-    std::fs::remove_file(fixture.root.join(".shprd").join("config.toml"))
-        .expect("the repo config is removed");
-    fixture.write_settings("auto");
-    fixture.start();
-    let head = fixture.hand_in("T1", "integration/m9", "a.txt", "the first task's work\n");
-    let seed = fixture.integration_head();
-    assert_ne!(
-        seed, head,
-        "the hand-in is on a branch, not the integration one"
-    );
-
-    let steps = fixture.tick();
-    assert_eq!(actions(&steps), vec!["land:T1".to_string()], "{steps:?}");
-    assert_eq!(steps[0].get("ok"), Some(&Value::Bool(true)), "{steps:?}");
-    assert_eq!(
-        fixture.integration_head(),
-        head,
-        "the landing wrote the branch the settings allow"
-    );
-
-    // A settings change to `ask` applies on the next pass, with no restart and
-    // nothing written to `config.toml`.
-    fixture.write_settings("ask");
-    fixture.hand_in("T2", "integration/m9", "b.txt", "the second task's work\n");
-    let before = fixture.integration_head();
-    let steps = fixture.tick();
-    assert_eq!(
-        actions(&steps),
-        vec!["needs_you:T2".to_string()],
-        "an ask never lands by itself: {steps:?}"
-    );
-    assert_eq!(fixture.integration_head(), before, "the ask moved nothing");
-}
-
-/// An accepted task in a repository whose `origin` is `url`: the land step
+/// A reviewed task in a repository whose `origin` is `url`: the land step
 /// merges locally and says so in one plain sentence, whatever `gh` thinks.
 fn accepted_task_lands_with_origin(url: &str) -> (Fixture, String) {
     let fixture = Fixture::new();
@@ -598,13 +517,6 @@ fn accepted_task_lands_with_origin(url: &str) -> (Fixture, String) {
     fixture.start();
     let head = fixture.hand_in("T1", "integration/m9", "a.txt", "the task's work\n");
     let steps = fixture.tick();
-    assert_eq!(
-        actions(&steps),
-        vec!["needs_you:T1".to_string()],
-        "{steps:?}"
-    );
-    fixture.ok(&["approve", "T1", "--yes"]);
-    let steps = fixture.tick();
     assert_eq!(actions(&steps), vec!["land:T1".to_string()], "{steps:?}");
     assert_eq!(steps[0].get("ok"), Some(&Value::Bool(true)), "{steps:?}");
     assert_eq!(fixture.integration_head(), head);
@@ -612,7 +524,7 @@ fn accepted_task_lands_with_origin(url: &str) -> (Fixture, String) {
 }
 
 #[test]
-fn accepting_lands_when_origin_is_a_local_bare_repository_and_pushes_it() {
+fn landing_works_when_origin_is_a_local_bare_repository_and_pushes_it() {
     let temp = TempDir::new().expect("temp dir");
     let bare = temp.path().join("remote.git");
     let out = Command::new("git")
@@ -630,7 +542,7 @@ fn accepting_lands_when_origin_is_a_local_bare_repository_and_pushes_it() {
 }
 
 #[test]
-fn accepting_lands_when_origin_is_not_a_github_host() {
+fn landing_works_when_origin_is_not_a_github_host() {
     // The host does not resolve and is never contacted: no `gh pr list`, so no
     // forge error, and the push to it fails quietly.
     let (_fixture, _head) =
@@ -661,8 +573,6 @@ fn a_non_forge_remote_never_resets_the_local_integration_branch() {
     fixture.git(&["switch", "-q", "--detach"]);
     fixture.start();
     let head = fixture.hand_in("T1", "integration/m9", "a.txt", "the task's work\n");
-    fixture.tick();
-    fixture.ok(&["approve", "T1", "--yes"]);
     let steps = fixture.tick();
     assert_eq!(actions(&steps), vec!["land:T1".to_string()], "{steps:?}");
     assert_eq!(fixture.integration_head(), head);

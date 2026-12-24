@@ -232,11 +232,6 @@
       "source": "built_in"
     },
     {
-      "key": "tasks.merge",
-      "value": "ask",
-      "source": "built_in"
-    },
-    {
       "key": "tasks.review_rounds",
       "value": 2,
       "source": "built_in"

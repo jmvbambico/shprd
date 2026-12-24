@@ -7945,7 +7945,7 @@ project_dirs = []
         // task's own, with the inherited values below it.
         assert!(brief.contains("## Your settings"), "{brief}");
         assert!(brief.contains("- Program: sh (this task)"), "{brief}");
-        assert!(brief.contains("- Merge: ask (built in)"), "{brief}");
+        assert!(!brief.contains("- Merge:"), "{brief}");
         // The tab id is recorded beside the brief, so a later prompt reaches
         // this exact tab even when another tab carries the same title.
         let recorded = tab_path(

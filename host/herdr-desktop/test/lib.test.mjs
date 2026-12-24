@@ -809,14 +809,14 @@ test("a panel without a service says why in one plain sentence, never a command"
   assert.doesNotMatch(downNotice("/work/shop"), /shprd serve/);
 });
 
-test("a ready task's needs-you words point at the Tasks pane, never a command or the forge", async () => {
+test("a ready task's needs-you words point at the run's pull request, never a command or the forge", async () => {
   const { desktopWords } = await import("../mods/lib/tokens.js");
   for (const body of [
     "T5 is ready to land and its merge policy asks: approve its pull request on the forge, or run `shprd approve T5`",
     "T1 is ready to land: run `shprd approve T1`",
   ]) {
     const words = desktopWords(body, "T5");
-    assert.match(words, /Accept it in the Tasks pane/);
+    assert.match(words, /Its run's pull request is yours to approve/);
     assert.doesNotMatch(words, /shprd approve|forge/);
   }
   assert.equal(desktopWords("which format?", "T1"), "which format?");

@@ -529,19 +529,10 @@ test("the Tasks page shows the workflow keys the settings API exposes", () => {
   );
   // The three the task names, and the layers they came from, in the service's
   // own words.
-  const merge = rows.find((row) => row.key === "tasks.merge");
-  assert.deepEqual(
-    { value: merge.value, layer: merge.layer, control: merge.control },
-    { value: "ask", layer: "built in", control: "segmented" },
-  );
-  assert.deepEqual(
-    merge.choices.map(([value, word]) => [value, word]),
-    [
-      ["ask", "On Accept"],
-      ["checks", "After checks pass"],
-      ["auto", "Right away"],
-    ],
-  );
+  // No row asks when a task lands or how many rounds before the coordinator looks.
+  assert.equal(rows.some((row) => row.key === "tasks.merge"), false);
+  assert.equal(rows.some((row) => row.key === "tasks.review_rounds"), false);
+  assert.equal(rows.some((row) => /When a task lands|Rounds before/.test(row.title)), false);
   const running = rows.find((row) => row.key === "tasks.max_running");
   assert.equal(running.value, 1);
   assert.equal(running.layer, "you");
@@ -584,7 +575,7 @@ test("a workflow key the service did not answer is a row, not a hole", () => {
     assert.equal(row.value, null, row.key);
     assert.equal(row.layer, UNSET_LAYER, row.key);
   }
-  assert.equal(rows.find((row) => row.key === "tasks.merge").display, "not set");
+  assert.equal(rows.find((row) => row.key === "tasks.start_notes").display, "not set");
 });
 
 test("a stepper never proposes a value the service would refuse", () => {
@@ -1071,16 +1062,14 @@ test("a refusal is the person's to read, not retried behind their back", async (
 
 // -- SHPR-22: the settings dialog completed -----------------------------------
 
-test("review rounds may be Off, and Off hides what a review must fix", () => {
-  assert.deepEqual(RANGE["tasks.review_rounds"], [0, 10]);
-  assert.equal(stepped(0, -1, "tasks.review_rounds"), 0);
+test("review off hides what a review must fix, and the rounds are no row", () => {
+  assert.equal(RANGE["tasks.review_rounds"], undefined);
   const off = { values: SETTINGS.values.map((row) => (row.key === "tasks.review_rounds" ? { ...row, value: 0 } : row)) };
   const rows = workflowRows(off);
-  assert.equal(rows.find((row) => row.key === "tasks.review_rounds").display, "Off");
+  assert.equal(rows.some((row) => row.key === "tasks.review_rounds"), false);
   assert.equal(rows.some((row) => row.key === "tasks.must_fix"), false, "nothing is reviewed, so nothing must be fixed");
   const on = workflowRows(SETTINGS);
   assert.ok(on.some((row) => row.key === "tasks.must_fix"));
-  assert.equal(on.find((row) => row.key === "tasks.review_rounds").display, "2");
 });
 
 test("archive is a row of presets, and a value set by hand is still a segment", () => {
@@ -1096,7 +1085,7 @@ test("archive is a row of presets, and a value set by hand is still a segment", 
 });
 
 test("the two notes are rows now that a brief carries them", () => {
-  assert.deepEqual(HIDDEN, ["tasks.tick_secs", "tasks.news_settle_secs"]);
+  assert.deepEqual(HIDDEN, ["tasks.tick_secs", "tasks.news_settle_secs", "tasks.review_rounds"]);
   const rows = workflowRows(SETTINGS);
   for (const key of ["tasks.start_notes", "tasks.finish_notes"]) {
     const row = rows.find((entry) => entry.key === key);

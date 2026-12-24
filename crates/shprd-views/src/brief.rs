@@ -914,7 +914,6 @@ pub fn settings_block(
     }
     // (name, key, shown even when built in, value when nothing sets it)
     for (name, key, always, absent) in [
-        ("Merge", TaskKey::Merge, true, "ask"),
         ("Review rounds", TaskKey::ReviewRounds, true, "0 (off)"),
         ("Must fix", TaskKey::MustFix, true, "major"),
         ("Proof", TaskKey::Proof, true, "none"),
@@ -1139,7 +1138,7 @@ mod tests {
             },
             Value::Text("high".to_owned()),
         );
-        repo.set(Key::Task(TaskKey::Merge), Value::Text("checks".to_owned()));
+        repo.set(Key::Task(TaskKey::MustFix), Value::Text("major".to_owned()));
         file.repos.insert("shprd".to_owned(), repo);
         let mut task = Layer::new();
         task.set(
@@ -1286,9 +1285,8 @@ Each line ends with the layer that set it: `this task`, `this repo`, `you`, `the
 - Program: claude (this task)
 - Model: opus (you)
 - Effort: high (this repo)
-- Merge: checks (this repo)
 - Review rounds: 2 (you)
-- Must fix: major (built in)
+- Must fix: major (this repo)
 - Proof: on (built in)
 - Base branch: main (the repo's file)
 ";
@@ -1326,7 +1324,7 @@ Each line ends with the layer that set it: `this task`, `this repo`, `you`, `the
         let block = settings_block(&resolved, None, None);
         assert!(!block.contains("- Program:"), "{block}");
         assert!(!block.contains("- Fast mode:"), "{block}");
-        assert!(block.contains("- Merge: "), "{block}");
+        assert!(block.contains("- Review rounds: "), "{block}");
     }
 
     #[test]
@@ -1411,9 +1409,8 @@ Each line ends with the layer that set it: `this task`, `this repo`, `you`, `the
 - Program: claude (this task)
 - Model: opus (you)
 - Effort: high (this repo)
-- Merge: checks (this repo)
 - Review rounds: 2 (you)
-- Must fix: major (built in)
+- Must fix: major (this repo)
 - Proof: on (built in)
 - Base branch: main (the repo's file)
 ";
@@ -1778,10 +1775,7 @@ Each line ends with the layer that set it: `this task`, `this repo`, `you`, `the
     fn a_landed_tasks_old_escalations_are_resolved_with_the_landing_seq() {
         // The sweatbrain shape (seq 27, 34, 36): ready-to-land and land-failure cards, then the landing.
         let (state, events) = with_extra(vec![
-            escalated(
-                "M1.1",
-                "M1.1 is ready to land: Review and Accept it in the Tasks pane",
-            ),
+            escalated("M1.1", "M1.1 is ready to land: it waits for its checks"),
             escalated(
                 "M1.1",
                 "landing M1.1 failed: 'prototype' is already checked out",

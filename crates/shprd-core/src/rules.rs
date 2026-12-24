@@ -753,7 +753,7 @@ pub fn landing_conflict(task: &Task) -> bool {
 }
 
 /// The gate a landing records as failed when the pull request's CI checks
-/// failed under `tasks.merge = checks`.
+/// failed.
 ///
 /// Like [`LANDING_CONFLICT_GATE`] it sends the task back at once without
 /// spending a review round; its finding names the failing check and carries the

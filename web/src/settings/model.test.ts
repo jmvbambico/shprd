@@ -73,13 +73,14 @@ describe("workflow rows", () => {
   it("reads switches, choices and numbers in words", () => {
     const rows = workflowRows(settings());
     expect(rows.find((entry) => entry.key === "tasks.proof")?.display).toBe("On");
-    expect(rows.find((entry) => entry.key === "tasks.merge")?.display).toBe("Ask me");
+    expect(rows.some((entry) => entry.key === "tasks.merge")).toBe(false);
+    expect(rows.some((entry) => entry.key === "tasks.review_rounds")).toBe(false);
     expect(rows.find((entry) => entry.key === "tasks.archive_after")?.display).toBe("not set");
   });
 
   it("steps inside the service's own bounds", () => {
-    expect(stepped(1, -1, "tasks.review_rounds")).toBe(1);
-    expect(stepped(10, 1, "tasks.review_rounds")).toBe(10);
+    expect(stepped(1, -1, "tasks.max_running")).toBe(1);
+    expect(stepped(10, 1, "tasks.max_running")).toBe(10);
     expect(stepped(null, 1, "tasks.max_running")).toBe(2);
   });
 });

@@ -751,13 +751,13 @@ fn refuse_engine_lands(
     policy: shprd_core::config::MergePolicy,
     overrode: bool,
 ) -> Result<ActionReply, ApiReject> {
-    let word = shprd_core::settings::merge_name(policy);
+    let _ = policy;
     if overrode {
         // The override is recorded; the engine lands the task itself.
         return folded_task(ctx.repo, task, folded.last_seq);
     }
     Err(ApiReject::refused(format!(
-        "nothing waits for an acceptance: tasks.merge is {word:?}, so {task} lands on its own"
+        "nothing waits for an acceptance: {task} lands on its own once its checks pass; the run's pull request is the one thing you approve"
     )))
 }
 

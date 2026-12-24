@@ -99,7 +99,7 @@ export default class Accept extends View {
     // The last board read per repository (see `RepoCache`): the head keeps drawing
     // the shared task's row across a switch of space instead of going blank.
     this.cache = new RepoCache();
-    this.cache.label = "Accept";
+    this.cache.label = "Review";
     this.shownKey = this.cache.key();
     this.state = this.cache.get();
     // The dialog's first picture: the task as the Tasks panel held it, drawn until
@@ -694,7 +694,7 @@ export default class Accept extends View {
     // The question is only a question where there is something to accept: a task
     // that failed, or one that landed, is named by its reference instead (the
     // same distinction Shepherdr's card makes between "Accept X?" and the ref).
-    const title = !task ? (this.taskId ? WORDS.question(this.taskId) : WORDS.title) : wired.accept ? WORDS.question(task.id) : task.id;
+    const title = !task ? (this.taskId ? WORDS.question(this.taskId) : WORDS.title) : WORDS.question(task.id);
     const closer = div()
       .id("accept-close")
       .w(H.sm)
@@ -1031,15 +1031,6 @@ export default class Accept extends View {
         this.button(t, "sendback", this.busy === "task.retry" ? WORDS.sendingBack : WORDS.sendBack, false, () =>
           this.verb("task.retry"),
         ),
-      );
-    }
-    if (wired.accept) {
-      buttons.push(
-        this.button(t, "accept", this.busy === "task.accept" ? WORDS.accepting : WORDS.accept, true, () => {
-          // Landing would refuse: the button is shown but does nothing; the note says why.
-          if (wired.acceptBlocked) return;
-          this.verb("task.accept");
-        }, Boolean(wired.acceptBlocked)),
       );
     }
     return v_flex()

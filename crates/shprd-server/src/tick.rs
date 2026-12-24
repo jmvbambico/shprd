@@ -5468,9 +5468,6 @@ pub fn pass_config(home: &Path, repo: &Path, base: &Config) -> (Config, Option<u
     };
     let mut config = base.clone();
     let mut interval = None;
-    if named(TaskKey::Merge) {
-        config.land.merge = tasks.merge;
-    }
     if named(TaskKey::MaxRunning) {
         config.tick.max_running = tasks.max_running;
     }
