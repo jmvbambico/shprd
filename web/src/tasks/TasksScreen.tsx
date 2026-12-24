@@ -17,7 +17,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEven
 
 import { ApiError, type ApiClient } from "../api/client";
 import type { AskDto, NewTaskDto, TaskDto, TaskModeDto } from "../gen";
-import { counts, filterChips, isLive, listView, look, modeLabel, newTask, progressOf, ref, rowActions, secondLine, STATUS } from "./board";
+import { APPROVE_NOTE, counts, filterChips, isLive, listView, look, modeLabel, newTask, prSummary, progressOf, ref, rowActions, secondLine, STATUS } from "./board";
 import { InlinePassword } from "../screens/InlinePassword";
 import { Glyph } from "./Glyph";
 import { NO_TASKS, RunStrip } from "./RunStrip";
@@ -188,6 +188,21 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
       setActionError(`${action} ${task.id}: ${reason(failure)}`);
     } finally {
       sending.current.delete(task.id);
+    }
+  }
+
+  // Approve & merge on the integration pull request's row.
+  const [approving, setApproving] = useState(false);
+  async function approvePr(head: string) {
+    setApproving(true);
+    setActionError(null);
+    try {
+      await client.action({ kind: "run.approve_pr", head });
+      await board.reload();
+    } catch (failure) {
+      setActionError(`Approve & merge: ${reason(failure)}`);
+    } finally {
+      setApproving(false);
     }
   }
 
@@ -402,14 +417,28 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
                                 )}
                               </span>
                               <span className="task-row-line">
-                                <span className="task-row-says">
-                                  {group.integration.landed} {group.integration.landed === 1 ? "task" : "tasks"} landed on{" "}
-                                  {group.integration.branch}
-                                  {group.integration.head ? ` · checked at ${group.integration.head.slice(0, 7)}` : ""}
-                                </span>
+                                <span className="task-row-says">{prSummary(group.integration)}</span>
+                              </span>
+                              <span className="task-row-line">
+                                <span className="task-row-says">{APPROVE_NOTE}</span>
                               </span>
                             </span>
                           </span>
+                          {group.integration.head ? (
+                            <button
+                              type="button"
+                              className="pill"
+                              disabled={approving}
+                              onClick={() => void approvePr(group.integration?.head ?? "")}
+                            >
+                              {approving ? "Merging…" : "Approve & merge"}
+                            </button>
+                          ) : null}
+                          {group.integration.url ? (
+                            <a className="pill" href={group.integration.url} target="_blank" rel="noreferrer">
+                              Open on GitHub
+                            </a>
+                          ) : null}
                         </li>
                       ) : null}
                     </ul>

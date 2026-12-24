@@ -124,20 +124,34 @@ export function integrationRow(state) {
   const pr = state?.integration_pr;
   if (!pr) return null;
   const n = Number(pr.landed ?? 0);
-  // The commit the pull request was checked clean and green at, when the service
-  // knows it: the person sees which head the "needs you" verdict is about.
+  // What the pull request carries: tasks landed, reviews, overrides and the checks
+  // verdict, with the commit it was checked at when the service knows it.
   const head = typeof pr.head === "string" && pr.head ? pr.head.slice(0, 7) : "";
-  const reason = `${n} ${n === 1 ? "task" : "tasks"} landed${head ? `, checked at ${head}` : ""}`;
+  const sum = pr.summary;
+  const parts = [`${n} ${n === 1 ? "task" : "tasks"} landed`];
+  if (sum && Array.isArray(sum.tasks)) {
+    parts.push(`${sum.reviewed ?? 0} of ${sum.tasks.length} reviewed`);
+    const o = Number(sum.overrides ?? 0);
+    parts.push(o === 0 ? "no overrides" : `${o} ${o === 1 ? "override" : "overrides"}`);
+    parts.push(sum.checks_passed && head ? `checks passed at ${head}` : "checks not confirmed");
+  } else if (head) parts.push(`checked at ${head}`);
+  const reason = parts.join(" · ");
   return {
     id: "PR",
     title: `Review the pull request from ${pr.branch} into ${pr.base}`,
     url: typeof pr.url === "string" ? pr.url : "",
+    // The head Approve & merge is pressed at; empty while the checks are unconfirmed.
+    approve_head: typeof pr.head === "string" ? pr.head : "",
     status: "integration_pr",
     synthetic: "integration_pr",
     derived: { status: "needs_you", need: "attention", reason, for_you: true },
     added_at_ms: Number.MAX_SAFE_INTEGER,
   };
 }
+
+/** Said beside Approve & merge: what happens on a pull request the person opened themselves. */
+export const APPROVE_NOTE =
+  "Approves with your GitHub sign-in, then merges. If you opened this pull request yourself, GitHub allows no review, so it merges without one, as an admin if GitHub's rules require it.";
 
 /**
  * Where a click on the integration pull request's row goes: the forge URL, or

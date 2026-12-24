@@ -730,6 +730,7 @@ mod tests {
             landed: 3,
             url: None,
             head: None,
+            summary: Default::default(),
         });
         model.snapshot(snapshot, at(1_000));
         let counts = model.view().counts;

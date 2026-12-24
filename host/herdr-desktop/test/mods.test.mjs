@@ -1874,12 +1874,30 @@ test("the integration pull request is the one card For you adds once every task 
   assert.equal(integrationUrl(withUrl), "https://github.com/o/r/pull/9", "a click opens the pull request");
   assert.equal(row.derived.reason, "3 tasks landed", "no head known: no commit shown");
   const checked = integrationRow({ ...state, integration_pr: { ...state.integration_pr, head: "0123456789abcdef" } });
-  assert.equal(checked.derived.reason, "3 tasks landed, checked at 0123456", "the card shows the head it was checked at");
+  assert.equal(checked.derived.reason, "3 tasks landed · checked at 0123456", "the card shows the head it was checked at");
   assert.equal(boardCounts(state).needs, 1);
   const you = listView(state, {}).groups.find((g) => g.key === "you");
   assert.equal(you.tasks[0].id, "PR");
   assert.deepEqual(boardRowActions(row), [], "it opens no task and offers no verb");
   assert.equal(integrationRow({ ...state, integration_pr: undefined }), null);
+  // The summary: tasks landed, reviews, overrides and the checks verdict; Approve & merge is
+  // pressed at the checked head, and offered only when there is one.
+  const summed = integrationRow({
+    ...state,
+    integration_pr: {
+      ...state.integration_pr,
+      head: "0123456789abcdef",
+      summary: { tasks: ["T1", "T2", "T3"], reviewed: 2, overrides: 1, checks_passed: true },
+    },
+  });
+  assert.equal(summed.derived.reason, "3 tasks landed · 2 of 3 reviewed · 1 override · checks passed at 0123456");
+  assert.equal(summed.approve_head, "0123456789abcdef");
+  assert.equal(row.approve_head, "", "no checked head: no Approve & merge");
+});
+
+test("Approve & merge carries the user key", async () => {
+  const { needsUserKey } = await import("../mods/lib/userkey.js");
+  assert.ok(needsUserKey("run.approve_pr"));
 });
 
 // SHP-124: Accept and Override over the token carry the user key the service writes to

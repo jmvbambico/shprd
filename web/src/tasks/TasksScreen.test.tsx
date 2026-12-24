@@ -458,6 +458,48 @@ describe("TasksScreen add a task", () => {
   });
 });
 
+describe("TasksScreen integration pull request", () => {
+  const pr = {
+    base: "main",
+    branch: "integration/m1",
+    landed: 2,
+    url: "https://forge/pr/9",
+    head: "abc1234def",
+    summary: { tasks: ["T1", "T2"], reviewed: 2, overrides: 1, checks_passed: true },
+  };
+
+  it("summarises the pull request and sends run.approve_pr with the head it was checked at", async () => {
+    const action = vi.fn(async () => ({ ok: true, seq: 7 }));
+    const api = { ...none(), action } as never;
+    const reload = vi.fn(async () => undefined);
+    render(
+      <TasksScreen client={api} board={board(snapshot([], { integration_pr: pr as never }), { reload })} onOpen={vi.fn()} onReview={vi.fn()} />,
+    );
+    const row = screen.getByText(/2 tasks landed on integration\/m1/).textContent ?? "";
+    expect(row).toContain("2 of 2 reviewed");
+    expect(row).toContain("1 override");
+    expect(row).toContain("checks passed at abc1234");
+    expect(screen.getByText(/merges without one/)).toBeDefined();
+    expect(screen.getByRole("link", { name: "Open on GitHub" }).getAttribute("href")).toBe("https://forge/pr/9");
+    fireEvent.click(screen.getByRole("button", { name: "Approve & merge" }));
+    await waitFor(() => expect(action).toHaveBeenCalledWith({ kind: "run.approve_pr", head: "abc1234def" }));
+    await waitFor(() => expect(reload).toHaveBeenCalled());
+  });
+
+  it("shows the refusal and offers no merge for a pull request with no checked head", () => {
+    const api = { ...none(), action: vi.fn() } as never;
+    render(
+      <TasksScreen
+        client={api}
+        board={board(snapshot([], { integration_pr: { ...pr, head: undefined } as never }))}
+        onOpen={vi.fn()}
+        onReview={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Approve & merge" })).toBeNull();
+  });
+});
+
 describe("TasksScreen coordinator proposals", () => {
   /** SHP-30's case: a queued task (the server reads it Needs you) with an open propose-drop card. */
   const queued = () =>
