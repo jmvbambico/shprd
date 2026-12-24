@@ -49,54 +49,46 @@ pub enum Mux {
 
 /// When a task's pull request may be merged.
 ///
-/// The policy is one answer for every landing: `ask` waits for the human,
-/// `checks` waits for the forge's checks, `auto` merges as soon as the pull
-/// request is open. A protected base branch outranks both of the automatic
-/// ones (see [`Land::policy_for`]).
+/// Every landing merges once its checks pass: no person accepts a task, the
+/// run's one pull request is the only gate. `ask` and `auto` remain only as the
+/// engine's internal modes (nothing in a config file or in Settings selects
+/// them); a config file that still names a merge mode reads as `checks`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MergePolicy {
-    /// Merge only after a human approved the pull request.
-    #[default]
+    /// Merge only after a human approved the pull request. Never configured.
     Ask,
     /// Merge once the pull request's checks pass.
+    #[default]
     Checks,
-    /// Merge as soon as the pull request is open.
-    ///
-    /// `allow` is the name this policy had before `checks` existed: a config
-    /// file that still says `allow` reads as `auto`, because that is what it
-    /// asked for.
-    #[serde(alias = "allow")]
+    /// Merge as soon as the pull request is open. Never configured.
     Auto,
 }
 
 /// How a pull request is landed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Land {
-    /// The policy for a base branch that is not protected.
+    /// The merge policy of a task's landing: always [`MergePolicy::Checks`]
+    /// outside the engine's tests.
     pub merge: MergePolicy,
-    /// Branches no policy merges into without a human's approval.
-    ///
-    /// The list is a guard against automatic merges into the branch that
-    /// ships, so it outranks `checks` and `auto` rather than being checked by
-    /// them: landing into one of these always waits for the human.
+    /// Branches the run's own pull request is never merged into without a
+    /// human's approval: the person's one gate.
     pub protected: Vec<String>,
 }
 
 impl Default for Land {
     fn default() -> Self {
         Self {
-            merge: MergePolicy::Ask,
+            merge: MergePolicy::Checks,
             protected: vec!["main".to_string(), "master".to_string()],
         }
     }
 }
 
 impl Land {
-    /// The policy that applies to a pull request into `base`.
-    ///
-    /// A protected branch always asks. Every other branch uses the configured
-    /// policy.
+    /// The policy of the run's pull request into `base`: a protected branch
+    /// always waits for the person's approval, which is the one gate. A task's
+    /// landing never asks (see `shprd_core::tick::land_policy`).
     pub fn policy_for(&self, base: &str) -> MergePolicy {
         if self.protected.iter().any(|branch| branch == base) {
             MergePolicy::Ask
@@ -328,13 +320,10 @@ impl Config {
                 self.review.rounds = rounds;
             }
         }
-        if let Some(land) = &layer.land {
-            if let Some(merge) = land.merge {
-                self.land.merge = merge;
-            }
-            if let Some(protected) = &land.protected {
-                self.land.protected = protected.clone();
-            }
+        if let Some(land) = &layer.land
+            && let Some(protected) = &land.protected
+        {
+            self.land.protected = protected.clone();
         }
         if let Some(tick) = &layer.tick {
             if let Some(max_running) = tick.max_running {
@@ -399,7 +388,7 @@ impl ConfigLayer {
     /// protected` are still read by the verbs that need them, straight from
     /// this file.
     pub fn settings_projection(&self) -> crate::settings::Layer {
-        use crate::settings::{Key, Layer, RoleField, TaskKey, Value, merge_name, severity_name};
+        use crate::settings::{Key, Layer, RoleField, TaskKey, Value, severity_name};
 
         let mut layer = Layer::new();
         if let Some(roster) = &self.roster
@@ -420,12 +409,6 @@ impl ConfigLayer {
             if let Some(effort) = effort {
                 layer.set(reviewer_key(RoleField::Effort), Value::Text(effort.clone()));
             }
-        }
-        if let Some(merge) = self.land.as_ref().and_then(|land| land.merge) {
-            layer.set(
-                Key::Task(TaskKey::Merge),
-                Value::Text(merge_name(merge).to_owned()),
-            );
         }
         if let Some(tick) = &self.tick {
             if let Some(max_running) = tick.max_running {
@@ -576,9 +559,9 @@ pub struct ReviewLayer {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LandLayer {
-    /// The policy for a base branch that is not protected.
-    pub merge: Option<MergePolicy>,
-    /// Branches no policy merges into without a human's approval.
+    /// A retired key: a file that still names a merge mode reads as `checks`.
+    pub merge: Option<String>,
+    /// Branches the run's own pull request never merges into unapproved.
     pub protected: Option<Vec<String>>,
 }
 
@@ -673,18 +656,7 @@ pub fn from_layers(layers: &[ConfigLayer]) -> Config {
 pub fn load(global: Option<&Path>, repo: Option<&Path>) -> Result<Config, ConfigError> {
     let mut layers = Vec::new();
     for path in [global, repo].into_iter().flatten() {
-        if let Some(mut layer) = read_layer(path)? {
-            // The merge mode is the person's: a file committed in the
-            // repository (which an agent's branch can edit) never sets it.
-            if Some(path) == repo
-                && let Some(land) = layer.land.as_mut()
-                && land.merge.take().is_some()
-            {
-                eprintln!(
-                    "shprd: ignoring `[land] merge` in {}: the merge mode is set in your settings, not in the repository",
-                    path.display()
-                );
-            }
+        if let Some(layer) = read_layer(path)? {
             layers.push(layer);
         }
     }
@@ -857,7 +829,6 @@ mod tests {
         );
         let projected = global.settings_projection();
         let cases = [
-            (TaskKey::Merge, Value::Text("checks".to_owned())),
             (TaskKey::MaxRunning, Value::Number(2)),
             (TaskKey::TickSecs, Value::Number(30)),
             (TaskKey::ArchiveAfter, Value::Number(30)),
@@ -875,7 +846,7 @@ mod tests {
         }
         assert_eq!(
             projected.len(),
-            7,
+            6,
             "the projection sets exactly the keys the file names"
         );
 
@@ -923,12 +894,6 @@ mod tests {
         // A file that names none of them projects to nothing, so the settings
         // model's built-in values stand.
         assert!(ConfigLayer::default().settings_projection().is_empty());
-        // `allow` was the old word for `auto` and projects as the same request.
-        let allow = layer("[land]\nmerge = \"allow\"\n");
-        assert_eq!(
-            allow.settings_projection().get(&Key::Task(TaskKey::Merge)),
-            Some(&Value::Text("auto".to_owned()))
-        );
     }
 
     #[test]
@@ -1011,91 +976,26 @@ mod tests {
     }
 
     #[test]
-    fn land_defaults_to_asking_and_protects_main_and_master() {
+    fn land_defaults_to_merging_once_checks_pass_and_the_run_pull_request_into_main_asks() {
         let config = Config::default();
-        assert_eq!(config.land.merge, MergePolicy::Ask);
-        assert_eq!(
-            config.land.protected,
-            vec!["main".to_string(), "master".to_string()]
-        );
-    }
-
-    #[test]
-    fn land_section_is_merged_field_by_field() {
-        let global = layer(
-            r#"
-            [land]
-            merge = "checks"
-            "#,
-        );
-        let config = from_layers(std::slice::from_ref(&global));
         assert_eq!(config.land.merge, MergePolicy::Checks);
+        assert_eq!(config.land.policy_for("main"), MergePolicy::Ask);
         assert_eq!(
-            config.land.protected,
-            vec!["main".to_string(), "master".to_string()],
-            "the defaults survive a section that only sets the policy"
-        );
-        let repo = layer(
-            r#"
-            [land]
-            protected = ["trunk"]
-            "#,
-        );
-        let config = from_layers(&[global, repo]);
-        assert_eq!(config.land.merge, MergePolicy::Checks);
-        assert_eq!(config.land.protected, vec!["trunk".to_string()]);
-    }
-
-    #[test]
-    fn the_policy_that_was_called_allow_reads_as_auto() {
-        // A config file written before `checks` existed asked for an automatic
-        // merge; `allow` is that same request under its old name.
-        let old = layer(
-            r#"
-            [land]
-            merge = "allow"
-            "#,
-        );
-        assert_eq!(
-            from_layers(std::slice::from_ref(&old)).land.merge,
-            MergePolicy::Auto
-        );
-        let auto = layer(
-            r#"
-            [land]
-            merge = "auto"
-            "#,
-        );
-        assert_eq!(
-            from_layers(std::slice::from_ref(&auto)).land.merge,
-            MergePolicy::Auto
+            config.land.policy_for("integration/m8"),
+            MergePolicy::Checks
         );
     }
 
     #[test]
-    fn a_protected_branch_always_asks() {
-        let land = Land {
-            merge: MergePolicy::Auto,
-            protected: vec!["main".to_string()],
-        };
-        assert_eq!(land.policy_for("main"), MergePolicy::Ask);
-        assert_eq!(land.policy_for("integration/m8"), MergePolicy::Auto);
-        let checks = Land {
-            merge: MergePolicy::Checks,
-            protected: Vec::new(),
-        };
-        assert_eq!(checks.policy_for("main"), MergePolicy::Checks);
-    }
-
-    #[test]
-    fn an_unknown_merge_policy_is_rejected() {
-        let parsed: Result<ConfigLayer, _> = toml::from_str(
-            r#"
-            [land]
-            merge = "always"
-            "#,
-        );
-        assert!(parsed.is_err(), "only ask, checks and auto are policies");
+    fn a_config_naming_a_retired_merge_mode_reads_as_after_checks() {
+        for mode in ["ask", "auto", "allow", "checks", "anything"] {
+            let old = layer(&format!(
+                "[land]\nmerge = \"{mode}\"\nprotected = [\"main\"]\n"
+            ));
+            let config = from_layers(std::slice::from_ref(&old));
+            assert_eq!(config.land.merge, MergePolicy::Checks, "{mode}");
+            assert_eq!(config.land.protected, vec!["main".to_string()], "{mode}");
+        }
     }
 
     #[test]
@@ -1310,19 +1210,13 @@ mod tests {
     }
 
     #[test]
-    fn the_repository_file_never_sets_the_merge_mode() {
+    fn a_file_naming_the_retired_merge_mode_loads_without_an_error() {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("temp dir: {e}"));
         let global = dir.path().join("global.toml");
-        let repo = dir.path().join("repo.toml");
-        std::fs::write(&global, "[land]\nmerge = \"checks\"\n")
+        std::fs::write(&global, "[land]\nmerge = \"ask\"\nprotected = [\"x\"]\n")
             .unwrap_or_else(|e| panic!("global: {e}"));
-        std::fs::write(&repo, "[land]\nmerge = \"auto\"\nprotected = [\"x\"]\n")
-            .unwrap_or_else(|e| panic!("repo: {e}"));
-        let config = load(Some(&global), Some(&repo)).unwrap_or_else(|e| panic!("load: {e}"));
+        let config = load(Some(&global), None).unwrap_or_else(|e| panic!("load: {e}"));
         assert_eq!(config.land.merge, MergePolicy::Checks);
-        assert_eq!(config.land.protected, vec!["x".to_string()]);
-        let config = load(None, Some(&repo)).unwrap_or_else(|e| panic!("load: {e}"));
-        assert_eq!(config.land.merge, MergePolicy::Ask);
     }
 
     #[test]

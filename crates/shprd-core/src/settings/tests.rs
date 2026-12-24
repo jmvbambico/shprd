@@ -36,7 +36,6 @@ fn source_of(resolved: &Resolved, key: &str) -> Option<Source> {
 #[test]
 fn an_empty_file_resolves_to_the_built_in_values() {
     let resolved = resolve(&File::default(), &Request::default());
-    assert_eq!(shown(&resolved, "tasks.merge"), "\"ask\"");
     assert_eq!(shown(&resolved, "tasks.max_running"), "4");
     assert_eq!(shown(&resolved, "tasks.review_rounds"), "6");
     assert_eq!(shown(&resolved, "tasks.must_fix"), "\"major\"");
@@ -51,11 +50,11 @@ fn an_empty_file_resolves_to_the_built_in_values() {
     assert_eq!(shown(&resolved, "review.cross_vendor"), "true");
     assert_eq!(shown(&resolved, "host"), "\"auto\"");
     assert_eq!(
-        source_of(&resolved, "tasks.merge"),
+        source_of(&resolved, "tasks.must_fix"),
         Some(Source::BuiltIn),
         "a value nobody set is built in"
     );
-    for key in ["tasks.merge", "tasks.max_running", "review.cross_vendor"] {
+    for key in ["tasks.must_fix", "tasks.max_running", "review.cross_vendor"] {
         assert_eq!(source_of(&resolved, key), Some(Source::BuiltIn), "{key}");
     }
 }
@@ -66,7 +65,6 @@ fn the_built_in_workflow_values_are_the_old_config_defaults() {
     // defaults are the config types' own defaults.
     let config = Config::default();
     let tasks = resolve(&File::default(), &Request::default()).tasks();
-    assert_eq!(tasks.merge, config.land.merge);
     assert_eq!(tasks.review_rounds, config.review.rounds);
     assert_eq!(tasks.must_fix, config.review.must_fix);
     assert_eq!(tasks.max_running, config.tick.max_running);
@@ -171,15 +169,18 @@ fn a_task_layer_beats_the_repo_entry_which_beats_you() {
     let file = File::parse(
         r#"
         [tasks]
-        merge = "checks"
+        must_fix = "minor"
 
         [repos.mine.tasks]
-        merge = "auto"
+        must_fix = "critical"
         "#,
     )
     .expect("the file parses");
     let mut task = Layer::new();
-    task.set(Key::Task(TaskKey::Merge), Value::Text("ask".to_owned()));
+    task.set(
+        Key::Task(TaskKey::MustFix),
+        Value::Text("trivial".to_owned()),
+    );
 
     let all = resolve(
         &file,
@@ -189,8 +190,8 @@ fn a_task_layer_beats_the_repo_entry_which_beats_you() {
             task: Some(&task),
         },
     );
-    assert_eq!(shown(&all, "tasks.merge"), "\"ask\"");
-    assert_eq!(source_of(&all, "tasks.merge"), Some(Source::Task));
+    assert_eq!(shown(&all, "tasks.must_fix"), "\"trivial\"");
+    assert_eq!(source_of(&all, "tasks.must_fix"), Some(Source::Task));
 
     let without_a_task = resolve(
         &file,
@@ -200,9 +201,9 @@ fn a_task_layer_beats_the_repo_entry_which_beats_you() {
             task: None,
         },
     );
-    assert_eq!(shown(&without_a_task, "tasks.merge"), "\"auto\"");
+    assert_eq!(shown(&without_a_task, "tasks.must_fix"), "\"critical\"");
     assert_eq!(
-        source_of(&without_a_task, "tasks.merge"),
+        source_of(&without_a_task, "tasks.must_fix"),
         Some(Source::RepoEntry)
     );
 
@@ -214,8 +215,8 @@ fn a_task_layer_beats_the_repo_entry_which_beats_you() {
             task: None,
         },
     );
-    assert_eq!(shown(&other_repo, "tasks.merge"), "\"checks\"");
-    assert_eq!(source_of(&other_repo, "tasks.merge"), Some(Source::You));
+    assert_eq!(shown(&other_repo, "tasks.must_fix"), "\"minor\"");
+    assert_eq!(source_of(&other_repo, "tasks.must_fix"), Some(Source::You));
 }
 
 #[test]
@@ -263,7 +264,7 @@ fn every_key_is_reported_even_the_ones_nobody_set() {
     };
     assert_eq!(key("roles.worker.agent").value, None);
     assert_eq!(key("roles.worker.agent").source, None);
-    assert!(key("tasks.merge").value.is_some());
+    assert!(key("tasks.must_fix").value.is_some());
     assert_eq!(
         key("roles.order").value,
         Some(Value::List(
@@ -286,20 +287,20 @@ fn every_key_is_reported_even_the_ones_nobody_set() {
 fn a_value_equal_to_the_inherited_one_is_not_stored() {
     let home = home();
     let loaded = Loaded::read(home.path(), None).expect("an empty home loads");
-    let key = Key::Task(TaskKey::Merge);
+    let key = Key::Task(TaskKey::MustFix);
     let stored = loaded
         .write(
             home.path(),
             &Scope::You,
             &key,
-            Some(Value::Text("checks".to_owned())),
+            Some(Value::Text("minor".to_owned())),
             None,
         )
         .expect("the write succeeds");
     assert_eq!(stored.outcome, WriteOutcome::Stored);
-    assert_eq!(stored.resolved.tasks().merge, MergePolicy::Checks);
+    assert_eq!(stored.resolved.tasks().must_fix, Severity::Minor);
     let text = std::fs::read_to_string(user_file(home.path())).expect("the file was written");
-    assert!(text.contains("merge = \"checks\""), "{text}");
+    assert!(text.contains("must_fix = \"minor\""), "{text}");
 
     // Setting it back to what the built-in layer says removes it instead.
     let again = Loaded::read(home.path(), None).expect("the file loads");
@@ -308,14 +309,14 @@ fn a_value_equal_to_the_inherited_one_is_not_stored() {
             home.path(),
             &Scope::You,
             &key,
-            Some(Value::Text("ask".to_owned())),
+            Some(Value::Text("major".to_owned())),
             None,
         )
         .expect("the write succeeds");
     assert_eq!(reset.outcome, WriteOutcome::EqualToInherited);
     let text = std::fs::read_to_string(user_file(home.path())).expect("the file is still there");
     assert!(
-        !text.contains("merge"),
+        !text.contains("must_fix"),
         "the equal value is not stored: {text}"
     );
 }
@@ -356,8 +357,8 @@ fn two_writers_at_once_never_lose_a_setting_silently() {
     let writes = vec![
         (Key::Task(TaskKey::MaxRunning), Some(Value::Number(2))),
         (
-            Key::Task(TaskKey::Merge),
-            Some(Value::Text("checks".to_owned())),
+            Key::Task(TaskKey::MustFix),
+            Some(Value::Text("minor".to_owned())),
         ),
     ];
     // Both writers read the empty file before either writes, as two verbs do.
@@ -385,7 +386,7 @@ fn two_writers_at_once_never_lose_a_setting_silently() {
     let text = std::fs::read_to_string(&path).expect("the file exists");
     File::parse(&text).expect("the file still loads");
     assert!(
-        text.contains("max_running") || text.contains("merge"),
+        text.contains("max_running") || text.contains("must_fix"),
         "a setting was stored: {text}"
     );
 }
@@ -395,11 +396,11 @@ fn a_file_that_changed_while_it_was_being_edited_is_refused() {
     let home = home();
     let path = user_file(home.path());
     std::fs::create_dir_all(path.parent().expect("the config dir")).expect("the dir");
-    std::fs::write(&path, "[tasks]\nmerge = \"checks\"\n").expect("the file is written");
+    std::fs::write(&path, "[tasks]\nmust_fix = \"minor\"\n").expect("the file is written");
     let loaded = Loaded::read(home.path(), None).expect("the file loads");
 
     // Someone else — the service, an editor — saves the file first.
-    let theirs = "[tasks]\nmerge = \"auto\"\n";
+    let theirs = "[tasks]\nmust_fix = \"critical\"\n";
     std::fs::write(&path, theirs).expect("the file is written again");
     let refused = loaded.write(
         home.path(),
@@ -427,7 +428,7 @@ fn an_unset_of_a_key_nobody_set_does_not_create_a_file() {
         .write(
             home.path(),
             &Scope::You,
-            &Key::Task(TaskKey::Merge),
+            &Key::Task(TaskKey::MustFix),
             None,
             None,
         )
@@ -447,19 +448,22 @@ fn a_repo_entry_is_written_under_repos_and_read_back() {
         .write(
             home.path(),
             &Scope::Repo("shprd".to_owned()),
-            &Key::Task(TaskKey::Merge),
-            Some(Value::Text("auto".to_owned())),
+            &Key::Task(TaskKey::MustFix),
+            Some(Value::Text("critical".to_owned())),
             None,
         )
         .expect("the write succeeds");
     let text = std::fs::read_to_string(user_file(home.path())).expect("the file was written");
     assert!(text.contains("[repos.shprd.tasks]"), "{text}");
-    assert!(text.contains("merge = \"auto\""), "{text}");
+    assert!(text.contains("must_fix = \"critical\""), "{text}");
 
     let loaded = Loaded::read(home.path(), Some(&repo)).expect("the file loads");
     let resolved = loaded.resolve(None);
-    assert_eq!(shown(&resolved, "tasks.merge"), "\"auto\"");
-    assert_eq!(source_of(&resolved, "tasks.merge"), Some(Source::RepoEntry));
+    assert_eq!(shown(&resolved, "tasks.must_fix"), "\"critical\"");
+    assert_eq!(
+        source_of(&resolved, "tasks.must_fix"),
+        Some(Source::RepoEntry)
+    );
 }
 
 #[test]
@@ -495,7 +499,7 @@ fn a_settings_file_that_does_not_parse_is_refused_by_name() {
     let home = home();
     let path = user_file(home.path());
     std::fs::create_dir_all(path.parent().expect("the config dir")).expect("the dir");
-    std::fs::write(&path, "[tasks]\nmerge = \"sometimes\"\n").expect("the file is written");
+    std::fs::write(&path, "[tasks]\nmust_fix = \"sometimes\"\n").expect("the file is written");
     match Loaded::read(home.path(), None) {
         Err(SettingsError::InFile {
             path: named,
@@ -503,8 +507,11 @@ fn a_settings_file_that_does_not_parse_is_refused_by_name() {
         }) => {
             assert_eq!(named, path);
             let message = source.to_string();
-            assert!(message.contains("tasks.merge"), "{message}");
-            assert!(message.contains("ask, checks, auto"), "{message}");
+            assert!(message.contains("tasks.must_fix"), "{message}");
+            assert!(
+                message.contains("critical, major, minor, trivial"),
+                "{message}"
+            );
         }
         other => panic!("expected a refused file, got {other:?}"),
     }
@@ -518,7 +525,7 @@ fn a_repo_committed_file_may_not_widen_a_guard() {
     let path = repo_file(&repo);
     for (document, key) in [
         ("[roles.worker]\nagent = \"codex\"\n", "roles"),
-        ("[tasks]\nmerge = \"auto\"\n", "tasks.merge"),
+        ("[tasks]\nmust_fix = \"critical\"\n", "tasks.must_fix"),
         ("[tasks]\nmax_running = 10\n", "tasks.max_running"),
         ("[tasks]\ngh_user = \"someone\"\n", "tasks.gh_user"),
         ("[tasks]\nbuild_cache = \"GOCACHE\"\n", "tasks.build_cache"),
@@ -592,7 +599,6 @@ fn the_old_config_keys_still_load() {
     let loaded = Loaded::read(home.path(), None).expect("the old config loads");
     let resolved = loaded.resolve(None);
     let tasks = resolved.tasks();
-    assert_eq!(tasks.merge, MergePolicy::Checks);
     assert_eq!(tasks.max_running, 2);
     assert_eq!(tasks.tick_secs, 30);
     assert_eq!(tasks.archive_after, 30);
@@ -600,7 +606,7 @@ fn the_old_config_keys_still_load() {
     assert_eq!(tasks.must_fix, Severity::Minor);
     assert_eq!(tasks.review_rounds, 3);
     assert_eq!(
-        source_of(&resolved, "tasks.merge"),
+        source_of(&resolved, "tasks.must_fix"),
         Some(Source::Legacy),
         "an old key is supplied by the old config file, and says so"
     );
@@ -618,8 +624,8 @@ fn the_old_config_keys_still_load() {
     let resolved = loaded.resolve(None);
     assert_eq!(resolved.tasks().max_running, 5);
     assert_eq!(
-        resolved.tasks().merge,
-        MergePolicy::Checks,
+        resolved.tasks().must_fix,
+        Severity::Minor,
         "the keys the settings file leaves alone still come from the old file"
     );
 }
@@ -747,8 +753,7 @@ fn setting_a_key_to_what_the_old_config_resolves_stores_it_in_the_new_layer() {
 #[test]
 fn keys_parse_from_their_names_and_their_old_names() {
     let cases = [
-        ("tasks.merge", "tasks.merge"),
-        ("land.merge", "tasks.merge"),
+        ("tasks.must_fix", "tasks.must_fix"),
         ("land.gh_user", "tasks.gh_user"),
         ("tick.max_running", "tasks.max_running"),
         ("tick.interval_secs", "tasks.tick_secs"),
@@ -851,9 +856,9 @@ fn review_rounds_may_be_off_but_not_negative_or_past_ten() {
 #[test]
 fn a_value_is_checked_against_the_key_that_takes_it() {
     let cases: [(&str, Value, bool); 8] = [
-        ("tasks.merge", Value::Text("checks".to_owned()), true),
-        ("tasks.merge", Value::Text("always".to_owned()), false),
-        ("tasks.merge", Value::Switch(true), false),
+        ("tasks.must_fix", Value::Text("minor".to_owned()), true),
+        ("tasks.must_fix", Value::Text("always".to_owned()), false),
+        ("tasks.must_fix", Value::Switch(true), false),
         ("tasks.max_running", Value::Number(10), true),
         ("tasks.max_running", Value::Number(11), false),
         ("tasks.max_running", Value::Number(0), false),
@@ -872,11 +877,14 @@ fn a_value_is_checked_against_the_key_that_takes_it() {
         );
     }
     // A refusal says what the key takes.
-    let key = Key::parse("tasks.merge").expect("the key parses");
+    let key = Key::parse("tasks.must_fix").expect("the key parses");
     let message = key
         .check(&Value::Text("always".to_owned()))
         .expect_err("a bad word is refused");
-    assert!(message.contains("ask, checks, auto"), "{message}");
+    assert!(
+        message.contains("critical, major, minor, trivial"),
+        "{message}"
+    );
     let key = Key::parse("roles.order").expect("the key parses");
     assert!(
         key.check(&Value::List(vec!["docs".to_owned()])).is_ok(),
@@ -1683,4 +1691,24 @@ fn the_check_command_is_a_person_setting_never_a_committed_one() {
         !TaskKey::CheckCommand.is_repo_allowed(),
         "a committed file must not choose what shprd executes"
     );
+}
+
+/// A settings file written before the merge mode went away still loads, and the
+/// retired key is neither a row nor a key a person can set.
+#[test]
+fn a_file_naming_the_retired_merge_mode_loads_and_the_key_is_gone() {
+    for document in [
+        "[tasks]\nmerge = \"ask\"\n",
+        "[tasks]\nmerge = \"auto\"\n",
+        "[repos.mine.tasks]\nmerge = \"checks\"\n",
+    ] {
+        let file = File::parse(document).expect("the retired key is read and ignored");
+        let resolved = resolve(&file, &Request::default());
+        assert!(
+            resolved.rows().iter().all(|row| row.key != "tasks.merge"),
+            "no row is left for the merge mode"
+        );
+    }
+    assert!(Key::parse("tasks.merge").is_err());
+    assert!(Key::parse("land.merge").is_err());
 }

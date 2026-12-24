@@ -96,16 +96,14 @@ export function isLive(task) {
 
 /**
  * The word on a task's review button, on its row and in its thread head alike:
- * "Accept" when the task waits on the person, else "Review".
+ * "Review" (or the verb that works where a landing is refused). No row says
+ * Accept: a reviewed task lands by itself once its checks pass.
  */
 export function rowVerb(task) {
-  // The service decides it once (`row_action`); an older service sent none, so read its fields as that one did.
-  if (task?.row_action === "accept") return "Accept";
-  if (task?.row_action === "review") return "Review";
+  // The service decides it once (`row_action`); an older service's "accept" reads as Review.
   if (task?.row_action === "reopen") return "Reopen";
   if (task?.row_action === "override") return "Override";
-  const word = task?.derived?.status;
-  return word === "needs_you" || task?.derived?.for_you === true || task?.awaits_accept === true ? "Accept" : "Review";
+  return "Review";
 }
 
 /**
@@ -818,8 +816,6 @@ function cardActions(task, state) {
   const offered = (card?.actions ?? []).filter((id) => !(id === "retry_review" && task.status === "passed"));
   const primary = CARD_ACTS[offered[0]];
   if (!primary) return null;
-  // The card's Review, on a task waiting on the person, is the Accept button.
-  if (primary.id === "review") return [{ ...primary, label: "Accept" }, drop];
   return primary.id === "drop" ? [drop] : [{ ...primary }, drop];
 }
 
@@ -844,15 +840,6 @@ export function rowActions(task, state = null) {
   // are the row's acts, so the person decides it where they read it.
   const proposal = openProposal(state, task);
   if (proposal) return proposalActs(proposal);
-  // A review that spent its rounds: Accept anyway records the override and lands
-  // the task in one press; Reopen sends it back to a worker; Drop gives it up.
-  if (task?.accept_anyway === true) {
-    return [
-      { id: "accept_anyway", label: "Accept anyway", action: "task.accept" },
-      { id: "reopen", label: "Reopen", action: "task.retry" },
-      { id: "drop", label: "Drop", action: null },
-    ];
-  }
   // A row that needs the person offers what its newest decision card offers: its
   // primary button, or Answer for an ask with options, and Drop (UXC-7).
   const card = word === "needs_you" && state ? cardActions(task, state) : null;
@@ -871,7 +858,7 @@ export function rowActions(task, state = null) {
   if (status === "reported" && word === "needs_you" && /^review (kickoff|brief) not delivered/.test(String(task?.derived?.reason ?? ""))) {
     return [{ id: "retry_review", label: "Retry review", action: "task.review_again" }, ...drop];
   }
-  // A Ready row whose Accept is withheld says why in its line and offers what works
+  // A Ready row whose landing is withheld says why in its line and offers what works
   // instead: Reopen (a send-back for a failed task) and Drop, never a button that is refused.
   if (word === "ready" && typeof task?.accept_blocked === "string" && task.accept_blocked !== "") {
     return [
@@ -880,8 +867,7 @@ export function rowActions(task, state = null) {
     ];
   }
   if (word === "ready" || (handedIn && (word === "needs_you" || word == null))) {
-    // A task that waits on the person's approval reads Accept: the button opens the same
-    // accept card, which is where Accept lands it. Other ready rows keep Review.
+    // The button opens the review card; nothing on it lands the task.
     const label = rowVerb(task);
     return [{ id: "review", label, action: null }, ...(word === "needs_you" ? drop : [])];
   }

@@ -29,8 +29,7 @@ const ready = task("T1", "ready", { attempts: [attemptWithReport()] });
 function routes(extra: Record<string, Answer> = {}) {
   return {
     "GET /api/tasks/T1/changes": json(200, changes),
-    "GET /api/settings": json(200, { values: [{ key: "tasks.merge", value: "ask", source: "built_in" }], problems: [] }),
-    ...extra,
+        ...extra,
   };
 }
 
@@ -40,7 +39,7 @@ describe("AcceptDialog", () => {
     render(
       <AcceptDialog client={api} board={board(snapshot([ready]))} taskId="T1" device="desktop" onClose={vi.fn()} />,
     );
-    expect(screen.getByRole("heading", { name: "Accept T1?" })).toBeDefined();
+    expect(screen.getByRole("heading", { name: "Review T1" })).toBeDefined();
     expect(screen.getByText("Added the board.")).toBeDefined();
     await waitFor(() => expect(screen.getByText("1 file changed")).toBeDefined());
     expect(screen.getByText("2 commits ·")).toBeDefined();
@@ -94,41 +93,41 @@ describe("AcceptDialog", () => {
     );
     expect(screen.getByText("Landed: its work is in the base branch.")).toBeDefined();
     expect(screen.getByRole("button", { name: "Close" })).toBeDefined();
-    expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reopen" })).toBeNull();
   });
 
-  it("Accept posts task.accept, reads the board again and closes", async () => {
+  it("Reopen posts task.reopen, reads the board again and closes", async () => {
     const { api, calls } = scripted(routes({ "POST /api/action": json(200, { ok: true, seq: 9 }) }));
     const onClose = vi.fn();
     const reload = vi.fn(async () => undefined);
     render(
       <AcceptDialog client={api} board={board(snapshot([ready]), { reload })} taskId="T1" device="desktop" onClose={onClose} />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reopen" }));
     await waitFor(() => expect(onClose).toHaveBeenCalled());
     expect(reload).toHaveBeenCalled();
-    expect(calls.find((c) => c.method === "POST")?.body).toEqual({ kind: "task.accept", task: "T1" });
+    expect(calls.find((c) => c.method === "POST")?.body).toEqual({ kind: "task.reopen", task: "T1" });
   });
 
-  it("a refused Accept says why in the dialog and stays open", async () => {
+  it("a refused Reopen says why in the dialog and stays open", async () => {
     const why = "T1 is not ready to land";
     const { api } = scripted(routes({ "POST /api/action": refusal(409, "refused", why) }));
     const onClose = vi.fn();
     render(
       <AcceptDialog client={api} board={board(snapshot([ready]))} taskId="T1" device="desktop" onClose={onClose} />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reopen" }));
     await waitFor(() => expect(screen.getByText(why)).toBeDefined());
     expect(onClose).not.toHaveBeenCalled();
   });
 
-  it("hides Accept where tasks.merge lands work without one, and says so", async () => {
-    const { api } = scripted(
-      routes({ "GET /api/settings": json(200, { values: [{ key: "tasks.merge", value: "auto", source: "you" }], problems: [] }) }),
-    );
-    render(<AcceptDialog client={api} board={board(snapshot([ready]))} taskId="T1" device="desktop" onClose={vi.fn()} />);
-    await waitFor(() => expect(screen.getByText("tasks.merge is auto: T1 lands without an approval")).toBeDefined());
-    expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+  it("never offers an Accept: a reviewed task lands by itself, and the card says why when it will not yet", async () => {
+    const { api } = scripted(routes());
+    const held = task("T1", "ready", { attempts: [attemptWithReport()], accept_blocked: "no review was requested" });
+    render(<AcceptDialog client={api} board={board(snapshot([held]))} taskId="T1" device="desktop" onClose={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: /^Accept/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "Reopen" })).toBeDefined();
+    await waitFor(() => expect(screen.getByText("It will not land yet: no review was requested")).toBeDefined());
   });
 
   it("Drop asks for a reason first and sends it", async () => {
@@ -158,12 +157,12 @@ describe("AcceptDialog", () => {
     const { api } = scripted(routes({ "POST /api/action": refusal(409, "conflict", "the review has not passed") }));
     const onClose = vi.fn();
     render(<AcceptDialog client={api} board={board(snapshot([ready]))} taskId="T1" device="desktop" onClose={onClose} />);
-    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reopen" }));
     await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("the review has not passed"));
     expect(onClose).not.toHaveBeenCalled();
   });
 
-  it("asks for the password inline on {code: reauth}, then completes the same Accept with no second press", async () => {
+  it("asks for the password inline on {code: reauth}, then completes the same press with no second one", async () => {
     let accepts = 0;
     const { api, calls } = scripted(
       routes({
@@ -178,13 +177,13 @@ describe("AcceptDialog", () => {
     api.onUnauthorized(onUnauthorized);
     const onClose = vi.fn();
     render(<AcceptDialog client={api} board={board(snapshot([ready]))} taskId="T1" device="desktop" onClose={onClose} />);
-    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reopen" }));
     const field = await screen.findByLabelText("Your password");
     expect(onClose).not.toHaveBeenCalled();
     fireEvent.change(field, { target: { value: "hunter2" } });
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     await waitFor(() => expect(onClose).toHaveBeenCalled());
-    // One Accept, the password, the same Accept: the person pressed Accept once.
+    // One press, the password, the same press: the person pressed once.
     expect(calls.filter((c) => c.method === "POST").map((c) => c.url.split("?")[0])).toEqual([
       "/api/action",
       "/api/login",
@@ -193,7 +192,7 @@ describe("AcceptDialog", () => {
     expect(onUnauthorized).not.toHaveBeenCalled();
   });
 
-  it("with no login password set, the card offers to set one inline, then completes Accept", async () => {
+  it("with no login password set, the card offers to set one inline, then completes the press", async () => {
     let accepts = 0;
     const { api, calls } = scripted(
       routes({
@@ -208,7 +207,7 @@ describe("AcceptDialog", () => {
     );
     const onClose = vi.fn();
     render(<AcceptDialog client={api} board={board(snapshot([ready]))} taskId="T1" device="desktop" onClose={onClose} />);
-    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reopen" }));
     const field = await screen.findByLabelText("New login password");
     expect(screen.getByText(/No login password is set yet/)).toBeDefined();
     fireEvent.change(field, { target: { value: "shprd test password 2099" } });
@@ -233,7 +232,7 @@ describe("AcceptDialog", () => {
     api.onUnauthorized(onUnauthorized);
     const onClose = vi.fn();
     render(<AcceptDialog client={api} board={board(snapshot([ready]))} taskId="T1" device="desktop" onClose={onClose} />);
-    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reopen" }));
     fireEvent.change(await screen.findByLabelText("Your password"), { target: { value: "nope" } });
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("not right"));
@@ -245,13 +244,13 @@ describe("AcceptDialog", () => {
     const { api } = scripted(routes({ "POST /api/action": () => refusal(401, "reauth", "enter your password again") }));
     const onClose = vi.fn();
     render(<AcceptDialog client={api} board={board(snapshot([ready]))} taskId="T1" device="desktop" onClose={onClose} />);
-    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reopen" }));
     await screen.findByLabelText("Your password", {}, { timeout: 10_000 });
     fireEvent.keyDown(globalThis as unknown as Element, { key: "Escape" });
     await waitFor(() => expect(screen.queryByLabelText("Your password")).toBeNull(), { timeout: 10_000 });
-    // The card stays: its Accept button is back before the second Esc, so the
+    // The card stays: its Reopen button is back before the second Esc, so the
     // key handler has been re-bound to the plain step (no reliance on effect order).
-    await screen.findByRole("button", { name: "Accept" }, { timeout: 10_000 });
+    await screen.findByRole("button", { name: "Reopen" }, { timeout: 10_000 });
     expect(onClose).not.toHaveBeenCalled();
     fireEvent.keyDown(globalThis as unknown as Element, { key: "Escape" });
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1), { timeout: 10_000 });

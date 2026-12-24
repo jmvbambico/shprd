@@ -250,20 +250,18 @@ describe("SHP-105: verbs follow the derived word", () => {
     expect(rowActions(base("passed", "merging"))).toEqual([]);
     expect(rowActions(base("reported", "working"))).toEqual([]);
   });
-  it("reads Accept where the task waits on the person, else Review", () => {
-    expect(rowActions(base("passed", "needs_you"))[0]?.label).toBe("Accept");
+  it("reads Review, never Accept, whatever the task waits on", () => {
+    expect(rowActions(base("passed", "needs_you"))[0]?.label).toBe("Review");
     expect(rowActions(base("passed", "ready"))[0]?.label).toBe("Review");
   });
 });
 
-describe("SHP-50: Accept anyway on a spent-rounds row", () => {
-  it("offers Accept anyway, Reopen and Drop, and the Accept anyway press is the accept verb", () => {
+describe("SHP-25: a spent-rounds row is the coordinator's, with no Accept anyway", () => {
+  it("offers no Accept anyway and no accept verb", () => {
     const spent = { id: "T1", status: "failed", accept_anyway: true, derived: { status: "needs_you", for_you: false } } as never;
-    expect(rowActions(spent)).toEqual([
-      { id: "accept_anyway", label: "Accept anyway", action: "task.accept" },
-      { id: "reopen", label: "Reopen", action: "task.retry" },
-      { id: "drop", label: "Drop", action: null },
-    ]);
+    const acts = rowActions(spent);
+    expect(acts.some((act) => (act.id as string) === "accept_anyway" || (act.action as string | null) === "task.accept")).toBe(false);
+    expect(acts.some((act) => /accept/i.test(act.label))).toBe(false);
   });
 });
 
@@ -290,7 +288,7 @@ describe("SHP-113: the service's row_action decides the verb", () => {
   it("reads row_action when sent and derives it only for an older service", () => {
     const row = (row_action: unknown) =>
       ({ id: "T1", status: "passed", derived: { status: "ready", for_you: false }, awaits_accept: false, row_action }) as never;
-    expect(rowVerb(row("accept"))).toBe("Accept");
+    expect(rowVerb(row("accept"))).toBe("Review");
     expect(rowVerb(row("review"))).toBe("Review");
     expect(rowVerb(row(undefined))).toBe("Review");
   });

@@ -734,9 +734,11 @@ pub(crate) fn apply_row_action(snapshot: &mut SnapshotDto) {
     }
 }
 
-/// The review button's word for one task: Accept when it waits on the person.
+/// The review button's word for one task. No task waits for an Accept any more
+/// (the run's pull request is the person's one gate), so the word is Review,
+/// or the verb that works where the rules refuse a landing.
 pub(crate) fn row_action_of(task: &TaskDto) -> RowActionDto {
-    // A Ready row whose Accept is refused names the button that works.
+    // A Ready row whose landing is refused names the button that works.
     if task.derived.status == DerivedStatusDto::Ready
         && task
             .accept_blocked
@@ -749,14 +751,7 @@ pub(crate) fn row_action_of(task: &TaskDto) -> RowActionDto {
             RowActionDto::Reopen
         };
     }
-    if task.derived.status == DerivedStatusDto::NeedsYou
-        || task.derived.for_you
-        || task.awaits_accept
-    {
-        RowActionDto::Accept
-    } else {
-        RowActionDto::Review
-    }
+    RowActionDto::Review
 }
 
 /// What a Ready task says once its Accept is recorded and the land step has not
@@ -926,8 +921,10 @@ fn task_of_indexed(
     now_ms: u64,
 ) -> TaskDto {
     let derived = status::reading_indexed(state, index, &task.id, now_ms).unwrap_or_default();
-    let accept_anyway = shprd_core::gate::spent_review_card(state, task, now_ms).is_some()
-        && !shprd_core::rules::accepted_after_failure(task);
+    // A stalled review is the coordinator's to settle: no row offers the person
+    // an "Accept anyway".
+    let accept_anyway = false;
+    let _ = now_ms;
     TaskDto {
         id: task.id.clone(),
         title: task.title.clone(),
@@ -3180,25 +3177,23 @@ mod tests {
     }
 
     #[test]
-    fn row_action_reads_accept_only_where_the_task_waits_on_the_person() {
+    fn no_row_action_ever_reads_accept() {
         let mut snap = snapshot(&run_with_a_task(), NOW);
         let words = |snap: &mut crate::dto::SnapshotDto| {
             crate::snapshot::apply_row_action(snap);
             snap.tasks[0].row_action
         };
-        // Ready and the engine lands it: Review.
         snap.tasks[0].derived.status = DerivedStatusDto::Ready;
         snap.tasks[0].accept_blocked = None;
         snap.tasks[0].derived.for_you = false;
         assert_eq!(words(&mut snap), crate::dto::RowActionDto::Review);
-        // Ready and it waits for the person's Accept.
+        // Neither a flag, a for-you row nor a needs-you row makes it an Accept:
+        // the run's pull request is the person's one gate.
         snap.tasks[0].awaits_accept = true;
-        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Accept);
-        // Needs you reads Accept even when the coordinator settles it.
-        snap.tasks[0].awaits_accept = false;
+        snap.tasks[0].derived.for_you = true;
+        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Review);
         snap.tasks[0].derived.status = DerivedStatusDto::NeedsYou;
-        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Accept);
-        // A task still working is Review.
+        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Review);
         snap.tasks[0].derived.status = DerivedStatusDto::Working;
         assert_eq!(words(&mut snap), crate::dto::RowActionDto::Review);
     }

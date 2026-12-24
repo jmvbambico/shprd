@@ -3374,57 +3374,6 @@ fn an_unreadable_findings_file_is_escalated_once_and_left_to_a_person() {
 }
 
 #[test]
-fn the_merge_policy_is_read_from_the_settings_on_every_pass() {
-    // Bug 2 and bug 6 of the M9 gate: `settings set tasks.merge auto` is what
-    // the brief prints, and a change to it must apply on the next pass of the
-    // running service, not on its next restart.
-    let mut log = vec![started()];
-    let tip = real_tip_on_branch();
-    log.extend(ready_at(2, &tip));
-    let fixture = Fixture::new(log);
-    let forge = Arc::new(SharedFake::new(vec![(
-        Pr {
-            number: 1,
-            url: String::from("https://example.invalid/pull/1"),
-            head: String::from("shprd/r1/A"),
-        },
-        PrStatus {
-            approved: false,
-            checks_passed: Some(true),
-            merged: false,
-            head_sha: tip.2.clone(),
-            checks_detail: Default::default(),
-        },
-    )]));
-    // The file layers say `auto`; the settings are the person's newer answer.
-    let worker = Fixture::worker(
-        &fixture,
-        Arc::new(Scripted::default()),
-        forge,
-        config(shprd_core::config::MergePolicy::Auto),
-        recording_start(Arc::new(Mutex::new(Vec::new()))),
-    );
-    fixture.settings("version = 1\n\n[tasks]\nmerge = \"ask\"\n");
-
-    let ask = worker.tick().expect("the pass ran");
-    assert_eq!(ask.steps.len(), 1, "{ask:?}");
-    assert_eq!(
-        ask.steps[0].action, "needs_you",
-        "the setting, not the file layer, decides: {ask:?}"
-    );
-
-    // The very next pass of the same worker under `auto` lands instead: a
-    // landing leaves the task integrated, so the change runs this way round.
-    fixture.settings("version = 1\n\n[tasks]\nmerge = \"auto\"\n");
-    let auto = worker.tick().expect("the second pass ran");
-    assert_eq!(auto.steps.len(), 1, "{auto:?}");
-    assert_eq!(
-        auto.steps[0].action, "land",
-        "a settings change applies without a restart: {auto:?}"
-    );
-}
-
-#[test]
 fn the_concurrency_cap_is_read_from_the_settings_on_every_pass() {
     let fixture = Fixture::new(vec![started(), added(2, "A"), added(3, "B")]);
     let forge: SharedForge = Arc::new(NoForge);
@@ -4956,11 +4905,12 @@ fn checks_policy_with_a_failed_check_sends_the_task_back_naming_the_check() {
     );
 }
 
-/// SHP-35's case through a real pass: a task that passed review, declared a
-/// protected path (`AGENTS.md`) in its scope and really changed it, under
-/// `merge = checks`. Its pull request was closed unmerged earlier.
+/// SHP-35's case through a real pass, as SHP-25 settles it: a task that passed
+/// review, declared a protected path (`AGENTS.md`) in its scope and really
+/// changed it lands with no Accept; the run's pull request lists the path.
+/// Its pull request was closed unmerged earlier.
 #[test]
-fn a_protected_path_declared_in_scope_is_held_for_accept_then_lands_once_approved() {
+fn a_protected_path_declared_in_scope_lands_with_no_accept() {
     let temp = TempDir::new().expect("temp dir");
     let repo = temp.path().join("repo");
     std::fs::create_dir_all(&repo).expect("mkdir repo");
@@ -4995,8 +4945,7 @@ fn a_protected_path_declared_in_scope_is_held_for_accept_then_lands_once_approve
         "shprd/r1/A",
         313,
     ));
-    // Declared in scope: the task asked for AGENTS.md, so it is no surprise,
-    // but it is still the person's to accept.
+    // Declared in scope: the task asked for AGENTS.md.
     if let Some(Event {
         kind: EventKind::TaskAdded { scope, .. },
         ..
@@ -5039,43 +4988,10 @@ fn a_protected_path_declared_in_scope_is_held_for_accept_then_lands_once_approve
             .map(|step| step.action)
             .collect::<Vec<_>>()
     };
-    let held = steps(&fixture);
-    eprintln!(
-        "HELD {held:?} {:?}",
-        fixture
-            .state()
-            .tasks
-            .get("A")
-            .map(|t| (t.status, t.approved_head.clone()))
-    );
-    assert!(
-        held == ["needs_you"],
-        "held for Accept, not landed: {held:?}"
-    );
-    // The person's Accept records an approval of the head.
-    let mut log = EventLog::open(&fixture.repo.join(".shprd").join("events.jsonl")).expect("log");
-    log.append(
-        Actor::Human,
-        EventKind::TaskApproved {
-            task: "A".to_string(),
-            number: 313,
-            head_sha: sha,
-        },
-        &SystemClock,
-    )
-    .expect("approve");
     let landed = steps(&fixture);
-    eprintln!(
-        "LANDED {landed:?} {:?}",
-        fixture
-            .state()
-            .tasks
-            .get("A")
-            .map(|t| (t.status, t.approved_head.clone()))
-    );
     assert!(
         landed.iter().any(|action| action == "land"),
-        "the land step proceeds once approved: {landed:?}"
+        "a task that touched a protected path lands like any other: {landed:?}"
     );
 }
 

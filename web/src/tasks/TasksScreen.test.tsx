@@ -153,13 +153,13 @@ describe("TasksScreen with data", () => {
     expect(screen.getByLabelText("1 ready")).toBeDefined();
   });
 
-  it("opens a task's thread from its row, and its Accept card from the Review pill", () => {
+  it("opens a task's thread from its row, and its review card from the Review pill", () => {
     const onOpen = vi.fn();
     const onReview = vi.fn();
     render(<TasksScreen client={none()} board={board(state)} onOpen={onOpen} onReview={onReview} />);
     fireEvent.click(screen.getByText("Title of T3"));
     expect(onOpen).toHaveBeenCalledWith("T3");
-    fireEvent.click(screen.getByRole("button", { name: "Accept T2" }));
+    fireEvent.click(screen.getByRole("button", { name: "Review T2" }));
     expect(onReview).toHaveBeenCalledWith("T2");
     expect(onOpen).toHaveBeenCalledTimes(1);
   });
@@ -209,23 +209,16 @@ describe("TasksScreen verbs", () => {
     expect(calls.find((c) => c.method === "POST")?.body).toEqual({ kind, task: "T4" });
   });
 
-  it("a task whose review rounds are spent lists its findings and lands in one press of Accept anyway (SHP-50)", async () => {
-    const { api, calls } = scripted({ "POST /api/action": json(200, { ok: true, seq: 5 }) });
-    const reload = vi.fn(async () => undefined);
+  it("a task whose review rounds are spent offers no Accept anyway: the coordinator settles it (SHP-25)", () => {
+    const { api } = scripted({});
     const spent = task("T4", "needs_you", {
       status: "failed",
       accept_anyway: true,
       spent_findings: ["major: shprd test finding (a.rs:2)"],
     });
-    render(<TasksScreen client={api} board={board(snapshot([spent]), { reload })} onOpen={vi.fn()} onReview={vi.fn()} onDrop={vi.fn()} />);
-    expect(screen.getByText("major: shprd test finding (a.rs:2)")).toBeDefined();
-    expect(screen.getByRole("button", { name: "Reopen T4" })).toBeDefined();
-    expect(screen.getByRole("button", { name: "Drop T4" })).toBeDefined();
-    fireEvent.click(screen.getByRole("button", { name: "Accept anyway T4" }));
-    await waitFor(() => expect(reload).toHaveBeenCalled());
-    const posts = calls.filter((c) => c.method === "POST");
-    expect(posts).toHaveLength(1);
-    expect(posts[0]?.body).toEqual({ kind: "task.accept", task: "T4" });
+    render(<TasksScreen client={api} board={board(snapshot([spent]))} onOpen={vi.fn()} onReview={vi.fn()} onDrop={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: /Accept/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Accept anyway T4" })).toBeNull();
   });
 
   it("Start posts the engine's verb and reads the board again", async () => {

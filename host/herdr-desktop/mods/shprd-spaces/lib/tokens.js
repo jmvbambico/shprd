@@ -255,7 +255,7 @@ export function ref(id, max = 14) {
 export function desktopWords(body, taskId = "") {
   const text = String(body ?? "");
   if (!/shprd approve|approve .*(on the forge|pull request)|waiting for your approval/i.test(text)) return text;
-  return `${taskId ? `${taskId} is ready. ` : "It is ready. "}Accept it in the Tasks pane.`;
+  return `${taskId ? `${taskId} is ready. ` : "It is ready. "}Its run's pull request is yours to approve.`;
 }
 
 /**

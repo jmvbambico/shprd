@@ -217,6 +217,15 @@ const WORKER_M14_PRE_SELF_REVIEW: &str =
 const WORKER_M14_PRE_SELF_REVIEW_DIGEST: &str =
     "ba17c97fee7331be4c1b3789bda5fa52aec5f19352fb78808ef6baeafcf560e4";
 
+/// The worker wording that said the person's accept lands a task.
+#[cfg(test)]
+const WORKER_M14_PRE_NO_ACCEPT: &str =
+    include_str!("../../../data/templates/history/worker-m14-pre-no-accept.md");
+
+/// The SHA-256 of [`WORKER_M14_PRE_NO_ACCEPT`].
+const WORKER_M14_PRE_NO_ACCEPT_DIGEST: &str =
+    "dc83bb906d552ce3aff45ef5f7f83c347282a79db3c40370e727c70ceb444479";
+
 /// The worker wording before a worker's question went to the coordinator first.
 #[cfg(test)]
 const WORKER_M14_PRE_COORDINATOR_ASKS: &str =
@@ -243,6 +252,7 @@ const WORKER_OLD: &[&str] = &[
     WORKER_M14_PRE_NEUTRAL_DIGEST,
     WORKER_M14_PRE_ENGINE_CHECKS_DIGEST,
     WORKER_M14_PRE_SELF_REVIEW_DIGEST,
+    WORKER_M14_PRE_NO_ACCEPT_DIGEST,
     WORKER_M14_PRE_COORDINATOR_ASKS_DIGEST,
 ];
 
@@ -253,6 +263,7 @@ const WORKER_OLD: &[&str] = &[
     WORKER_M14_PRE_NEUTRAL_DIGEST,
     WORKER_M14_PRE_ENGINE_CHECKS_DIGEST,
     WORKER_M14_PRE_SELF_REVIEW_DIGEST,
+    WORKER_M14_PRE_NO_ACCEPT_DIGEST,
     WORKER_M14_PRE_COORDINATOR_ASKS_DIGEST,
 ];
 
@@ -525,6 +536,16 @@ const ASSISTANT_M14_PRE_NO_COMMANDS: &str =
 const ASSISTANT_M14_PRE_NO_COMMANDS_DIGEST: &str =
     "8d275b5cff8a184a9e4f1782637fcd9b65b1360724de43df73dd38722438cd1b";
 
+/// The coordinator wording that sent each ready task to the person's Accept
+/// and named a Rounds setting.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_NO_ACCEPT: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-no-accept.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_NO_ACCEPT`].
+const ASSISTANT_M14_PRE_NO_ACCEPT_DIGEST: &str =
+    "e09ba05be35f9d80cab699db227376a6e1e8de77f3ce553cd954cfb0b20e6f0f";
+
 /// The coordinator wording that left a worker's question as a card for the
 /// person, before the coordinator answered it first.
 #[cfg(test)]
@@ -560,6 +581,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_ACCEPT_ANYWAY_DIGEST,
     ASSISTANT_M14_PRE_STALL_GUARD_DIGEST,
     ASSISTANT_M14_PRE_NO_COMMANDS_DIGEST,
+    ASSISTANT_M14_PRE_NO_ACCEPT_DIGEST,
     ASSISTANT_M14_PRE_COORDINATOR_ASKS_DIGEST,
 ];
 
@@ -577,6 +599,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_ACCEPT_ANYWAY_DIGEST,
     ASSISTANT_M14_PRE_STALL_GUARD_DIGEST,
     ASSISTANT_M14_PRE_NO_COMMANDS_DIGEST,
+    ASSISTANT_M14_PRE_NO_ACCEPT_DIGEST,
     ASSISTANT_M14_PRE_COORDINATOR_ASKS_DIGEST,
 ];
 

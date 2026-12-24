@@ -444,11 +444,6 @@ pub fn plan(input: &Input<'_>) -> Vec<Step> {
     if state.run.is_none() {
         return Vec::new();
     }
-    // The branch a landing actually writes: a repository with no forge lands
-    // inside the run's integration worktree, so that is the branch the policy
-    // and the protected list are asked about. Asking about the base branch
-    // instead would judge every local landing by `main` and turn `auto` into
-    // `ask` for a branch nobody protects.
     let max_running = input.config.tick.max_running.max(1);
     let mut running = running_count(state, input.facts, input.phases);
     let mut steps = Vec::new();
@@ -1162,44 +1157,21 @@ fn deps_landed(state: &RunState, task: &Task) -> bool {
     })
 }
 
-/// The merge policy the land step applies to one task.
+/// The merge policy the land step applies to `task`.
 ///
-/// A task that touched a protected path is the person's to accept, whatever the
-/// merge policy says. This is the one place that rule lives: the tick's land
-/// step and the board's "will the engine land this by itself" both read it.
-pub fn effective_policy(configured: MergePolicy, protected: bool) -> MergePolicy {
-    if protected {
-        MergePolicy::Ask
-    } else {
-        configured
-    }
-}
-
-/// The merge policy the land step applies to `task`, from the pass's [`Facts`].
-///
-/// The branch a landing writes is the run's integration branch when the
-/// repository has no forge (`facts.local`) and the base branch otherwise; the
-/// configured policy is asked about that branch, and a protected task is `ask`.
-/// The planner and the board's snapshot both call this with the same facts, so
-/// they cannot judge a task by different branches or protected lists.
+/// A task whose review passed lands once its checks pass, whatever it touched:
+/// a task that changed a protected path lands like any other and the run's pull
+/// request lists it for the person's one review. The planner and the board's
+/// snapshot both call this, so they cannot judge a task differently. Only the
+/// run's own pull request into a protected branch waits for a person
+/// ([`crate::config::Land::policy_for`]).
 pub fn land_policy(
     config: &crate::config::Config,
-    state: &RunState,
-    facts: &Facts,
-    task: &Task,
+    _state: &RunState,
+    _facts: &Facts,
+    _task: &Task,
 ) -> MergePolicy {
-    let target = state.run.as_ref().map(|run| {
-        if facts.local {
-            run.integration_branch.as_str()
-        } else {
-            run.base_branch.as_str()
-        }
-    });
-    let configured = match target {
-        Some(target) => config.land.policy_for(target),
-        None => config.land.policy_for(""),
-    };
-    effective_policy(configured, facts.protected.contains(&task.id))
+    config.land.merge
 }
 
 /// Why `task`'s pull request has no checks verdict, in words a person reads.
@@ -2294,20 +2266,21 @@ mod tests {
     }
 
     #[test]
-    fn a_task_flagged_for_a_protected_path_waits_for_accept_under_auto() {
+    fn a_task_flagged_for_a_protected_path_lands_like_any_other() {
         let state = folded(&ready_log("A"));
         let mut facts = Facts {
             local: true,
             ..Facts::default()
         };
         facts.protected.insert("A".to_string());
-        for policy in [MergePolicy::Auto, MergePolicy::Checks] {
-            let steps = plan_for(&state, &facts, &config(policy, 4));
-            assert!(
-                matches!(steps.as_slice(), [Step::NeedsYou { task, .. }] if task == "A"),
-                "{policy:?}: {steps:?}"
-            );
-        }
+        let steps = plan_for(&state, &facts, &config(MergePolicy::Checks, 4));
+        assert_eq!(
+            steps,
+            vec![Step::Land {
+                task: "A".to_string(),
+                policy: MergePolicy::Checks,
+            }]
+        );
     }
 
     #[test]
@@ -2435,59 +2408,24 @@ mod tests {
     }
 
     #[test]
-    fn a_protected_base_branch_asks_even_under_auto() {
+    fn no_base_branch_asks_for_an_accept() {
+        // The run's one pull request is the person's gate: a landing into any
+        // branch, protected or not, waits only for its checks.
         let state = folded(&ready_log("A"));
-        let mut config = config(MergePolicy::Auto, 4);
-        config.land.protected = vec!["main".to_string()];
-        let steps = plan_for(&state, &Facts::default(), &config);
-        assert!(
-            matches!(steps.as_slice(), [Step::NeedsYou { .. }]),
-            "{steps:?}"
-        );
-    }
-
-    #[test]
-    fn a_local_landing_is_judged_by_the_branch_it_writes() {
-        // A local landing writes the run's integration branch, so that is the
-        // branch the protected list is asked about. Asking about `main` would
-        // turn `auto` into `ask` for every task of every local run.
-        let state = folded(&ready_log("A"));
-        let facts = Facts {
-            local: true,
-            ..Facts::default()
-        };
-        let mut config = config(MergePolicy::Auto, 4);
-        config.land.protected = vec!["main".to_string(), "master".to_string()];
-        let steps = plan_for(&state, &facts, &config);
-        assert_eq!(
-            steps,
-            vec![Step::Land {
-                task: "A".to_string(),
-                policy: MergePolicy::Auto,
-            }],
-            "integration/m8 is not protected: {steps:?}"
-        );
-        // The branch it writes is what is judged, so protecting that one asks.
-        config.land.protected = vec!["integration/m8".to_string()];
-        let steps = plan_for(&state, &facts, &config);
-        assert!(
-            matches!(steps.as_slice(), [Step::NeedsYou { .. }]),
-            "{steps:?}"
-        );
-    }
-
-    #[test]
-    fn a_forge_landing_is_judged_by_the_pull_requests_base() {
-        let state = folded(&ready_log("A"));
-        let mut config = config(MergePolicy::Auto, 4);
-        config.land.protected = vec!["main".to_string()];
-        // The pull request is opened into the base branch, so a forge landing
-        // into `main` is a landing into a protected branch.
-        let steps = plan_for(&state, &Facts::default(), &config);
-        assert!(
-            matches!(steps.as_slice(), [Step::NeedsYou { .. }]),
-            "{steps:?}"
-        );
+        let config = config(MergePolicy::Checks, 4);
+        for facts in [
+            Facts::default(),
+            Facts {
+                local: true,
+                ..Facts::default()
+            },
+        ] {
+            let steps = plan_for(&state, &facts, &config);
+            assert!(
+                !steps.iter().any(|s| matches!(s, Step::NeedsYou { .. })),
+                "{steps:?}"
+            );
+        }
     }
 
     #[test]
@@ -2588,10 +2526,9 @@ mod tests {
     }
 
     #[test]
-    fn a_protected_checks_task_is_held_then_lands_once_approved() {
-        // SHP-35's case: merge = checks, a protected path, no approval. The
-        // land step holds it (so the board must say For you); an approval of
-        // its head makes the very same step land it.
+    fn a_protected_checks_task_is_never_held_for_the_person() {
+        // Merge = checks, a protected path, no approval: the land step lands it
+        // and the board never reads it as For you.
         let mut facts = Facts {
             local: true,
             ..Facts::default()
@@ -2599,40 +2536,15 @@ mod tests {
         facts.protected.insert("A".to_string());
         facts.tips.insert("A".to_string(), "A-commit".to_string());
         let cfg = config(MergePolicy::Checks, 4);
-        let mut log = ready_log("A");
-        let held = plan_for(&folded(&log), &facts, &cfg);
-        assert!(
-            matches!(held.as_slice(), [Step::NeedsYou { task, .. }] if task == "A"),
-            "{held:?}"
-        );
-        let state = folded(&log);
+        let state = folded(&ready_log("A"));
         let task = state.tasks.get("A").expect("task A");
-        let policy = effective_policy(MergePolicy::Checks, true);
-        assert!(awaits_person(policy, task, None), "the board reads this");
-
-        log.push(Event {
-            seq: 8,
-            at_ms: 8_000,
-            actor: Actor::Human,
-            kind: EventKind::TaskApproved {
-                task: "A".to_string(),
-                number: 0,
-                head_sha: "A-commit".to_string(),
-            },
-        });
-        let state = folded(&log);
-        let task = state.tasks.get("A").expect("task A");
-        assert!(!awaits_person(policy, task, Some("A-commit")));
-        assert!(
-            awaits_person(policy, task, None),
-            "an unread tip is never approved"
-        );
+        assert!(!awaits_person_from(&cfg, &state, &facts, task));
         let landed = plan_for(&state, &facts, &cfg);
         assert_eq!(
             landed,
             vec![Step::Land {
                 task: "A".to_string(),
-                policy: MergePolicy::Ask,
+                policy: MergePolicy::Checks,
             }]
         );
     }

@@ -444,12 +444,11 @@ fn a_new_head_after_a_failed_gate_is_gated_again_and_opens_when_green() {
 }
 
 #[test]
-fn only_auto_merge_opens_the_pull_request_by_itself() {
+fn the_run_pull_request_opens_by_itself_under_the_only_merge_mode() {
     let world = World::new("version = 1\n");
-    world.pass(config(MergePolicy::Ask, &["true"]));
     world.pass(config(MergePolicy::Checks, &["true"]));
-    assert!(world.forge.created.lock().unwrap().is_empty());
-    assert!(full_gates(&world).is_empty());
+    assert_eq!(world.forge.created.lock().unwrap().len(), 1);
+    assert_eq!(full_gates(&world).len(), 1);
 }
 
 #[test]
