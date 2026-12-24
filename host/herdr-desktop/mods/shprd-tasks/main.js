@@ -762,7 +762,7 @@ export default class Tasks extends View {
       ...(closing || ending ? [this.endRunForm(t, colors, strip)] : []),
       ...(strip.action === "start" && this.startProposal !== null ? [this.startConfirm(t)] : []),
       ...menu,
-      v_flex().id("tasks-run-bar").flex_none().border_t(1).border_color(t.border).child(line).child(row),
+      v_flex().id("tasks-run-bar").flex_none().bg(t.background).border_t(1).border_color(t.border).child(line).child(row),
     ];
   }
 
@@ -1151,6 +1151,8 @@ export default class Tasks extends View {
       .min_h(0)
       .py(6)
       .gap(2)
+      .overflow_y_scrollbar()
+      .mode("always")
       .children([
         ...this.firstRunBlock(t),
         ...(heldLine(this) ? [note(t, heldLine(this))] : []),
