@@ -271,6 +271,41 @@ pub(crate) async fn require_person(state: &AppState, headers: &HeaderMap) -> Res
     }
 }
 
+/// [`require_person`] for Accept and Override, which a click in the person's own
+/// desktop window may also make with no login password: the desktop key
+/// (`X-Shprd-Desktop-Key`) the service wrote for that window is enough. Anything
+/// else falls to [`require_person`], so a bearer token alone still never lands or
+/// overrides a task, and Accept from the web still needs the password.
+pub(crate) async fn require_person_or_desktop(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), ApiReject> {
+    let given = headers
+        .get("x-shprd-desktop-key")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !given.is_empty() && desktop_key(state).is_some_and(|k| k.matches(given)) {
+        return Ok(());
+    }
+    require_person(state, headers).await
+}
+
+/// The desktop key file for this service's person, when it knows its home.
+pub(crate) fn desktop_key(state: &AppState) -> Option<shprd_remote::UserKey> {
+    state
+        .home
+        .as_deref()
+        .map(|home| shprd_remote::UserKey::new(shprd_remote::desktop_key_file(home)))
+}
+
+/// Writes the desktop key when there is none (best effort: a failure leaves the
+/// desktop to fall back to the login password).
+pub(crate) fn ensure_desktop_key(home: &std::path::Path) {
+    if let Err(err) = shprd_remote::UserKey::new(shprd_remote::desktop_key_file(home)).ensure() {
+        tracing::warn!(%err, "could not write the desktop key");
+    }
+}
+
 /// The user key file for this service's person, when it knows its home.
 pub(crate) fn user_key(state: &AppState) -> Option<shprd_remote::UserKey> {
     state
@@ -351,9 +386,18 @@ pub(crate) async fn password_write(
     Extension(door): Extension<Door>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiReject> {
-    if !matches!(door, Door::Token) {
+    let first_set = !state.remote.password().is_set_closed()
+        && state.remote.password().state() != shprd_remote::PasswordState::Unreadable;
+    let clearing = body
+        .get("clear")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    // A browser may only set the very first password (the web Accept card's inline
+    // field): with none set there is no credential for it to replace. Changing or
+    // clearing one stays with the desktop's Settings.
+    if !matches!(door, Door::Token) && !(first_set && !clearing) {
         return Err(ApiReject::refused(
-            "the login password is set in the desktop's Settings, not a browser",
+            "the login password is changed in the desktop's Settings, not a browser",
         ));
     }
     let text = |key: &str| {

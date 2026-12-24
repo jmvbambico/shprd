@@ -552,6 +552,16 @@ export class ApiClient {
     return this.#write<UpdatesDto>("/api/updates/check", {});
   }
 
+  /** `GET /api/password`: whether a login password is set (never the password). */
+  passwordState(): Promise<{ set: boolean }> {
+    return this.#get<{ set: boolean }>("/api/password");
+  }
+
+  /** `POST /api/password`: sets the first login password, so a remote Accept can be signed in. */
+  setPassword(password: string): Promise<{ ok: boolean }> {
+    return this.#write<{ ok: boolean }>("/api/password", { password });
+  }
+
   /** `POST /api/tunnels/stop`: stop the tunnel; fine when none is up. */
   stopTunnel(): Promise<TunnelStatusDto> {
     return this.#write<TunnelStatusDto>("/api/tunnels/stop", {});
