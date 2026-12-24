@@ -480,8 +480,8 @@ fn successive_passes_decide_the_review_and_land_the_task_on_their_own() {
         other => panic!("expected a landing, got {other:?}"),
     }
 
-    // A second settings change applies to the very next pass of the same
-    // worker: `ask` is a question, not a merge.
+    // A settings file that still names the retired `ask` changes nothing: the
+    // very next task lands on its own pass too, with no card for the person.
     fixture.settings("ask");
     fixture.add_task("T2");
     // T2 is already reviewed: the request and the verdict are in the log, so the
@@ -501,43 +501,25 @@ fn successive_passes_decide_the_review_and_land_the_task_on_their_own() {
         vec!["verdict:T2".to_string()],
         "{reviewed:?}"
     );
-    let before = fixture.git(&["rev-parse", "refs/heads/main"]);
-    let asked = worker
+    let landing = worker
         .tick()
         .expect("the pass after the settings change ran");
     assert_eq!(
-        actions(&asked),
-        vec!["needs_you:T2".to_string()],
-        "{asked:?}"
+        actions(&landing),
+        vec!["land:T2".to_string()],
+        "{landing:?}"
     );
-    assert!(
-        asked.steps[0]
-            .detail
-            .contains("T2 is ready to land: Review and Accept it in the Tasks pane"),
-        "the person is told what lands it (the Accept button, no command): {asked:?}"
-    );
-    assert_eq!(
-        fixture.git(&["rev-parse", "refs/heads/main"]),
-        before,
-        "an ask never lands anything"
-    );
+    assert!(fixture.state().escalations.is_empty());
     assert_eq!(
         fixture.state().tasks.get("T2").map(|task| task.status),
-        Some(TaskStatus::Passed),
-        "the task waits for its person"
-    );
-    // A task that was only asked about never lands, so its tab is not closed:
-    // the person may still need the worker's output to decide.
-    assert_eq!(
-        fixture.closed_workers(),
-        vec![String::from("T1")],
-        "an ask closes nothing"
+        Some(TaskStatus::Integrated),
+        "no Accept is waited for"
     );
 }
 
 /// `tasks.merge = "checks"` named by the settings alone: a task that passed its
 /// review lands on its own pass, with no Accept and no card for a person (`ask`
-/// is covered above, and its Accept by `accepting_is_allowed_where_the_policy_asks`).
+/// is covered above).
 #[test]
 fn a_passed_task_under_checks_lands_on_its_own_pass_with_no_card() {
     let fixture = Fixture::new();

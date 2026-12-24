@@ -5632,17 +5632,9 @@ project_dirs = []
         );
         // Routine: the tick lands it (or sends it back) by itself, so neither a
         // passed review under `auto` nor a failed one is typed into the chat.
-        let passed = notices(
-            &[plan.clone(), review(true, 2)],
-            None,
-            run(),
-        );
+        let passed = notices(&[plan.clone(), review(true, 2)], None, run());
         assert!(passed.is_empty(), "{passed:?}");
-        let failed = notices(
-            &[plan.clone(), review(false, 2)],
-            None,
-            run(),
-        );
+        let failed = notices(&[plan.clone(), review(false, 2)], None, run());
         assert!(failed.is_empty(), "{failed:?}");
         // A passed review is never typed into the chat either way: no task waits
         // for the person, so the coordinator is not told to point at an Accept.

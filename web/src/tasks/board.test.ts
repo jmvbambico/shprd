@@ -260,7 +260,7 @@ describe("SHP-25: a spent-rounds row is the coordinator's, with no Accept anyway
   it("offers no Accept anyway and no accept verb", () => {
     const spent = { id: "T1", status: "failed", accept_anyway: true, derived: { status: "needs_you", for_you: false } } as never;
     const acts = rowActions(spent);
-    expect(acts.some((act) => act.id === "accept_anyway" || act.action === "task.accept")).toBe(false);
+    expect(acts.some((act) => (act.id as string) === "accept_anyway" || (act.action as string | null) === "task.accept")).toBe(false);
     expect(acts.some((act) => /accept/i.test(act.label))).toBe(false);
   });
 });

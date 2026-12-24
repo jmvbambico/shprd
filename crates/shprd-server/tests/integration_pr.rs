@@ -311,7 +311,10 @@ impl World {
 /// A config whose merge policy is `merge` and whose full checks are `gate`.
 fn config(merge: MergePolicy, gate: &[&str]) -> Config {
     Config {
-        land: Land { merge },
+        land: Land {
+            merge,
+            protected: Vec::new(),
+        },
         gates: Gates {
             integration: gate.iter().map(|c| c.to_string()).collect(),
             ..Gates::default()

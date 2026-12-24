@@ -1162,21 +1162,16 @@ fn deps_landed(state: &RunState, task: &Task) -> bool {
 /// A task whose review passed lands once its checks pass, whatever it touched:
 /// a task that changed a protected path lands like any other and the run's pull
 /// request lists it for the person's one review. The planner and the board's
-/// snapshot both call this, so they cannot judge a task differently.
+/// snapshot both call this, so they cannot judge a task differently. Only the
+/// run's own pull request into a protected branch waits for a person
+/// ([`crate::config::Land::policy_for`]).
 pub fn land_policy(
     config: &crate::config::Config,
-    state: &RunState,
-    facts: &Facts,
+    _state: &RunState,
+    _facts: &Facts,
     _task: &Task,
 ) -> MergePolicy {
-    let target = state.run.as_ref().map(|run| {
-        if facts.local {
-            run.integration_branch.as_str()
-        } else {
-            run.base_branch.as_str()
-        }
-    });
-    config.land.policy_for(target.unwrap_or(""))
+    config.land.merge
 }
 
 /// Why `task`'s pull request has no checks verdict, in words a person reads.
@@ -1724,7 +1719,10 @@ mod tests {
     /// The config a pass runs under: `merge`, and `max_running` slots.
     fn config(merge: MergePolicy, max_running: u32) -> Config {
         Config {
-            land: Land { merge },
+            land: Land {
+                merge,
+                protected: Vec::new(),
+            },
             tick: Tick {
                 max_running,
                 ..Tick::default()

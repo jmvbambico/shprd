@@ -446,7 +446,9 @@ fn land_task(
         checks_accepted: rules::accepted_failed_ci(task),
     };
     let forge = forge(&worktree, &gh_user(&home, &ctx.root))?;
-    let policy = config.land.policy_for(&base);
+    // A task's landing never waits for a person: only the run's own pull
+    // request into a protected branch does.
+    let policy = config.land.merge;
     let landed = match land::land(forge.as_ref(), &git, &landing, policy, approved) {
         Ok(landed) => landed,
         // A branch that clashes with what landed after it is closed out and
@@ -516,7 +518,8 @@ fn land_task_local(
     // meanwhile would move the branch under the merge.
     let _lock = run_lock::lock_run_in(&home, &ctx.root, &repo_name, &run.run_id)?;
     let layout = resolve_layout(Some(&home), &ctx.root)?;
-    let policy = config.land.policy_for(&run.integration_branch);
+    // A task's landing never waits for a person (see the forge landing above).
+    let policy = config.land.merge;
     // A repository with no remote lands on the branch the person's own
     // checkout is on, so the work is in their folder without a manual merge.
     if let Some(target) = land::checkout_target(&ctx.root, &run.integration_branch) {

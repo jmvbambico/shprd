@@ -3018,25 +3018,23 @@ mod tests {
     }
 
     #[test]
-    fn row_action_reads_accept_only_where_the_task_waits_on_the_person() {
+    fn no_row_action_ever_reads_accept() {
         let mut snap = snapshot(&run_with_a_task(), NOW);
         let words = |snap: &mut crate::dto::SnapshotDto| {
             crate::snapshot::apply_row_action(snap);
             snap.tasks[0].row_action
         };
-        // Ready and the engine lands it: Review.
         snap.tasks[0].derived.status = DerivedStatusDto::Ready;
         snap.tasks[0].accept_blocked = None;
         snap.tasks[0].derived.for_you = false;
         assert_eq!(words(&mut snap), crate::dto::RowActionDto::Review);
-        // Ready and it waits for the person's Accept.
+        // Neither a flag, a for-you row nor a needs-you row makes it an Accept:
+        // the run's pull request is the person's one gate.
         snap.tasks[0].awaits_accept = true;
-        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Accept);
-        // Needs you reads Accept even when the coordinator settles it.
-        snap.tasks[0].awaits_accept = false;
+        snap.tasks[0].derived.for_you = true;
+        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Review);
         snap.tasks[0].derived.status = DerivedStatusDto::NeedsYou;
-        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Accept);
-        // A task still working is Review.
+        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Review);
         snap.tasks[0].derived.status = DerivedStatusDto::Working;
         assert_eq!(words(&mut snap), crate::dto::RowActionDto::Review);
     }

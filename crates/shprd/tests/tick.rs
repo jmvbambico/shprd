@@ -609,9 +609,9 @@ fn a_second_pass_over_the_same_state_repeats_nothing() {
 }
 
 #[test]
-fn a_repository_config_merge_auto_with_no_settings_resolves_to_ask() {
+fn a_repository_config_naming_a_merge_mode_never_holds_a_task_for_the_person() {
     let fixture = Fixture::new("ask");
-    // The person's settings are gone; the repository file now says `auto`.
+    // The person's settings are gone; the repository file still names `auto`.
     std::fs::remove_file(fixture.home.join(".config/shprd/settings.toml")).expect("no settings");
     std::fs::write(
         fixture.root.join(".shprd/config.toml"),
@@ -624,15 +624,14 @@ fn a_repository_config_merge_auto_with_no_settings_resolves_to_ask() {
     let head = fixture.hand_in("A");
     fixture.script_forge(&forge_at("A", &head));
     let first = fixture.tick();
-    assert_eq!(
-        actions(&first),
-        vec!["needs_you:A".to_string()],
-        "a repository file cannot turn on auto: {first:?}"
+    assert!(
+        !actions(&first).iter().any(|a| a.starts_with("needs_you")),
+        "no merge mode asks the person: {first:?}"
     );
 }
 
 #[test]
-fn a_needs_you_is_recorded_once_and_never_repeated() {
+fn a_ready_task_is_never_held_for_an_accept_whatever_the_old_settings_say() {
     let fixture = Fixture::new("ask");
     fixture.start();
     fixture.add_task("A", "task-A.txt", None);
@@ -640,17 +639,12 @@ fn a_needs_you_is_recorded_once_and_never_repeated() {
     let head = fixture.hand_in("A");
     fixture.script_forge(&forge_at("A", &head));
 
-    let first = fixture.tick();
-    assert_eq!(
-        actions(&first),
-        vec!["needs_you:A".to_string()],
-        "the ask policy says so once: {first:?}"
-    );
-    let second = fixture.tick();
-    assert!(
-        second.is_empty(),
-        "the ask was already recorded: {second:?}"
-    );
+    for pass in [fixture.tick(), fixture.tick()] {
+        assert!(
+            !actions(&pass).iter().any(|a| a.starts_with("needs_you")),
+            "no pass asks for an Accept: {pass:?}"
+        );
+    }
     let asked = fixture
         .events()
         .iter()
@@ -661,15 +655,7 @@ fn a_needs_you_is_recorded_once_and_never_repeated() {
             )
         })
         .count();
-    assert_eq!(asked, 1, "one escalation, not one per pass");
-    assert!(
-        !fixture
-            .forge_calls()
-            .iter()
-            .any(|call| call.starts_with("merge ")),
-        "an ask policy never merges: {:?}",
-        fixture.forge_calls()
-    );
+    assert_eq!(asked, 0, "no escalation asks the person to accept");
 }
 
 #[test]

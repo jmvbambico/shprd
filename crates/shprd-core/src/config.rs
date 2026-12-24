@@ -68,23 +68,33 @@ pub enum MergePolicy {
 /// How a pull request is landed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Land {
-    /// The merge policy: always [`MergePolicy::Checks`] outside the engine's tests.
+    /// The merge policy of a task's landing: always [`MergePolicy::Checks`]
+    /// outside the engine's tests.
     pub merge: MergePolicy,
+    /// Branches the run's own pull request is never merged into without a
+    /// human's approval: the person's one gate.
+    pub protected: Vec<String>,
 }
 
 impl Default for Land {
     fn default() -> Self {
         Self {
             merge: MergePolicy::Checks,
+            protected: vec!["main".to_string(), "master".to_string()],
         }
     }
 }
 
 impl Land {
-    /// The policy that applies to a pull request into `base`: the same for every
-    /// branch, because the run's pull request is the person's one gate.
-    pub fn policy_for(&self, _base: &str) -> MergePolicy {
-        self.merge
+    /// The policy of the run's pull request into `base`: a protected branch
+    /// always waits for the person's approval, which is the one gate. A task's
+    /// landing never asks (see `shprd_core::tick::land_policy`).
+    pub fn policy_for(&self, base: &str) -> MergePolicy {
+        if self.protected.iter().any(|branch| branch == base) {
+            MergePolicy::Ask
+        } else {
+            self.merge
+        }
     }
 }
 
@@ -309,6 +319,11 @@ impl Config {
             if let Some(rounds) = review.rounds {
                 self.review.rounds = rounds;
             }
+        }
+        if let Some(land) = &layer.land
+            && let Some(protected) = &land.protected
+        {
+            self.land.protected = protected.clone();
         }
         if let Some(tick) = &layer.tick {
             if let Some(max_running) = tick.max_running {
@@ -546,7 +561,7 @@ pub struct ReviewLayer {
 pub struct LandLayer {
     /// A retired key: a file that still names a merge mode reads as `checks`.
     pub merge: Option<String>,
-    /// A retired key: no branch is protected from landing any more.
+    /// Branches the run's own pull request never merges into unapproved.
     pub protected: Option<Vec<String>>,
 }
 
@@ -961,10 +976,10 @@ mod tests {
     }
 
     #[test]
-    fn land_defaults_to_merging_once_checks_pass() {
+    fn land_defaults_to_merging_once_checks_pass_and_the_run_pull_request_into_main_asks() {
         let config = Config::default();
         assert_eq!(config.land.merge, MergePolicy::Checks);
-        assert_eq!(config.land.policy_for("main"), MergePolicy::Checks);
+        assert_eq!(config.land.policy_for("main"), MergePolicy::Ask);
         assert_eq!(
             config.land.policy_for("integration/m8"),
             MergePolicy::Checks
@@ -979,6 +994,7 @@ mod tests {
             ));
             let config = from_layers(std::slice::from_ref(&old));
             assert_eq!(config.land.merge, MergePolicy::Checks, "{mode}");
+            assert_eq!(config.land.protected, vec!["main".to_string()], "{mode}");
         }
     }
 
