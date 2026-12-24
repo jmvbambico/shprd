@@ -157,7 +157,32 @@ pub(crate) fn integration_pr(state: &RunState) -> Option<IntegrationPrDto> {
         landed: u32::try_from(landed).unwrap_or(u32::MAX),
         url: None,
         head: None,
+        summary: integration_summary(state),
     })
+}
+
+/// What the integration pull request carries: the tasks that landed, how many
+/// were reviewed, and the rules a person overrode along the way.
+fn integration_summary(state: &RunState) -> crate::dto::IntegrationSummaryDto {
+    use shprd_core::state::TaskStatus;
+    let landed = || {
+        state
+            .tasks
+            .values()
+            .filter(|task| task.status == TaskStatus::Integrated && task.mode.changes_code())
+    };
+    crate::dto::IntegrationSummaryDto {
+        tasks: landed().map(|task| task.id.to_string()).collect(),
+        reviewed: u32::try_from(
+            landed()
+                .filter(|task| task.attempts.iter().any(|a| !a.reviews.is_empty()))
+                .count(),
+        )
+        .unwrap_or(u32::MAX),
+        overrides: u32::try_from(landed().map(|task| task.overrides.len()).sum::<usize>())
+            .unwrap_or(u32::MAX),
+        checks_passed: false,
+    }
 }
 
 /// How long a forge answer about the integration pull request is believed.
@@ -364,6 +389,8 @@ pub(crate) fn settle_integration_pr(
         PrVerdict::Gone | PrVerdict::Held | PrVerdict::Unknown => snapshot.integration_pr = None,
         PrVerdict::Open { url, head } => {
             pr.url = url;
+            // `Open` is clean and green by construction, at `head` when known.
+            pr.summary.checks_passed = head.is_some();
             pr.head = head;
         }
     }
@@ -2690,6 +2717,7 @@ mod tests {
                 landed: 1,
                 url: None,
                 head: None,
+                summary: Default::default(),
             });
             crate::snapshot::settle_integration_pr(snap, dir.path(), &release, &forge);
             snap.integration_pr.as_ref().and_then(|p| p.head.clone())
@@ -2808,6 +2836,7 @@ mod tests {
                 landed: 1,
                 url: None,
                 head: None,
+                summary: Default::default(),
             });
             crate::snapshot::settle_integration_pr(snap, dir.path(), &release, &forge);
             snap.integration_pr.as_ref().and_then(|p| p.head.clone())
@@ -2854,6 +2883,7 @@ mod tests {
             landed: 1,
             url: None,
             head: None,
+            summary: Default::default(),
         });
         crate::snapshot::settle_integration_pr(&mut snap, dir.path(), &release, &forge);
         assert!(
@@ -2905,6 +2935,7 @@ mod tests {
             landed: 1,
             url: None,
             head: None,
+            summary: Default::default(),
         });
         crate::snapshot::settle_integration_pr(&mut snap, dir.path(), &release, &forge);
         let pr = snap.integration_pr.expect("the release card shows");
@@ -2945,6 +2976,7 @@ mod tests {
                 landed: 1,
                 url: None,
                 head: None,
+                summary: Default::default(),
             });
             crate::snapshot::settle_integration_pr(snap, dir.path(), &release, &forge);
             snap.integration_pr.is_some()

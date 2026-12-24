@@ -64,7 +64,7 @@ describe("run status bar states", () => {
 
   it("every task landed with a pull request: green, 'All 2 landed', Review PR links to it; Close run… is in the menu", () => {
     const state = withTasks({
-      integration_pr: { base: "main", branch: "integration/r1", landed: 2, url: "https://example.test/pull/9" },
+      integration_pr: { base: "main", branch: "integration/r1", landed: 2, url: "https://example.test/pull/9", summary: { tasks: ["T1", "T2"], reviewed: 2, overrides: 0, checks_passed: true } },
       run_end: { can_close: true, leaves: [] },
     });
     render(<RunStrip client={api()} board={board(state)} />);

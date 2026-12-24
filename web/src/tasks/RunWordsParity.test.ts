@@ -41,8 +41,8 @@ describe("run strip words: desktop = web", () => {
     const { runStrip } = await desktopLib();
     const leaves = [{ task: "SHP-4", status: "working" }];
     const states = [
-      snapshot([], { integration_pr: { base: "main", branch: "integration/r1", landed: 2, url: "https://example.test/pull/1" }, run_end: { can_close: true, leaves } }),
-      snapshot([], { integration_pr: { base: "main", branch: "integration/r1", landed: 2 } }),
+      snapshot([], { integration_pr: { base: "main", branch: "integration/r1", landed: 2, url: "https://example.test/pull/1", summary: { tasks: ["T1", "T2"], reviewed: 2, overrides: 0, checks_passed: true } }, run_end: { can_close: true, leaves } }),
+      snapshot([], { integration_pr: { base: "main", branch: "integration/r1", landed: 2, summary: { tasks: ["T1", "T2"], reviewed: 2, overrides: 0, checks_passed: true } } }),
       snapshot([], { run_end: { can_close: false, leaves } }),
       snapshot([], { paused: true, run_end: { can_close: false, leaves } }),
       snapshot([], { run_end: { can_close: true, leaves: [] } }),

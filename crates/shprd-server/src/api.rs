@@ -1635,7 +1635,10 @@ async fn action(
             Action::TaskAccept { .. } | Action::TaskOverride { .. } => {
                 login::require_person_or_desktop(&state, &headers).await?;
             }
-            Action::RunStart { .. } | Action::RunClose { .. } | Action::RunEnd { .. } => {
+            Action::RunStart { .. }
+            | Action::RunClose { .. }
+            | Action::RunEnd { .. }
+            | Action::RunApprovePr { .. } => {
                 login::require_person(&state, &headers).await?;
             }
             _ => {}
