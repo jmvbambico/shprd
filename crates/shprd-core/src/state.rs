@@ -2615,6 +2615,67 @@ mod tests {
         assert_eq!(answer_of(&state, "r").as_deref(), Some("go on"));
     }
 
+    /// The coordinator's answer is refused for a permission card, a question
+    /// already passed to the person and an engine card; the refusal names the
+    /// button the person presses. The person's own answer is still accepted.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn the_coordinator_does_not_answer_the_persons_cards() {
+        use crate::ask::AskKind;
+        let mut engine_raise = raise_as(6, "checks-stuck-abc-1", Actor::Engine, AskKind::Question);
+        if let EventKind::AskRaised { options, .. } = &mut engine_raise.kind {
+            *options = vec!["land anyway".to_string(), "keep waiting".to_string()];
+        }
+        let state = fold_extra(vec![
+            raise_as(3, "perm", worker(), AskKind::Permission),
+            raise_as(4, "esc", worker(), AskKind::Question),
+            escalated(5, "esc", Actor::Orchestrator),
+            engine_raise,
+            raise_as(7, "ok", worker(), AskKind::Question),
+        ])
+        .expect("folds");
+        let answer = |ask: &str, text: &str| EventKind::AskAnswered {
+            task: "a".to_string(),
+            ask: ask.to_string(),
+            answer: text.to_string(),
+        };
+        for (ask, text) in [
+            ("perm", "go on"),
+            ("esc", "go on"),
+            ("checks-stuck-abc-1", "land anyway"),
+        ] {
+            let err = state
+                .check_as(&Actor::Orchestrator, &answer(ask, text), 9_000)
+                .expect_err("the coordinator may not answer it");
+            assert!(matches!(err, RuleError::PersonsCard { .. }), "{ask}: {err}");
+            assert!(err.to_string().contains("presses"), "{err}");
+        }
+        let gate = state
+            .check_as(
+                &Actor::Orchestrator,
+                &answer("checks-stuck-abc-1", "land anyway"),
+                9_000,
+            )
+            .expect_err("refused")
+            .to_string();
+        assert!(gate.contains("`land anyway`") && gate.contains("releases a gate"));
+        assert!(
+            state
+                .check_as(&Actor::Human, &answer("perm", "go on"), 9_000)
+                .is_ok()
+        );
+        assert!(
+            state
+                .check_as(&Actor::Human, &answer("esc", "go on"), 9_000)
+                .is_ok()
+        );
+        assert!(
+            state
+                .check_as(&Actor::Orchestrator, &answer("ok", "go on"), 9_000)
+                .is_ok()
+        );
+    }
+
     /// Only the coordinator passes a question on, and only while it waits there.
     #[test]
     #[allow(clippy::expect_used)]

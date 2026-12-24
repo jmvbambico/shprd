@@ -513,6 +513,23 @@ pub enum RuleError {
         /// The ask.
         ask: crate::ask::AskId,
     },
+    /// The coordinator tried to answer a card that is the person's: a
+    /// permission, a question already passed on, or an engine card. The message
+    /// says which board button the person presses instead.
+    #[error(
+        "ask {ask:?} of task {task:?} is {why}: the coordinator does not answer it; the person \
+         presses {buttons} on its card on the board"
+    )]
+    PersonsCard {
+        /// The task.
+        task: TaskId,
+        /// The ask.
+        ask: crate::ask::AskId,
+        /// Why it is the person's.
+        why: &'static str,
+        /// The button(s) the person presses, as text.
+        buttons: String,
+    },
     /// The ask timed out before anyone answered it.
     #[error("ask {ask:?} of task {task:?} expired at {expires_at_ms}")]
     AskExpired {
@@ -2132,6 +2149,41 @@ fn check_ask_answered(
             task: task.to_string(),
             ask: ask.to_string(),
             expires_at_ms: until,
+        });
+    }
+    // The coordinator answers only what waits on it. A permission, a question
+    // it already passed to the person and an engine card (whose answer may
+    // release a gate only a person may release) are the person's to answer.
+    if provenance == Provenance::Required
+        && matches!(actor, Actor::Orchestrator)
+        && !state.awaits_coordinator(task, ask)
+    {
+        let why = if crate::ask::is_engine_card(ask) {
+            if crate::gate::answer_releases_gate(ask, answer) {
+                "an engine card whose answer releases a gate only a person may release"
+            } else {
+                "an engine card"
+            }
+        } else if record.kind == crate::ask::AskKind::Permission {
+            "a permission card"
+        } else {
+            "a question already passed on to the person (or a chat task's)"
+        };
+        let buttons = if record.options.is_empty() {
+            "the answer button".to_string()
+        } else {
+            record
+                .options
+                .iter()
+                .map(|option| format!("`{option}`"))
+                .collect::<Vec<_>>()
+                .join(" or ")
+        };
+        return Err(RuleError::PersonsCard {
+            task: task.to_string(),
+            ask: ask.to_string(),
+            why,
+            buttons,
         });
     }
     if answer.trim().is_empty() {
