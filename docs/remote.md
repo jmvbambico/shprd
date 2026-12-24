@@ -45,9 +45,10 @@ tunnel's edge adds (`X-Forwarded-For`, `Cf-Access-*`) is believed.
 
 ## The password and sessions
 
-- The password is set at a terminal, never over the web:
-  `shprd web password set`. A web app is the shell a tunnel exposes, so it can
-  never reset the credential that guards it. At least 12 characters, not one of
+- The first password is set in the desktop's Settings, or inline from a web
+  Accept card when none is set yet (`shprd web password set` also works). A web
+  app can never change or clear one that exists: it is the credential a tunnel's
+  shell must not be able to reset. At least 12 characters, not one of
   the commonest passwords, not this machine's name. It is stored as an argon2id
   hash (64 MiB, three passes) in `web-auth.json`. With no password set, a login
   is refused after the same work, so a missing password never looks like an open

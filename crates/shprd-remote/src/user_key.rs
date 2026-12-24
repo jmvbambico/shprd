@@ -26,6 +26,16 @@ pub fn key_file(home: &Path) -> PathBuf {
     home.join(".config").join("shprd").join("user.key")
 }
 
+/// The desktop key file under `home`: `<home>/.config/shprd/desktop.key`.
+///
+/// The service writes it on its own, with no login password, so a click in the
+/// person's own Herdr desktop window can Accept or Override. It is accepted for
+/// those two verbs alone: anything else the person-only door guards, and Accept
+/// from the web or a phone, still needs the login password.
+pub fn desktop_key_file(home: &Path) -> PathBuf {
+    home.join(".config").join("shprd").join("desktop.key")
+}
+
 /// The user key on disk.
 #[derive(Debug, Clone)]
 pub struct UserKey {

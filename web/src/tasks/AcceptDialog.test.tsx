@@ -193,6 +193,35 @@ describe("AcceptDialog", () => {
     expect(onUnauthorized).not.toHaveBeenCalled();
   });
 
+  it("with no login password set, the card offers to set one inline, then completes Accept", async () => {
+    let accepts = 0;
+    const { api, calls } = scripted(
+      routes({
+        "POST /api/action": () => {
+          accepts += 1;
+          return accepts === 1 ? refusal(401, "reauth", "enter your password again") : json(200, { ok: true, seq: 9 });
+        },
+        "GET /api/password": json(200, { set: false, key: false }),
+        "POST /api/password": json(200, { ok: true }),
+        "POST /api/login": () => json(200, { ok: true }),
+      }),
+    );
+    const onClose = vi.fn();
+    render(<AcceptDialog client={api} board={board(snapshot([ready]))} taskId="T1" device="desktop" onClose={onClose} />);
+    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    const field = await screen.findByLabelText("New login password");
+    expect(screen.getByText(/No login password is set yet/)).toBeDefined();
+    fireEvent.change(field, { target: { value: "shprd test password 2099" } });
+    fireEvent.click(screen.getByRole("button", { name: "Set password and continue" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(calls.filter((c) => c.method === "POST").map((c) => c.url.split("?")[0])).toEqual([
+      "/api/action",
+      "/api/password",
+      "/api/login",
+      "/api/action",
+    ]);
+  });
+
   it("a wrong password stays in the card with its reason and never shows the login screen", async () => {
     const { api } = scripted(
       routes({
