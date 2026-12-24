@@ -825,6 +825,30 @@ fn an_escalated_question_becomes_a_card_and_the_persons_answer_reaches_the_worke
     assert_eq!(listed["asks"][0]["id"], "money-1", "{body}");
     assert_eq!(listed["asks"][0]["options"][1], "Provider B");
 
+    // The coordinator may not take it back: it names the button the person presses.
+    let refused = ok_env(
+        repo.path(),
+        &[
+            "agent",
+            "answer",
+            "--task",
+            "T1",
+            "--ask",
+            "money-1",
+            "Provider A",
+        ],
+        &[("SHPRD_ACTOR", "agent:claude")],
+    );
+    assert!(
+        !refused.status.success(),
+        "an escalated ask is the person's"
+    );
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        said.contains("`Provider A`") && said.contains("presses"),
+        "{said}"
+    );
+
     let answer = serde_json::json!({"task": "T1", "ask": "money-1", "answer": "Provider A"});
     let (status, body) = post_answer(&format!("{base}/api/asks/answer"), &token, &answer);
     assert_eq!(status, 200, "{body}");
