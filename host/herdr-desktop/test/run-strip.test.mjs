@@ -195,3 +195,78 @@ test("the ⋯ menu has a Run section, in the Graph too", () => {
   assert.deepEqual(graph.map((r) => r.heading ?? r.label), ["Run", "End run…"]);
   assert.deepEqual(graph[1].pick, { menu: "run", key: "end" });
 });
+
+test("the End run confirm belongs to its space: another space shows none, and coming back restores it", () => {
+  const view = pane({ run: RUN, run_end: { can_close: false, leaves: LEAVES } });
+  const other = { run: { ...RUN, id: "r8", repo: "/work/blog" }, tasks: [T("SHP-9")], run_end: { can_close: false, leaves: [] } };
+  view.cache.set("/work/blog", { seq: 1, finished: false, paused: false, ...other });
+  view.beginEndRun("end");
+  view.endBusy = true;
+  view.busy.set("SHP-4", { id: "pause", label: "Sending…" });
+  assert.ok(draw(view).text.includes("End run r7?"));
+
+  herdr.setSpaces([
+    { folder: "/work/shop", active: false },
+    { folder: "/work/blog", active: true },
+  ]);
+  const away = draw(view);
+  assert.equal(view.endingRun, null);
+  assert.equal(view.endBusy, false);
+  assert.equal(view.busy.size, 0);
+  assert.ok(!away.ids.includes("end-go") && !away.text.includes("End run r7?") && !away.text.includes("isn't finished"));
+
+  herdr.setSpaces([
+    { folder: "/work/shop", active: true },
+    { folder: "/work/blog", active: false },
+  ]);
+  assert.ok(draw(view).text.includes("End run r7?"));
+  assert.equal(view.endingRun, "end");
+  assert.ok(view.busy.has("SHP-4"));
+});
+
+test("a confirm answered after the person moved on settles in its own space only", async () => {
+  const view = pane({ run: RUN, run_end: { can_close: false, leaves: LEAVES } });
+  view.cache.set("/work/blog", { seq: 1, finished: false, paused: false, run: { ...RUN, id: "r8" }, tasks: [T("SHP-9")], run_end: { can_close: false, leaves: [] } });
+  view.beginEndRun("end");
+  let release;
+  view.client.action = () => new Promise((resolve) => (release = resolve));
+  const sending = view.submitEndRun();
+  herdr.setSpaces([
+    { folder: "/work/shop", active: false },
+    { folder: "/work/blog", active: true },
+  ]);
+  view.sync();
+  view.beginEndRun("close");
+  release();
+  await sending;
+  assert.equal(view.endingRun, "close", "the other space's confirm is untouched");
+  herdr.setSpaces([
+    { folder: "/work/shop", active: true },
+    { folder: "/work/blog", active: false },
+  ]);
+  view.sync();
+  assert.equal(view.endingRun, null, "the answered confirm closed in its own space");
+  assert.equal(view.endBusy, false);
+});
+
+test("an Opening… pill released after a space switch clears in its own space, not the one shown", () => {
+  const view = pane({ run: RUN, run_end: { can_close: false, leaves: LEAVES } });
+  view.cache.set("/work/blog", { seq: 1, finished: false, paused: false, run: { ...RUN, id: "r8" }, tasks: [T("SHP-9")], run_end: { can_close: false, leaves: [] } });
+  const shopBusy = view.busy;
+  shopBusy.set("SHP-4", { id: "accept", label: "Opening…" });
+  herdr.setSpaces([
+    { folder: "/work/shop", active: false },
+    { folder: "/work/blog", active: true },
+  ]);
+  view.sync();
+  assert.notEqual(view.busy, shopBusy);
+  view.busy.set("SHP-4", { id: "pause", label: "Sending…" });
+  shopBusy.delete("SHP-4"); // what the release timer does: on the map the click used
+  assert.ok(view.busy.has("SHP-4"), "the other space's pill is untouched");
+  herdr.setSpaces([
+    { folder: "/work/shop", active: true },
+    { folder: "/work/blog", active: false },
+  ]);
+  view.sync();
+  assert.ok(!view.busy.has("SHP-4"), "the pill is gone in the space that set it");
+});
