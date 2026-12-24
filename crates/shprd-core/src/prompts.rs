@@ -576,6 +576,16 @@ const ASSISTANT_M14_PRE_NEEDS_PERSON: &str =
 const ASSISTANT_M14_PRE_NEEDS_PERSON_DIGEST: &str =
     "b3cbe795c65e9b991c7efa164c287610926368307d1d6a5b7099b7e86a012507";
 
+/// The coordinator wording that sent `needs_person.approve` to "approve the
+/// run's pull request on the board" without the button's label.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_APPROVE_MERGE: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-approve-merge.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_APPROVE_MERGE`].
+const ASSISTANT_M14_PRE_APPROVE_MERGE_DIGEST: &str =
+    "35c2df7e2a1cc66dcf84dc037d64ead21da8ecae07c96ae1dd0bd51d61d06046";
+
 /// The coordinator's retired defaults.
 #[cfg(test)]
 const ASSISTANT_OLD: &[&str] = &[
@@ -605,6 +615,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_COORDINATOR_ASKS_DIGEST,
     ASSISTANT_M14_PRE_READY_ACCEPT_DIGEST,
     ASSISTANT_M14_PRE_NEEDS_PERSON_DIGEST,
+    ASSISTANT_M14_PRE_APPROVE_MERGE_DIGEST,
 ];
 
 /// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
@@ -625,6 +636,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_COORDINATOR_ASKS_DIGEST,
     ASSISTANT_M14_PRE_READY_ACCEPT_DIGEST,
     ASSISTANT_M14_PRE_NEEDS_PERSON_DIGEST,
+    ASSISTANT_M14_PRE_APPROVE_MERGE_DIGEST,
 ];
 
 /// The reviewer wording M9.6 shipped, which did not name the asks the packet
