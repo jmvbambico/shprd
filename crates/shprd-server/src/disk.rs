@@ -119,3 +119,131 @@ pub fn card_body(free: u64, floor_gb: u32, root: &Path, holds: &str) -> String {
         root.display(),
     )
 }
+
+/// What [`guard`] found: the line to log about what it freed, if anything.
+pub type Freed = Option<String>;
+
+/// The disk floor for one start that is not the tick's (`shprd agent spawn`, a
+/// coordinator start): below `floor_gb` free under `layout.root`, shprd frees
+/// its own build cache first ([`shprd_git::build_cache::free_for_space`]: idle
+/// tasks' folders, then the seed's incremental output) and logs what it freed.
+/// If the disk is still under the floor the start is refused with a line saying
+/// free space and the floor. A floor of zero, or a disk that cannot be read,
+/// holds nothing. `busy` are the tasks building now, whose folders stay.
+pub fn guard(
+    read: &FreeSpace,
+    layout: &shprd_git::worktree::Layout,
+    repo_name: &str,
+    run: Option<&str>,
+    busy: &[String],
+    floor_gb: u32,
+) -> Result<Freed, String> {
+    let floor = u64::from(floor_gb) * GIB;
+    let free = match read(&layout.root) {
+        Some(free) if floor > 0 && free < floor => free,
+        _ => return Ok(None),
+    };
+    let freed = match run {
+        Some(run) => shprd_git::build_cache::free_for_space(layout, repo_name, run, busy, &|| {
+            read(&layout.root).is_none_or(|now| now >= floor)
+        }),
+        None => vec![(
+            String::from("the seed's incremental output and stale artifacts"),
+            shprd_git::build_cache::trim_seed(layout, repo_name),
+        )],
+    };
+    let line = (!freed.is_empty()).then(|| {
+        let parts: Vec<String> = freed
+            .iter()
+            .map(|(what, bytes)| format!("{what} ({})", human_size(*bytes)))
+            .collect();
+        format!(
+            "disk under the {floor_gb} GB floor ({} free): shprd freed its own build cache first: {}",
+            human_size(free),
+            parts.join("; ")
+        )
+    });
+    match read(&layout.root) {
+        Some(now) if now < floor => Err(format!(
+            "only {} is free on the disk holding {} and the floor is {floor_gb} GB, so nothing was started{}",
+            human_size(now),
+            layout.root.display(),
+            line.map(|l| format!(" ({l})")).unwrap_or_default()
+        )),
+        _ => Ok(line),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn layout(root: &Path) -> shprd_git::worktree::Layout {
+        shprd_git::worktree::Layout {
+            root: root.to_path_buf(),
+            namespace: "shprd/".into(),
+            pattern: None,
+            repo: None,
+        }
+    }
+
+    #[test]
+    fn guard_frees_own_cache_then_refuses_with_free_and_floor() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = layout(root.path());
+        let dir = shprd_git::build_cache::run_dir(&layout, "repo", "r1")
+            .join("task-SHP-1")
+            .join("cargo_target_dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.o"), vec![0u8; 4096]).unwrap();
+        // The disk never recovers: refused, with free space and the floor, and
+        // the idle task's folder was freed first.
+        let low: FreeSpace = Arc::new(|_| Some(GIB));
+        let err = guard(&low, &layout, "repo", Some("r1"), &[], 5).unwrap_err();
+        assert!(err.contains("1.0 GB") || err.contains("GB"), "{err}");
+        assert!(err.contains("floor is 5 GB"), "{err}");
+        assert!(err.contains("freed its own build cache"), "{err}");
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn guard_passes_when_freeing_brings_space_back_and_logs_it() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = layout(root.path());
+        let dir = shprd_git::build_cache::run_dir(&layout, "repo", "r1")
+            .join("task-SHP-1")
+            .join("cargo_target_dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.o"), vec![0u8; 4096]).unwrap();
+        let probe = dir.clone();
+        let read: FreeSpace = Arc::new(move |_| Some(if probe.exists() { GIB } else { 50 * GIB }));
+        let line = guard(&read, &layout, "repo", Some("r1"), &[], 5).unwrap();
+        assert!(line.unwrap().contains("build folder"));
+    }
+
+    #[test]
+    fn guard_keeps_busy_tasks_and_holds_nothing_above_the_floor_or_with_no_floor() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = layout(root.path());
+        let dir = shprd_git::build_cache::run_dir(&layout, "repo", "r1").join("task-SHP-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let seen = calls.clone();
+        let low: FreeSpace = Arc::new(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Some(GIB)
+        });
+        assert!(guard(&low, &layout, "repo", Some("r1"), &["SHP-1".into()], 5).is_err());
+        assert!(dir.exists());
+        let plenty: FreeSpace = Arc::new(|_| Some(100 * GIB));
+        assert_eq!(
+            guard(&plenty, &layout, "repo", Some("r1"), &[], 5),
+            Ok(None)
+        );
+        assert_eq!(guard(&low, &layout, "repo", Some("r1"), &[], 0), Ok(None));
+        let unreadable: FreeSpace = Arc::new(|_| None);
+        assert_eq!(guard(&unreadable, &layout, "repo", None, &[], 5), Ok(None));
+    }
+}

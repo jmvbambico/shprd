@@ -91,8 +91,12 @@ pub fn run_dir(layout: &Layout, repo_name: &str, run: &str) -> PathBuf {
 
 /// The folder one task's build output lives in: `<run>/task-<task>`.
 fn task_dir(layout: &Layout, repo_name: &str, run: &str, task: &str) -> PathBuf {
-    let plain: String = task
-        .chars()
+    run_dir(layout, repo_name, run).join(format!("task-{}", plain_task(task)))
+}
+
+/// `task` as a folder name.
+fn plain_task(task: &str) -> String {
+    task.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
                 c
@@ -100,8 +104,7 @@ fn task_dir(layout: &Layout, repo_name: &str, run: &str, task: &str) -> PathBuf 
                 '_'
             }
         })
-        .collect();
-    run_dir(layout, repo_name, run).join(format!("task-{plain}"))
+        .collect()
 }
 
 /// The environment a process of `task` in `worktree` is started with so its
@@ -127,14 +130,27 @@ pub fn env(
     let dir = task_dir(layout, repo_name, run, task);
     variables(setting, worktree)
         .into_iter()
-        .map(|var| {
+        .flat_map(|var| {
             let name = var.to_ascii_lowercase();
             let folder = dir.join(&name);
             seed(layout, repo_name, &name, &folder);
-            (var, Some(folder.display().to_string()))
+            let mut pairs = vec![(var.clone(), Some(folder.display().to_string()))];
+            // Incremental output is the bulk of a debug build and no other
+            // task can reuse it: a task's folder holds none, so each running
+            // task adds a bounded amount over the clone it started from.
+            if var == "CARGO_TARGET_DIR" {
+                pairs.push((
+                    NO_INCREMENTAL.0.to_string(),
+                    Some(NO_INCREMENTAL.1.to_string()),
+                ));
+            }
+            pairs
         })
         .collect()
 }
+
+/// The variable and value that turn cargo's incremental compilation off.
+const NO_INCREMENTAL: (&str, &str) = ("CARGO_INCREMENTAL", "0");
 
 /// The folder holding the seed build of variable folder `name`.
 pub fn seed_dir(layout: &Layout, repo_name: &str, name: &str) -> PathBuf {
@@ -182,11 +198,157 @@ fn publish_seed(layout: &Layout, repo_name: &str, name: &str, folder: &Path) {
     let staging = seed.with_extension("new");
     let _ = std::fs::remove_dir_all(&staging);
     if clone_dir(folder, &staging) {
+        // The clone is pruned, never the task's own folder: the seed keeps no
+        // incremental output and no stale artifact.
+        prune_build(&staging);
         let _ = std::fs::remove_dir_all(&seed);
         if std::fs::rename(&staging, &seed).is_err() {
             let _ = std::fs::remove_dir_all(&staging);
         }
     }
+}
+
+/// Deletes what a build folder keeps without a use: every `incremental` folder
+/// (cargo's per-session output, which only the task that made it reuses), and
+/// within each `deps` folder the artifacts an newer build of the same crate
+/// replaced (same name and extension, older modification time). Answers the
+/// bytes freed. Artifacts a later build needs are rebuilt, never wrong.
+pub fn prune_build(folder: &Path) -> u64 {
+    let mut freed = 0;
+    prune_walk(folder, 0, &mut freed);
+    freed
+}
+
+/// How deep below a build folder `incremental` and `deps` can sit
+/// (`<triple>/<profile>/deps`).
+const PRUNE_DEPTH: u32 = 3;
+
+fn prune_walk(dir: &Path, depth: u32, freed: &mut u64) {
+    if depth > PRUNE_DEPTH {
+        return;
+    }
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        match entry.file_name().to_string_lossy().as_ref() {
+            "incremental" => {
+                let bytes = crate::janitor::dir_size(&path);
+                if std::fs::remove_dir_all(&path).is_ok() {
+                    *freed += bytes;
+                }
+            }
+            "deps" => *freed += prune_stale_deps(&path),
+            _ => prune_walk(&path, depth + 1, freed),
+        }
+    }
+}
+
+/// Removes, in one `deps` folder, each file that a newer file of the same crate
+/// name (the part before the `-<hash>`) and extension replaced.
+fn prune_stale_deps(deps: &Path) -> u64 {
+    use std::collections::BTreeMap;
+    use std::time::SystemTime;
+
+    let mut newest: BTreeMap<(String, String), (SystemTime, PathBuf, u64)> = BTreeMap::new();
+    let mut stale: Vec<(PathBuf, u64)> = Vec::new();
+    for entry in std::fs::read_dir(deps).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let (Some((stem, _)), Some(ext)) = (
+            file.rsplit_once('.').and_then(|(s, _)| s.rsplit_once('-')),
+            path.extension().map(|e| e.to_string_lossy().into_owned()),
+        ) else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        let key = (stem.to_string(), ext);
+        match newest.get(&key) {
+            Some((time, ..)) if *time >= modified => stale.push((path, meta.len())),
+            Some((_, old, len)) => {
+                stale.push((old.clone(), *len));
+                newest.insert(key, (modified, path, meta.len()));
+            }
+            None => {
+                newest.insert(key, (modified, path, meta.len()));
+            }
+        }
+    }
+    stale
+        .into_iter()
+        .filter(|(path, _)| std::fs::remove_file(path).is_ok())
+        .map(|(_, len)| len)
+        .sum()
+}
+
+/// Prunes every seed build of `repo_name` ([`prune_build`]) and answers the
+/// bytes freed.
+pub fn trim_seed(layout: &Layout, repo_name: &str) -> u64 {
+    let root = layout.root.join(repo_name).join(SEED_DIR);
+    std::fs::read_dir(&root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| prune_build(&entry.path()))
+        .sum()
+}
+
+/// Frees the build cache of the open run `run` for disk space, in this order,
+/// stopping as soon as `enough` says so: the build folders of tasks not in
+/// `busy` (oldest first), then the seed's incremental output and stale
+/// artifacts. Answers what was freed as `(what, bytes)` lines for the log.
+pub fn free_for_space(
+    layout: &Layout,
+    repo_name: &str,
+    run: &str,
+    busy: &[String],
+    enough: &dyn Fn() -> bool,
+) -> Vec<(String, u64)> {
+    let mut freed = Vec::new();
+    let busy: Vec<String> = busy.iter().map(|task| plain_task(task)).collect();
+    let mut dirs: Vec<(std::time::SystemTime, PathBuf)> =
+        std::fs::read_dir(run_dir(layout, repo_name, run))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                !busy.iter().any(|task| name == format!("task-{task}"))
+            })
+            .map(|entry| {
+                let time = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                (time, entry.path())
+            })
+            .collect();
+    dirs.sort();
+    for (_, dir) in dirs {
+        if enough() {
+            return freed;
+        }
+        if let Ok(bytes) = remove_dir(layout, &dir) {
+            freed.push((format!("build folder {}", dir.display()), bytes));
+        }
+    }
+    if !enough() {
+        let bytes = trim_seed(layout, repo_name);
+        freed.push((
+            "the seed's incremental output and stale artifacts".to_string(),
+            bytes,
+        ));
+    }
+    freed
 }
 
 /// Deletes the build folder of the task whose worktree was at `worktree`
@@ -334,6 +496,7 @@ mod tests {
                     "CARGO_TARGET_DIR".to_string(),
                     Some(base.join("cargo_target_dir").display().to_string())
                 ),
+                ("CARGO_INCREMENTAL".to_string(), Some("0".to_string())),
             ]
         );
         assert!(env("off", wt.path(), &layout, "repo", "r1", "SHP-1").is_empty());
@@ -430,5 +593,80 @@ mod tests {
         assert_eq!(remove_run(&layout, "repo", "r1").expect("again"), 0);
         assert_eq!(remove_run(&layout, "repo", "../x").expect("refused"), 0);
         assert_eq!(runs(&layout, "repo").len(), 1);
+    }
+
+    fn touch(path: &Path, bytes: usize, age_secs: u64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, vec![1u8; bytes]).unwrap();
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+
+    #[test]
+    fn prune_build_drops_incremental_and_stale_artifacts_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let debug = dir.path().join("debug");
+        touch(&debug.join("incremental/s/q.bin"), 1000, 0);
+        touch(&debug.join("deps/libfoo-aaa.rlib"), 500, 100);
+        touch(&debug.join("deps/libfoo-bbb.rlib"), 500, 0);
+        touch(&debug.join("deps/libfoo-bbb.rmeta"), 10, 0);
+        touch(&debug.join("deps/libbar-ccc.rlib"), 300, 50);
+        let freed = prune_build(dir.path());
+        assert_eq!(freed, 1500);
+        assert!(!debug.join("incremental").exists());
+        assert!(!debug.join("deps/libfoo-aaa.rlib").exists());
+        assert!(debug.join("deps/libfoo-bbb.rlib").exists());
+        assert!(debug.join("deps/libfoo-bbb.rmeta").exists());
+        assert!(debug.join("deps/libbar-ccc.rlib").exists());
+    }
+
+    /// A landed task's build is published to the seed without incremental output.
+    #[test]
+    fn the_seed_a_landed_task_leaves_has_no_incremental_output() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = layout(root.path());
+        let wt = root.path().join("repo").join("r1").join("SHP-1");
+        let built = task_dir(&layout, "repo", "r1", "SHP-1").join("cargo_target_dir");
+        touch(&built.join("debug/incremental/x"), 4096, 0);
+        touch(&built.join("debug/deps/libd-aaa.rlib"), 4096, 0);
+        remove_for_worktree(&layout, &wt).unwrap();
+        let seed = seed_dir(&layout, "repo", "cargo_target_dir");
+        if cfg!(target_os = "macos") {
+            assert!(seed.join("debug/deps/libd-aaa.rlib").exists());
+        }
+        assert!(!seed.join("debug/incremental").exists());
+    }
+
+    #[test]
+    fn free_for_space_takes_idle_tasks_then_the_seed_and_stops_when_enough() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = layout(root.path());
+        for task in ["SHP-1", "SHP-2", "SHP-3"] {
+            let dir = task_dir(&layout, "repo", "r1", task).join("cargo_target_dir");
+            touch(&dir.join("a.o"), 2048, 0);
+        }
+        let seed = seed_dir(&layout, "repo", "cargo_target_dir");
+        touch(&seed.join("debug/incremental/x"), 4096, 0);
+        let busy = vec!["SHP-2".to_string()];
+        // Enough after the first removal: one idle folder goes, the rest stay.
+        let gone = std::cell::Cell::new(0);
+        let freed = free_for_space(&layout, "repo", "r1", &busy, &|| {
+            gone.set(gone.get() + 1);
+            gone.get() > 1
+        });
+        assert_eq!(freed.len(), 1);
+        assert!(task_dir(&layout, "repo", "r1", "SHP-2").exists());
+        assert!(seed.join("debug/incremental/x").exists());
+        // Never enough: every idle folder goes, then the seed is trimmed.
+        let freed = free_for_space(&layout, "repo", "r1", &busy, &|| false);
+        assert!(task_dir(&layout, "repo", "r1", "SHP-2").exists());
+        assert_eq!(freed.len(), 2);
+        assert!(!seed.join("debug/incremental").exists());
+        assert_eq!(freed.last().map(|f| f.1), Some(4096));
     }
 }
