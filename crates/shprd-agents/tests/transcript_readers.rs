@@ -1594,3 +1594,62 @@ fn antigravity_shprds_own_news_is_not_the_persons_bubble() {
     let last = page.messages.last().unwrap();
     assert_eq!(last.role, Role::News, "{last:?}");
 }
+
+/// SHP-23: the answer a person gave in the terminal is read back for the
+/// question it answers, and only for the latest call of that question.
+#[test]
+fn claude_reads_the_answer_given_in_the_terminal() {
+    let call = |id: &str, question: &str| {
+        serde_json::json!({"type": "assistant", "timestamp": "2099-01-01T00:00:00Z",
+            "message": {"role": "assistant", "content": [{
+            "type": "tool_use", "id": id, "name": "AskUserQuestion",
+            "input": {"questions": [{"header": "H", "question": question,
+                "multiSelect": false, "options": [{"label": "x", "description": ""}]}]}}]}})
+    };
+    let result = |id: &str, text: &str, error: bool| {
+        serde_json::json!({"type": "user", "message": {"role": "user", "content": [{
+            "type": "tool_result", "tool_use_id": id, "is_error": error, "content": text}]}})
+    };
+    let answered = result(
+        "t1",
+        "User has answered your questions: \"Which?\"=\"the second\". You can now continue.",
+        false,
+    );
+    let lines = |parts: &[&serde_json::Value]| {
+        parts
+            .iter()
+            .map(|part| part.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes()
+    };
+    // 2099-01-01T00:00:00Z
+    let at: u64 = 4_070_908_800_000;
+    let read = |bytes: &[u8], question: &str| {
+        shprd_agents::transcript::claude_answered_question(bytes, question, at)
+    };
+    let bytes = lines(&[&call("t1", "Which?"), &answered]);
+    assert_eq!(read(&bytes, "Which?").as_deref(), Some("the second"));
+    assert_eq!(read(&bytes, "Another?"), None);
+    // The same question asked again and not yet answered is not closed by the
+    // older answer.
+    let again = lines(&[&call("t1", "Which?"), &answered, &call("t2", "Which?")]);
+    assert_eq!(read(&again, "Which?"), None);
+    // A declined dialog is no answer.
+    let declined = lines(&[&call("t1", "Which?"), &result("t1", "declined", true)]);
+    assert_eq!(read(&declined, "Which?"), None);
+    // A card raised long after the dialog (no tool_use of its own) is not
+    // closed by that older answer.
+    let late = shprd_agents::transcript::claude_answered_question(&bytes, "Which?", at + 3_600_000);
+    assert_eq!(late, None);
+    // An answer holding `", "` is kept whole.
+    let commas = lines(&[
+        &call("t1", "Which?"),
+        &result(
+            "t1",
+            "User has answered your questions: \"Which?\"=\"use \"a\", \"b\"\". You can now continue.",
+            false,
+        ),
+    ]);
+    assert_eq!(read(&commas, "Which?").as_deref(), Some("use \"a\", \"b\""));
+}

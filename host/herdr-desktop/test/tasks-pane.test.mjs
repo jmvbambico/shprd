@@ -16,6 +16,7 @@ import Chat from "../mods/shprd-chat/main.js";
 import { empty as emptyChat } from "../mods/lib/chat.js";
 import { RepoCache } from "../mods/lib/client.js";
 import { paneState } from "../mods/lib/board.js";
+import { tasksMenu } from "../mods/lib/menu.js";
 
 // The window's space list is shared module state: leave it empty for the next file.
 afterEach(() => herdr.setSpaces([]));
@@ -34,7 +35,8 @@ function pane() {
   return view;
 }
 
-const board = (...ids) => ({ seq: 1, tasks: ids.map((id) => ({ id, status: "queued", derived: { status: "to_do" } })) });
+const RUN = { id: "r1", repo: "/work/shop", base_branch: "main", integration_branch: "integration/r1" };
+const board = (...ids) => ({ seq: 1, run: RUN, finished: false, tasks: ids.map((id) => ({ id, status: "queued", derived: { status: "to_do" } })) });
 
 test("the pane's body: cached list, loading only where tasks exist, empty at once, neutral while unknown", () => {
   assert.equal(paneState({ cached: true, count: 0 }), "list", "a cached board is shown whatever the count says");
@@ -113,6 +115,50 @@ test("a pressed verb shows at once in the pane, a second press is ignored, and i
   answer({});
   await first;
   assert.equal(view.actionError, null);
+});
+
+test("Pause sends run.pause, a paused board says Paused and Resume sends run.resume", async () => {
+  herdr.SHARED.clear();
+  herdr.setSpaces([{ folder: "/work/shop", active: true }]);
+  const view = pane();
+  const calls = [];
+  view.client = { folder: "/work/shop", action: async (body) => void calls.push(body) };
+  view.refresh = async () => {};
+  view.cache.set("/work/shop", board("T1"));
+  view.sync();
+  await view.togglePause();
+  assert.deepEqual(calls, [{ kind: "run.pause" }]);
+  view.cache.set("/work/shop", { ...board("T1"), paused: true });
+  view.sync();
+  Object.assign(view, {
+    shut: new Set(),
+    filter: "all",
+    doneOpen: false,
+    olderOpen: false,
+    allDone: false,
+    groupBy: "you",
+    chips: [],
+    view: "tasks",
+    clearing: null,
+    adding: false,
+    searching: false,
+    query: inputState({ placeholder: "Filter tasks" }),
+    handle: {},
+  });
+  record(true);
+  try {
+    const nodes = walk(view.render());
+    assert.ok(nodes.some((n) => n.idv === "tasks-pause"), "the head draws the Pause/Resume button");
+    const text = JSON.stringify(nodes);
+    assert.match(text, /Paused/);
+    assert.match(text, /Resume/);
+  } finally {
+    record(false);
+  }
+  await view.togglePause();
+  assert.deepEqual(calls[1], { kind: "run.resume" });
+  assert.equal(view.actionError, null);
+  herdr.SHARED.clear();
 });
 
 test("a refused verb rolls the row back and says why in one line", async () => {
@@ -240,4 +286,67 @@ test("a run-wide row's click asks the shown space's coordinator chat for the row
   const want = herdr.shared("shprd.chat.focus");
   assert.equal(want.space, "coordinator");
   assert.equal(want.key, "self-update", "the row's key, not `NEED:self-update`");
+});
+
+test("End run names the tasks it leaves and sends run.end with them on the person's confirm; Close run sends run.close", async () => {
+  herdr.SHARED.clear();
+  herdr.setSpaces([{ folder: "/work/shop", active: true }]);
+  const view = pane();
+  const calls = [];
+  view.client = { folder: "/work/shop", action: async (body) => void calls.push(body) };
+  view.refresh = async () => {};
+  view.cache.set("/work/shop", {
+    ...board("T1"),
+    run_end: { can_close: false, leaves: [{ task: "T1", status: "working", branch: "shprd/r1/T1" }] },
+  });
+  view.sync();
+  Object.assign(view, {
+    shut: new Set(),
+    filter: "all",
+    doneOpen: false,
+    olderOpen: false,
+    allDone: false,
+    groupBy: "you",
+    chips: [],
+    view: "tasks",
+    clearing: null,
+    adding: false,
+    searching: false,
+    query: inputState({ placeholder: "Filter tasks" }),
+    handle: {},
+  });
+  record(true);
+  try {
+    let nodes = walk(view.render());
+    assert.ok(!nodes.some((n) => n.idv === "tasks-close-run"), "Close run is not");
+    assert.deepEqual(tasksMenu({ menu: "group", items: [], group: false, end: true }).map((r) => r.label ?? r.heading), ["Run", "End run…"], "End run is in the ⋯ menu");
+    herdr.setShared("tasks.choice", { menu: "run", key: "end", at: Date.now() });
+    view.takeChoice();
+    nodes = walk(view.render());
+    assert.match(JSON.stringify(nodes), /T1, working/, "the confirm names what it leaves");
+    assert.deepEqual(calls, [], "nothing is sent before the confirm");
+  } finally {
+    record(false);
+  }
+  await view.submitEndRun();
+  assert.deepEqual(calls, [{ kind: "run.end", tasks: ["T1"] }]);
+  assert.equal(view.endingRun, null);
+
+  view.cache.set("/work/shop", {
+    ...board("T1"),
+    run_end: { can_close: true, close_note: "every task landed straight into main", leaves: [] },
+  });
+  view.sync();
+  record(true);
+  try {
+    const nodes = walk(view.render());
+    assert.ok(nodes.some((n) => n.idv === "tasks-close-run"), "Close run is offered once everything landed");
+    assert.ok(!nodes.some((n) => n.idv === "tasks-end-run"));
+  } finally {
+    record(false);
+  }
+  view.beginEndRun("close");
+  await view.submitEndRun();
+  assert.deepEqual(calls[1], { kind: "run.close" });
+  herdr.SHARED.clear();
 });

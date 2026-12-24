@@ -28,7 +28,7 @@
 //! pane (a kickoff when the brief went in its argv, the brief itself otherwise).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use thiserror::Error;
@@ -242,10 +242,18 @@ pub fn catalog(
     spec: &HarnessSpec,
     data: &DataDir,
     path_env: &str,
+    home: Option<&Path>,
     timeout: Duration,
 ) -> Option<Catalog> {
     match spec.models.catalog_source() {
-        CatalogSource::Static => models::static_catalog(spec, data).ok().flatten(),
+        CatalogSource::Static => models::discovered_catalog(
+            spec,
+            data,
+            path_env,
+            home.map(crate::discover::cache_dir).as_deref(),
+        )
+        .ok()
+        .flatten(),
         CatalogSource::Command => models::load_catalog(spec, path_env, timeout).ok().flatten(),
         CatalogSource::None => None,
     }

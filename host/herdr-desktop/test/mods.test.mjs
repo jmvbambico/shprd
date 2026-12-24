@@ -80,6 +80,7 @@ import {
   newTask,
   progressOf,
   actionBody,
+  extraActions,
   rowActions,
   runLabel,
   runShort,
@@ -104,6 +105,7 @@ import {
   hasArtifacts,
   mustLeavePr,
   reportLine,
+  coordinatorLine,
   terminalChild,
   terminalReachable,
   threadAgent,
@@ -858,10 +860,10 @@ test("a row's button follows the word the row shows, for every status and word (
 });
 
 test("a row offers the one verb the engine has for its state", () => {
-  // T2 is passed, so its act opens the Accept card rather than posting a verb.
+  // T2 is passed, so its act opens the review card rather than posting a verb.
   // It needs the person too, so it can also be dropped from its row.
   assert.deepEqual(rowActions(boardTask("T2")), [
-    { id: "review", label: "Accept", action: null },
+    { id: "review", label: "Review", action: null },
     { id: "drop", label: "Drop", action: null },
   ]);
   // T3 failed its review: the send-back is a spawn, which is what a retry is.
@@ -880,11 +882,12 @@ test("a row offers the one verb the engine has for its state", () => {
   assert.deepEqual(rowActions(null), []);
 });
 
-test("a ready task waiting on the person's approval reads Accept, other ready rows Review", () => {
+test("no ready row ever reads Accept: a reviewed task lands by itself", () => {
   const ready = { id: "T9", status: "passed", derived: { status: "ready" } };
   assert.equal(rowActions(ready)[0].label, "Review");
-  assert.equal(rowActions({ ...ready, derived: { status: "ready", for_you: true } })[0].label, "Accept");
-  assert.equal(rowActions({ ...ready, awaits_accept: true })[0].label, "Accept");
+  assert.equal(rowActions({ ...ready, derived: { status: "ready", for_you: true } })[0].label, "Review");
+  assert.equal(rowActions({ ...ready, awaits_accept: true })[0].label, "Review");
+  assert.equal(rowActions({ ...ready, row_action: "accept" })[0].label, "Review");
 });
 
 test("a task that may start is the one the rules would accept a start for", () => {
@@ -936,7 +939,7 @@ test("the card shows the task the panel picked", () => {
   assert.equal(acceptHead({ ...boardTask("T2"), status: "failed" }).tone, "amber");
   assert.equal(acceptHead(boardTask("T5")).tone, "sky", "working is sky blue in the one table");
   assert.equal(acceptHead(boardTask("T1")).tone, "green", "a done task is green in the one table");
-  assert.match(head.question, /^Accept T2\?$/);
+  assert.match(head.question, /^Review T2$/);
 });
 
 test("a long summary keeps its first sentence and folds the rest away", () => {
@@ -1055,6 +1058,18 @@ test("the head's Review is the Ready row's Review, and its status line is the ag
   assert.equal(reportLine({}), null);
 });
 
+test("the head shows the worker's question to the coordinator and its answer", () => {
+  assert.equal(
+    coordinatorLine({ coordinator_ask: { id: "q", question: "Keep two arguments?", answer: "Keep two arguments" } }),
+    "Coordinator answered: Keep two arguments (asked: Keep two arguments?)",
+  );
+  assert.equal(
+    coordinatorLine({ coordinator_ask: { id: "q", question: "Keep two arguments?" } }),
+    "Asked the coordinator: Keep two arguments?",
+  );
+  assert.equal(coordinatorLine({}), null);
+});
+
 test("the changed files are the biggest first, and a binary file says so", () => {
   const { rows, rest } = changeRows(CHANGES);
   assert.deepEqual(
@@ -1146,52 +1161,32 @@ test("the review line names the reviewer and whether it was independent", () => 
   assert.deepEqual(reviewLine(none), { line: WORDS.noReview, degraded: false });
 });
 
-test("a failed task a person accepted offers Accept", () => {
+test("no merge policy, flag or earlier acceptance makes the card offer Accept", () => {
   const failed = { ...boardTask("T2"), status: "failed", derived: { status: "needs_you" } };
-  assert.equal(verbs(failed, "ask").accept, false);
   const accepted = { ...failed, derived: { status: "ready" }, accepted_failure: true };
-  assert.equal(verbs(accepted, "ask").accept, true);
-  assert.equal(verbs(accepted, "checks").accept, false);
-});
-
-test("a task the engine waits on the person for offers Accept under any merge policy", () => {
   const ready = { ...boardTask("T2"), status: "passed", derived: { status: "ready", for_you: true } };
-  assert.equal(verbs(ready, "checks").accept, false, "it lands by itself");
-  assert.equal(verbs({ ...ready, awaits_accept: true }, "checks").accept, true);
-  assert.equal(verbs({ ...ready, awaits_accept: true }, "auto").accept, true);
+  for (const policy of ["ask", "checks", "auto", null]) {
+    for (const task of [failed, accepted, ready, { ...ready, awaits_accept: true }, boardTask("T2")]) {
+      assert.equal(verbs(task, policy).accept, false, String(policy));
+      assert.equal(verbs(task, policy, { protected: ["AGENTS.md"] }).accept, false, String(policy));
+    }
+  }
 });
 
-test("Accept is offered disabled, with the reason, where landing would refuse", () => {
+test("the card says why a reviewed task will not land yet", () => {
   const why = "T2 was handed in but no review was requested";
-  const blocked = { ...boardTask("T2"), accept_blocked: why };
-  const offered = verbs(blocked, "ask");
-  assert.equal(offered.accept, true, "the button is still on the card");
-  assert.equal(offered.acceptBlocked, why);
-  assert.match(offered.note, /Can't accept yet: T2 was handed in/);
-  assert.equal(verbs(boardTask("T2"), "ask").acceptBlocked, null);
+  const offered = verbs({ ...boardTask("T2"), accept_blocked: why }, null);
+  assert.equal(offered.accept, false);
+  assert.match(offered.note, /It will not land yet: T2 was handed in/);
+  assert.equal(verbs(boardTask("T2"), null).note, null);
 });
 
-test("the card offers Accept only where a merge policy asks", () => {
+test("the card offers a send-back and Drop, never Accept", () => {
   const ready = boardTask("T2");
-  assert.equal(verbs(ready, "ask").accept, true);
-  for (const policy of ["checks", "auto"]) {
-    const offered = verbs(ready, policy);
-    assert.equal(offered.accept, false, policy);
-    assert.match(offered.note, new RegExp(`tasks\.merge is ${policy}`));
-  }
-  // A service that could not say leaves the decision to the engine.
-  assert.equal(verbs(ready, null).accept, true);
-  // A task flagged for a protected path waits for the person under any policy.
-  for (const policy of ["checks", "auto"]) {
-    const flagged = verbs(ready, policy, { protected: ["AGENTS.md"] });
-    assert.equal(flagged.accept, true, policy);
-    assert.equal(flagged.note, null, policy);
-  }
   // A hand-in nobody reviewed yet is not a decision for the person: the card
   // offers no Accept until a review has passed it.
   const reported = { id: "T9", status: "reported", derived: { status: "working" }, attempts: [] };
   assert.equal(verbs(reported, "ask").accept, false);
-  assert.equal(verbs(boardTask("T2"), "ask").accept, true);
   // A failed task is sent back, never accepted.
   const failed = verbs(boardTask("T3"), "ask");
   assert.deepEqual({ accept: failed.accept, sendBack: failed.sendBack, drop: failed.drop }, {
@@ -1879,12 +1874,30 @@ test("the integration pull request is the one card For you adds once every task 
   assert.equal(integrationUrl(withUrl), "https://github.com/o/r/pull/9", "a click opens the pull request");
   assert.equal(row.derived.reason, "3 tasks landed", "no head known: no commit shown");
   const checked = integrationRow({ ...state, integration_pr: { ...state.integration_pr, head: "0123456789abcdef" } });
-  assert.equal(checked.derived.reason, "3 tasks landed, checked at 0123456", "the card shows the head it was checked at");
+  assert.equal(checked.derived.reason, "3 tasks landed · checked at 0123456", "the card shows the head it was checked at");
   assert.equal(boardCounts(state).needs, 1);
   const you = listView(state, {}).groups.find((g) => g.key === "you");
   assert.equal(you.tasks[0].id, "PR");
   assert.deepEqual(boardRowActions(row), [], "it opens no task and offers no verb");
   assert.equal(integrationRow({ ...state, integration_pr: undefined }), null);
+  // The summary: tasks landed, reviews, overrides and the checks verdict; Approve & merge is
+  // pressed at the checked head, and offered only when there is one.
+  const summed = integrationRow({
+    ...state,
+    integration_pr: {
+      ...state.integration_pr,
+      head: "0123456789abcdef",
+      summary: { tasks: ["T1", "T2", "T3"], reviewed: 2, overrides: 1, checks_passed: true },
+    },
+  });
+  assert.equal(summed.derived.reason, "3 tasks landed · 2 of 3 reviewed · 1 override · checks passed at 0123456");
+  assert.equal(summed.approve_head, "0123456789abcdef");
+  assert.equal(row.approve_head, "", "no checked head: no Approve & merge");
+});
+
+test("Approve & merge carries the user key", async () => {
+  const { needsUserKey } = await import("../mods/lib/userkey.js");
+  assert.ok(needsUserKey("run.approve_pr"));
 });
 
 // SHP-124: Accept and Override over the token carry the user key the service writes to
@@ -2159,7 +2172,7 @@ test("the row's Accept opens the popup, which presses it there, and the row post
   assert.equal(herdr.OVERLAYS.at(-1).props.press, undefined);
 });
 
-test("a task that spent its review rounds offers Accept anyway, Reopen and Drop on its row (SHP-50)", () => {
+test("a task that spent its review rounds offers no Accept anyway on its row: the coordinator settles it (SHP-25)", () => {
   const spent = {
     id: "S",
     status: "failed",
@@ -2167,13 +2180,47 @@ test("a task that spent its review rounds offers Accept anyway, Reopen and Drop 
     spent_findings: ["major: shprd test finding"],
     derived: { status: "needs_you", need: "asks" },
   };
-  assert.deepEqual(rowActions(spent), [
-    { id: "accept_anyway", label: "Accept anyway", action: "task.accept" },
-    { id: "reopen", label: "Reopen", action: "task.retry" },
-    { id: "drop", label: "Drop", action: null },
-  ]);
-  // The one press is the Accept: its body names the task and nothing else.
-  assert.deepEqual(actionBody(rowActions(spent)[0], spent), { kind: "task.accept", task: "S" });
-  const plain = { ...spent, accept_anyway: false };
-  assert.ok(!rowActions(plain).some((act) => act.id === "accept_anyway"));
+  assert.ok(!rowActions(spent).some((act) => act.id === "accept_anyway" || act.action === "task.accept"));
+  assert.ok(!rowActions(spent).some((act) => /accept/i.test(act.label)));
+});
+
+test("a coordinator proposal on a task in any state is Confirm and Decline on its row (SHP-30's card, SHP-37)", () => {
+  const proposal = {
+    id: "propose-drop-1",
+    task: "Q",
+    kind: "question",
+    text: "Q: run `drop`?\nreason: stuck",
+    options: ["confirm drop", "leave it"],
+  };
+  const state = { asks: [proposal] };
+  for (const [status, word] of [
+    ["queued", "to_do"],
+    ["queued", "queued"],
+    ["queued", "scheduled"],
+    ["queued", "needs_you"],
+    ["working", "working"],
+    ["failed", "needs_you"],
+    ["passed", "ready"],
+  ]) {
+    const task = { id: "Q", status, derived: { status: word, for_you: true } };
+    const acts = rowActions(task, state);
+    assert.deepEqual(
+      acts.map((act) => act.label),
+      ["Confirm", "Decline"],
+      `${status}/${word}`,
+    );
+    assert.deepEqual(
+      acts.map((act) => [act.kind, ...[act.ask, act.answer]]),
+      [
+        ["answer", "propose-drop-1", "confirm drop"],
+        ["answer", "propose-drop-1", "leave it"],
+      ],
+    );
+    // Nothing else is offered beside the decision.
+    assert.deepEqual(extraActions({ ...task, status: "reported" }, state), []);
+  }
+  // Another task's proposal, or an ask that is no proposal, leaves the row as it was.
+  const queued = { id: "Q", status: "queued", derived: { status: "to_do" } };
+  assert.deepEqual(rowActions(queued, { asks: [{ ...proposal, task: "Z" }] }).map((act) => act.id), ["start"]);
+  assert.deepEqual(rowActions(queued, { asks: [{ ...proposal, id: "q-1" }] }).map((act) => act.id), ["start"]);
 });

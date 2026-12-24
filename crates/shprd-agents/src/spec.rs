@@ -358,6 +358,10 @@ pub struct ModelsSpec {
     /// person cannot read at that moment.
     #[serde(default)]
     pub static_list: Option<String>,
+    /// Read the model ids from the installed program itself, with the static
+    /// list kept as the fallback and as the source of names and levels.
+    #[serde(default)]
+    pub discover: Option<ModelDiscovery>,
     /// Whether a model name must also name its provider, as `pi` requires.
     #[serde(default)]
     pub provider_qualified: bool,
@@ -422,6 +426,14 @@ pub enum CatalogSource {
     Static,
     /// The program has no catalog.
     None,
+}
+
+/// Where a program's installed files name the models it accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelDiscovery {
+    /// The strings in the program's own executable (Claude Code).
+    BinaryStrings,
 }
 
 /// How a program's model list command prints its models.

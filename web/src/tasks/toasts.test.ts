@@ -4,7 +4,7 @@
 import { describe, expect, it } from "vitest";
 
 import { attemptWithReport, snapshot, task } from "./fixtures";
-import { KEEP_MS, SHOWN, clip, dismiss, fromSnapshot, mergeNews, newsItems, passItem, visible, timeoutOf } from "./toasts";
+import { KEEP_MS, SHOWN, addedNews, clip, dismiss, fromSnapshot, mergeNews, newsItems, passItem, visible, timeoutOf } from "./toasts";
 
 const failedAttempt = (() => {
   const a = attemptWithReport();
@@ -104,5 +104,17 @@ describe("who a need toast is for", () => {
     ]);
     expect(newsItems([{ seq: 1, at_ms: 1, kind: "escalated", task: "T9" }], state)).toEqual([]);
     expect(newsItems([{ seq: 2, at_ms: 1, kind: "escalated" }], state)).toEqual([]);
+  });
+});
+
+describe("addedNews", () => {
+  it("says whether the task started or is waiting, in the coordinator's words", () => {
+    expect(addedNews("ABC-3", "Fix the parser", true)).toMatchObject({
+      id: "added:ABC-3",
+      title: "ABC-3 · Added and started",
+      body: "Fix the parser",
+      task: "ABC-3",
+    });
+    expect(addedNews("ABC-4", "Later", false).title).toBe("ABC-4 · Added, waiting for Start");
   });
 });

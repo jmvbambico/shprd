@@ -230,6 +230,130 @@ pub fn claude_pending_question(bytes: &[u8]) -> Option<PendingQuestion> {
     pending
 }
 
+/// The answer a Claude Code record holds for the `AskUserQuestion` call whose
+/// first question reads `question`, when the person answered it in the
+/// terminal and the agent carried on.
+///
+/// Only the latest call asking that question counts, so an older identical
+/// question that was answered does not close a newer one still waiting. A
+/// declined dialog (a `tool_result` flagged as an error) is no answer. The
+/// answer is the person's choice or words for that question, taken out of the
+/// tool's `User has answered your questions: "Q"="A"` result; a result in
+/// another shape is returned whole. Lines that do not parse are skipped.
+pub fn claude_answered_question(bytes: &[u8], question: &str, raised_at_ms: u64) -> Option<String> {
+    // Cheap pre-check on the raw text: a card no dialog in the record asks
+    // (one the server or `shprd ask raise` made) costs no JSON parsing.
+    let needle = serde_json::to_string(question.trim()).ok()?;
+    let needle = needle.trim_matches('"').as_bytes().to_vec();
+    if !bytes
+        .windows(needle.len().max(1))
+        .any(|window| window == needle.as_slice())
+    {
+        return None;
+    }
+    let mut call: Option<String> = None;
+    let mut answer: Option<String> = None;
+    for raw in bytes.split(|byte| *byte == b'\n') {
+        let Ok(value) = serde_json::from_slice::<Value>(raw) else {
+            continue;
+        };
+        if value.get("isSidechain") == Some(&Value::Bool(true)) {
+            continue;
+        }
+        let Some(blocks) = value
+            .get("message")
+            .and_then(|message| message.get("content"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        match value.get("type").and_then(Value::as_str) {
+            Some("assistant") => {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) != Some("tool_use")
+                        || block.get("name").and_then(Value::as_str) != Some("AskUserQuestion")
+                    {
+                        continue;
+                    }
+                    let asks_it = question_of(block).is_some_and(|ask| {
+                        ask.questions
+                            .first()
+                            .is_some_and(|first| first.question == question.trim())
+                    });
+                    if asks_it {
+                        // A dialog is the card's own only when it was asked
+                        // about when the card was raised; an older, already
+                        // answered dialog of the same words is not.
+                        let near = value
+                            .get("timestamp")
+                            .and_then(Value::as_str)
+                            .and_then(iso_ms)
+                            .is_none_or(|at| {
+                                at.abs_diff(raised_at_ms as i64) <= ASK_RAISE_WINDOW_MS
+                            });
+                        call = near
+                            .then(|| block.get("id").and_then(Value::as_str).map(str::to_owned))
+                            .flatten();
+                        answer = None;
+                    }
+                }
+            }
+            Some("user") => {
+                let Some(id) = call.as_deref() else {
+                    continue;
+                };
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) != Some("tool_result")
+                        || block.get("tool_use_id").and_then(Value::as_str) != Some(id)
+                        || block.get("is_error") == Some(&Value::Bool(true))
+                    {
+                        continue;
+                    }
+                    answer = answer_text(block.get("content"), question);
+                }
+            }
+            _ => {}
+        }
+    }
+    answer
+}
+
+/// How far apart, in ms, a dialog and the card raised for it may be.
+const ASK_RAISE_WINDOW_MS: u64 = 120_000;
+
+/// The words of a question tool's result: the answer to `question` when the
+/// result names it, else the whole text.
+fn answer_text(content: Option<&Value>, question: &str) -> Option<String> {
+    let text = match content? {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    let marker = format!("\"{}\"=\"", question.trim());
+    let picked = match text.find(&marker) {
+        Some(at) => {
+            let rest = &text[at + marker.len()..];
+            // The next question's entry starts `", "Q"="`; an answer's own
+            // `", "` is not that.
+            let end = match rest.find("\"=\"") {
+                Some(next) => rest[..next].rfind("\", \"").unwrap_or(next),
+                None => rest
+                    .find("\". You can")
+                    .or_else(|| rest.rfind('"'))
+                    .unwrap_or(rest.len()),
+            };
+            rest[..end].to_owned()
+        }
+        None => text,
+    };
+    let picked = picked.trim().to_owned();
+    (!picked.is_empty()).then_some(picked)
+}
+
 /// An option's preview as written (its line breaks and indentation matter), or
 /// empty when it has none.
 fn preview_of(option: &Value) -> String {

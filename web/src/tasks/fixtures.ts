@@ -97,6 +97,7 @@ export function snapshot(tasks: TaskDto[], extra: Partial<SnapshotDto> = {}): Sn
     needs: [],
     asks: [],
     finished: false,
+    paused: false,
     spaces: [],
     live_agents: [],
     role_titles: {},
@@ -118,6 +119,7 @@ export function board(state: SnapshotDto | null, extra: Partial<Board> = {}): Bo
     toasts: [],
     dismissed: new Set(),
     dismissToast: () => undefined,
+    tell: () => undefined,
     ...extra,
   };
 }
@@ -132,5 +134,17 @@ export function ask(task_: string, id: string, extra: Partial<AskDto> = {}): Ask
     options: [],
     created_at_ms: 1000,
     ...extra,
+  };
+}
+
+/** An open coordinator proposal (`shprd agent propose drop`) on `taskId`: SHP-30's card. */
+export function proposeDrop(taskId: string, id = "propose-drop-1"): AskDto {
+  return {
+    id,
+    task: taskId,
+    kind: "question",
+    text: `${taskId}: run \`drop\`?\nreason: stuck`,
+    options: ["confirm drop", "leave it"],
+    created_at_ms: 1,
   };
 }

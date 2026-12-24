@@ -33,11 +33,17 @@ impl Forge for Scripted {
             head: head.into(),
         }))
     }
-    fn create(&self, _: &str, _: &str, _: &str, _: &Path) -> Result<Pr, ForgeError> {
-        panic!("the gate never opens a pull request")
+    // The run's own pull request is opened by the engine's integration pass,
+    // not by the release gate this file tests; both stay quiet here.
+    fn create(&self, _: &str, head: &str, _: &str, _: &Path) -> Result<Pr, ForgeError> {
+        Ok(Pr {
+            number: 9,
+            url: "https://forge/pr/9".into(),
+            head: head.into(),
+        })
     }
     fn edit_body(&self, _: u64, _: &Path) -> Result<(), ForgeError> {
-        panic!("the gate never edits a pull request")
+        Ok(())
     }
     fn status(&self, _: u64) -> Result<PrStatus, ForgeError> {
         Ok(PrStatus {

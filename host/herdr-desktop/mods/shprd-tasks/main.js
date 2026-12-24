@@ -24,7 +24,7 @@
 
 import { View, div } from "gpui-kit";
 import { Input, InputState, h_flex, v_flex } from "gpui-base";
-import { nextCommand, openOverlay, run, setShared, shared, spaces, theme } from "herdr";
+import { exec, nextCommand, openOverlay, run, setShared, shared, spaces, theme } from "herdr";
 
 import { RepoCache, activeFolder, attach, ensureClient, heldLine, normalizeFolder, downNotice, onNoService, onReadError, markSwitched, press, readBoard, reason, shownSpace, singleFlight } from "./lib/client.js";
 import { errorLine, startReview } from "./lib/optimistic.js";
@@ -45,9 +45,13 @@ import {
   taskIds,
   forYou,
   integrationUrl,
+  APPROVE_NOTE,
+  RUN_WORDS,
+  runStrip,
 } from "./lib/board.js";
 import { MENU, menuHeight, tasksMenu } from "./lib/menu.js";
 import { needsUserKey } from "./lib/userkey.js";
+import { FIRST_RUN_WORDS, ghSignedIn, hasNoCommit, makeFirstCommit, openGhLogin } from "./lib/firstrun.js";
 import { badge, card, cardHeader, countBadge, keycap, note, activeTaskId, openAccept, openCoordinatorChat, openTaskChat, openThread, segmented, statusGlyph } from "./lib/panel.js";
 import { followPick, graphRows, herdrSpaceOf, scopeToSpace, spacesOf } from "./lib/tree.js";
 import { H, RADIUS, TEXT, ref, SPACE, tone } from "./lib/tokens.js";
@@ -59,6 +63,8 @@ const CLEAR_REASON = "Old tasks from an earlier session";
 
 /** How often the per-repository task counts are read again, ms. */
 const COUNTS_MS = 20_000;
+/** How often `gh` and git are asked about the first-run lines. */
+const FIRST_RUN_MS = 20_000;
 
 /** The font shprd's ids and the graph's guide lines are set in. */
 const MONO = "JetBrains Mono";
@@ -102,6 +108,13 @@ export default class Tasks extends View {
     // "Older": the folded group of stale leftovers, and its one-confirm clear.
     this.olderOpen = this.load("olderopen", false) === true;
     this.clearing = null;
+    // "close" or "end" while the person's confirm to end the run is open.
+    this.endingRun = null;
+    this.barMenu = false;
+    this.endBusy = false;
+    this.approveBusy = false;
+    this.startProposal = null;
+    this.startBusy = false;
     this.clearBusy = false;
     this.clearError = null;
     this.clearReason = null;
@@ -124,6 +137,13 @@ export default class Tasks extends View {
       this.searching = false;
       cx.notify();
     });
+    // First-run facts (SHP-21): `gh` signed in or not, and whether the repository has a
+    // commit. `null` is "not told yet", which draws nothing.
+    this.ghIn = null;
+    this.noCommit = null;
+    this.firstAt = 0;
+    this.makingCommit = false;
+    this.readFirstRun(cx);
     this.refresh();
     // The board comes from the window's one reader (`lib/feed.js`, D17): this pane reads
     // only when the reader's token names a board it does not hold, and on its own slow floor.
@@ -139,6 +159,7 @@ export default class Tasks extends View {
       // The pick is kept true here, never from `render`: a shared write repaints every mod (D19).
       this.tidyPick();
       if (Date.now() - this.countsAt > COUNTS_MS) this.readCounts(cx);
+      if (Date.now() - this.firstAt > FIRST_RUN_MS) this.readFirstRun(cx);
       // A switch of space is noticed on this beat: the cached board is drawn at
       // once and read again now, not at the next 4 s floor.
       if (shownSpace() !== this.shownKey) {
@@ -204,6 +225,61 @@ export default class Tasks extends View {
     // One read at a time: a refresh asked for while another runs is folded into
     // one more run after it, never started beside it.
     return singleFlight(this, () => this.readOnce(cx));
+  }
+
+  /** Asks `gh` and git once, on a slow floor: a sign-in made in a pane shows up on the next ask. */
+  readFirstRun(cx) {
+    this.firstAt = Date.now();
+    const folder = this.client?.folder ?? activeFolder() ?? null;
+    cx.spawn(async (cx) => {
+      const [ghIn, noCommit] = await Promise.all([ghSignedIn(exec), hasNoCommit(exec, folder)]);
+      if (ghIn !== this.ghIn || noCommit !== this.noCommit) {
+        this.ghIn = ghIn;
+        this.noCommit = noCommit;
+        cx.notify();
+      }
+    });
+  }
+
+  /** "Make the first commit": made for the person; a refusal is said in plain words. */
+  makeCommit() {
+    const folder = this.client?.folder ?? activeFolder() ?? null;
+    if (this.makingCommit || !folder) return;
+    this.makingCommit = true;
+    this.actionError = null;
+    this.cx.notify();
+    this.cx.spawn(async (cx) => {
+      try {
+        await makeFirstCommit(exec, folder);
+        this.noCommit = false;
+      } catch (err) {
+        this.actionError = String(err?.message ?? err);
+      }
+      this.makingCommit = false;
+      cx.notify();
+    });
+  }
+
+  /** The first-run lines above the list: GitHub signed out, and a repository with no commit, each with its button. */
+  firstRunBlock(t) {
+    const blocks = [];
+    if (this.ghIn === false) {
+      blocks.push(
+        note(t, FIRST_RUN_WORDS.ghOut),
+        div().mx(12).child(this.button(t, "gh-sign-in", FIRST_RUN_WORDS.signIn, false, () => openGhLogin(run))),
+      );
+    }
+    if (this.noCommit === true) {
+      blocks.push(
+        note(t, FIRST_RUN_WORDS.noCommit),
+        div().mx(12).child(
+          this.button(t, "first-commit", this.makingCommit ? FIRST_RUN_WORDS.makingCommit : FIRST_RUN_WORDS.makeCommit, true, () =>
+            this.makeCommit(),
+          ),
+        ),
+      );
+    }
+    return blocks;
   }
 
   /** One read of the service and one repaint; [`refresh`] is what callers use. */
@@ -281,6 +357,29 @@ export default class Tasks extends View {
     }
     this.busy.delete(`QUESTION:${question.id}`);
     await this.refresh();
+  }
+
+  /**
+   * Answers a coordinator's proposal from its task's row: Confirm runs the verb
+   * (the service writes it as the person), Decline leaves it. `POST /api/asks/answer`.
+   */
+  async answerProposal(task, act) {
+    if (this.busy.has(task.id)) return;
+    this.busy.set(task.id, { id: act.id, label: "Sending…" });
+    this.actionError = null;
+    this.cx.notify();
+    try {
+      if (!(this.client || (await ensureClient(this)))) {
+        this.actionError = downNotice();
+      } else {
+        await this.client.answerAsk(task.id, act.ask, act.answer);
+      }
+    } catch (err) {
+      this.actionError = `${act.label}: ${reason(err)}`;
+    }
+    this.busy.delete(task.id);
+    await this.refresh();
+    this.cx.notify();
   }
 
   /**
@@ -461,6 +560,7 @@ export default class Tasks extends View {
     if (Date.now() - req.at > 10_000) return;
     if (req.menu === "group") this.setGroup(req.key);
     else if (req.menu === "view") this.show(req.key);
+    else if (req.menu === "run" && req.key === "end" && runStrip(this.state)?.canEnd) this.beginEndRun("end");
   }
 
   /** Picks how the list is grouped, remembered. */
@@ -470,18 +570,23 @@ export default class Tasks extends View {
     this.cx.notify();
   }
 
-  /** Opens one of the panel's popups (Group by) over the header. */
+  /**
+   * Opens the header's ⋯ popup: Group by (the Tasks list only) and a Run section
+   * with "End run…" when the run offers it.
+   */
   popup(menu) {
     const items = GROUP_MODES;
     const current = this.groupBy;
-    const rows = tasksMenu({ menu, items, current });
+    const group = this.view === "tasks";
+    const end = runStrip(this.state)?.canEnd === true;
+    const rows = tasksMenu({ menu, items, current, group, end });
     if (rows.length === 0) return;
     openOverlay({
       mod: "shprd-menu",
       kind: "popup",
       width: MENU.tasks,
       height: menuHeight(rows),
-      props: { tab: "tasks", tasks: { menu, items, current } },
+      props: { tab: "tasks", tasks: { menu, items, current, group, end } },
     });
   }
 
@@ -544,6 +649,314 @@ export default class Tasks extends View {
     if (sent.ignored) return;
     if (!sent.ok) this.actionError = sent.error;
     else await this.refresh();
+    this.cx.notify();
+  }
+
+  /**
+   * Start run: proposes a run id and, on the person's confirm, asks the service
+   * to cut `integration/<run>` from the release target, push it and start the
+   * run (`run.start`, sent with the user key: the click is the person's).
+   */
+  async startRun() {
+    if (this.startBusy || this.startProposal === null) return;
+    if (!(this.client || (await ensureClient(this)))) {
+      this.actionError = downNotice();
+      this.cx.notify();
+      return;
+    }
+    const runId = this.startProposal;
+    this.startBusy = true;
+    this.actionError = null;
+    this.cx.notify();
+    try {
+      await this.client.action({ kind: "run.start", run_id: runId });
+      this.startProposal = null;
+      await this.refresh();
+    } catch (error) {
+      this.actionError = `Start run: ${reason(error)}`;
+    } finally {
+      this.startBusy = false;
+      this.cx.notify();
+    }
+  }
+
+  /** The confirm that starts a run: the branch it cuts, Start run and Cancel. */
+  startConfirm(t) {
+    const id = this.startProposal;
+    return v_flex()
+      .px(12)
+      .py(10)
+      .gap(6)
+      .child(div().text_size(TEXT.body).text_color(t.foreground).child(RUN_WORDS.startLead))
+      .child(div().text_size(TEXT.label).text_color(t.muted).child(RUN_WORDS.start(id)))
+      .child(
+        h_flex()
+          .gap(8)
+          .child(this.button(t, "start-run-go", this.startBusy ? "Starting…" : "Start run", true, () => this.startRun()))
+          .child(
+            this.button(t, "start-run-cancel", "Cancel", false, () => {
+              if (this.startBusy) return;
+              this.startProposal = null;
+              this.cx.notify();
+            }),
+          ),
+      );
+  }
+
+  /**
+   * The no-run words: a fresh space has no bar and no run yet. There is no Start
+   * run here: the first message to the coordinator, or the first task, opens one.
+   */
+  startBlock(t) {
+    return [note(t, RUN_WORDS.noTasks)];
+  }
+
+  /**
+   * The run status bar, pinned to the bottom of the pane: a 2 px progress line
+   * (tasks landed of total, in the state's colour), then a 40 px row with the
+   * state dot, one plain sentence and one button, and a small ⋯ menu for End run
+   * and Close run. The confirms (Close run, End run, Start fresh) sit inline
+   * above it. Nothing with no run: a fresh space has no bar.
+   */
+  runStrip(t, colors) {
+    const strip = runStrip(this.state);
+    if (strip === null) return [];
+    const tone = { sky: colors.sky, amber: colors.amber, green: colors.green, dim: t.dim }[strip.tone];
+    const glyph = (mark) => `${mark}  `;
+    const button =
+      strip.action === "pause"
+        ? this.button(t, "pause", this.pausing ? "Pausing…" : `${glyph("❚❚")}Pause`, false, () => void this.togglePause())
+        : strip.action === "resume"
+          ? this.button(t, "pause", this.pausing ? "Resuming…" : `${glyph("▶")}Resume`, true, () => void this.togglePause())
+          : strip.action === "review"
+            ? this.button(t, "review-pr", "Review PR", true, () => strip.url !== null && this.cx.open_url(strip.url))
+            : strip.action === "close"
+              ? this.button(t, "close-run", "Close run", true, () => this.beginEndRun("close"))
+              : strip.action === "start"
+                ? this.button(t, "start-new-run", "Start fresh", false, () => {
+                    this.startProposal = `r${Math.floor(Date.now() / 1000)}`;
+                    this.cx.notify();
+                  })
+                : null;
+    const more = strip.canEnd || strip.canClose;
+    // The progress line is `total` equal segments, `landed` of them coloured: the
+    // pane has no fractional width, and this is exact.
+    const cells = Math.min(strip.total, 200);
+    const done = Math.round(strip.fill * cells);
+    const line = h_flex().h(2).flex_none().w_full().bg(t.border).children(
+      cells === 0
+        ? []
+        : Array.from({ length: cells }, (_unused, i) => div().flex_1().h(2).bg(i < done ? tone : t.border)),
+    );
+    const row = h_flex()
+      .id("tasks-run-strip")
+      .h(40)
+      .flex_none()
+      .pl(14)
+      .pr(10)
+      .gap(8)
+      .items_center()
+      .child(div().w(8).h(8).flex_none().rounded(4).bg(tone))
+      .child(div().text_size(TEXT.label).font_medium().text_color(t.foreground).child(strip.word))
+      .child(div().flex_1())
+      .when(button !== null, (el) => el.child(button))
+      .when(more, (el) => el.child(this.icon("run-more", "⋯", t, () => ((this.barMenu = !this.barMenu), this.cx.notify()))));
+    const closing = this.endingRun === "close" && (strip.action === "close" || strip.canClose);
+    const ending = this.endingRun === "end" && strip.canEnd;
+    const menu =
+      this.barMenu === true && more
+        ? [
+            v_flex()
+              .id("tasks-run-menu")
+              .flex_none()
+              .self_end()
+              .mr(10)
+              .mb(6)
+              .p(4)
+              .rounded(RADIUS.control)
+              .border_1()
+              .border_color(t.border)
+              .bg(t.background)
+              .children([
+                ...(strip.canClose ? [this.menuRow(t, "run-menu-close", "Close run…", () => this.beginEndRun("close"))] : []),
+                ...(strip.canEnd ? [this.menuRow(t, "run-menu-end", "End run…", () => this.beginEndRun("end"))] : []),
+              ]),
+          ]
+        : [];
+    return [
+      ...(closing || ending ? [this.endRunForm(t, colors, strip)] : []),
+      ...(strip.action === "start" && this.startProposal !== null ? [this.startConfirm(t)] : []),
+      ...menu,
+      v_flex().id("tasks-run-bar").flex_none().bg(t.background).border_t(1).border_color(t.border).child(line).child(row),
+    ];
+  }
+
+  /** One row of the bar's ⋯ menu. */
+  menuRow(t, id, label, onClick) {
+    return h_flex()
+      .id(`tasks-${id}`)
+      .h(28)
+      .px(10)
+      .items_center()
+      .rounded(RADIUS.control)
+      .cursor_pointer()
+      .text_size(TEXT.label)
+      .text_color(t.foreground)
+      .hover((style) => style.bg(t.hover))
+      .child(label)
+      .on_click(onClick);
+  }
+
+  /**
+   * Pauses the run, or resumes a paused one: the engine starts no new task and
+   * lands nothing while paused; running workers carry on. The service records it
+   * as the person's, and the pane draws the answer it reads back.
+   */
+  async togglePause() {
+    if (this.pausing) return;
+    const resuming = this.state?.paused === true;
+    if (!(this.client || (await ensureClient(this)))) {
+      this.actionError = downNotice();
+      this.cx.notify();
+      return;
+    }
+    this.actionError = null;
+    this.pausing = true;
+    try {
+      await this.client.action({ kind: resuming ? "run.resume" : "run.pause" });
+      await this.refresh();
+    } catch (error) {
+      this.actionError = `${resuming ? "Resume" : "Pause"}: ${reason(error)}`;
+    } finally {
+      this.pausing = false;
+      this.cx.notify();
+    }
+  }
+
+  /**
+   * Approve & merge on the integration pull request's row (`run.approve_pr`, sent
+   * with the user key: the press is the person's). It names the head the row was
+   * checked at, so the service refuses a pull request that moved since.
+   */
+  async approvePr(task) {
+    const head = task?.approve_head ?? "";
+    if (this.approveBusy || head === "") return;
+    if (!(this.client || (await ensureClient(this)))) {
+      this.actionError = downNotice();
+      this.cx.notify();
+      return;
+    }
+    this.approveBusy = true;
+    this.actionError = null;
+    this.cx.notify();
+    try {
+      await this.client.action({ kind: "run.approve_pr", head });
+      await this.refresh();
+    } catch (error) {
+      this.actionError = `Approve & merge: ${reason(error)}`;
+    } finally {
+      this.approveBusy = false;
+      this.cx.notify();
+    }
+  }
+
+  /** The pull request row's pills: Approve & merge (once checked) and Open on GitHub. */
+  prActs(t, task) {
+    const pill = (id, label, enabled, go) =>
+      h_flex()
+        .id(`task-${task.id}-${id}`)
+        .h(H.xs)
+        .flex_none()
+        .px(8)
+        .items_center()
+        .rounded(RADIUS.control)
+        .border_1()
+        .border_color(t.input)
+        .text_size(TEXT.label)
+        .text_color(t.foreground)
+        .when(enabled, (e) => e.cursor_pointer().hover((style) => style.bg(t.hover)))
+        .when(!enabled, (e) => e.opacity(0.4))
+        .child(label)
+        .on_click((_event, cx) => {
+          cx?.stop_propagation?.();
+          if (enabled) go();
+        });
+    const url = integrationUrl(task);
+    return [
+      ...((task.approve_head ?? "") !== ""
+        ? [pill("approve", this.approveBusy ? "Merging…" : "Approve & merge", !this.approveBusy, () => this.approvePr(task))]
+        : []),
+      ...(url !== null ? [pill("github", "Open on GitHub", true, () => this.cx.open_url(url))] : []),
+    ];
+  }
+
+  /**
+   * The person's confirm to end the run: Close run (`run.close`, its work is
+   * done) or End run keeping branches (`run.end`, naming the tasks it leaves, so
+   * the service refuses if they changed since). The press is the confirm a
+   * terminal would have asked.
+   */
+  async submitEndRun() {
+    const mode = this.endingRun;
+    if (this.endBusy || mode === null) return;
+    if (!(this.client || (await ensureClient(this)))) {
+      this.actionError = downNotice();
+      this.cx.notify();
+      return;
+    }
+    const leaves = (this.state?.run_end?.leaves ?? []).map((left) => left.task);
+    this.endBusy = true;
+    this.actionError = null;
+    this.cx.notify();
+    try {
+      await this.client.action(
+        mode === "close" ? { kind: "run.close" } : { kind: "run.end", tasks: leaves },
+      );
+      this.endingRun = null;
+      await this.refresh();
+    } catch (error) {
+      this.actionError = `${mode === "close" ? "Close run" : "End run"}: ${reason(error)}`;
+    } finally {
+      this.endBusy = false;
+      this.cx.notify();
+    }
+  }
+
+  /** The confirm for Close run / End run, inline under the strip: what it does, what it leaves, the verb and Cancel. */
+  endRunForm(t, colors, strip) {
+    const end = this.state?.run_end;
+    const closing = this.endingRun === "close";
+    const leaves = end?.leaves ?? [];
+    const lines = closing
+      ? [RUN_WORDS.close(strip.id, end?.close_note)]
+      : [RUN_WORDS.endLead(strip.id, leaves.length), ...leaves.map(RUN_WORDS.endLine), RUN_WORDS.endTail];
+    return v_flex()
+      .px(12)
+      .py(10)
+      .gap(6)
+      .children(lines.map((line) => div().text_size(TEXT.label).text_color(t.muted).child(line)))
+      .child(
+        h_flex()
+          .gap(8)
+          .child(
+            closing
+              ? this.button(t, "end-go", this.endBusy ? "Closing…" : "Close run", false, () => void this.submitEndRun())
+              : this.button(t, "end-go", this.endBusy ? "Ending…" : "End run", false, () => void this.submitEndRun(), colors.red),
+          )
+          .child(this.button(t, "end-cancel", "Cancel", false, () => !this.endBusy && this.cancelEndRun())),
+      );
+  }
+
+  /** Opens the confirm to close the run (`close`) or end it keeping branches (`end`). */
+  beginEndRun(mode) {
+    this.barMenu = false;
+    this.endingRun = mode;
+    this.cx.notify();
+  }
+
+  /** Closes the end-of-run confirm without ending anything. */
+  cancelEndRun() {
+    this.endingRun = null;
     this.cx.notify();
   }
 
@@ -812,9 +1225,7 @@ export default class Tasks extends View {
         el.child(badge(t, countBadge(tally.ready), colors.green, colors.on)),
       )
       .child(div().flex_1())
-      .when(this.view === "tasks", (el) =>
-        el.child(this.icon("group", "⋯", t, () => this.popup("group"))),
-      )
+      .child(this.icon("group", "⋯", t, () => this.popup("group")))
       .when(!this.adding, (el) => el.child(this.icon("add", "+", t, () => this.beginAdd())));
 
     const body = v_flex()
@@ -822,13 +1233,18 @@ export default class Tasks extends View {
       .min_h(0)
       .py(6)
       .gap(2)
+      .overflow_y_scrollbar()
+      .mode("always")
       .children([
+        ...this.firstRunBlock(t),
         ...(heldLine(this) ? [note(t, heldLine(this))] : []),
         ...(this.actionError ?? errorLine(this.state) ? [this.wrong(t, this.actionError ?? errorLine(this.state))] : []),
         ...(this.adding ? [this.form(t, colors)] : []),
         ...(this.clearing !== null ? [this.clearForm(t, colors)] : []),
         ...(this.failure !== null && !this.state
           ? [note(t, this.failure), note(t, "This fills in when the service answers.")]
+          : this.state && this.state.run === null
+            ? this.startBlock(t)
           : pane !== "list"
             ? pane === "loading"
               ? [note(t, "Loading tasks…")]
@@ -845,8 +1261,16 @@ export default class Tasks extends View {
                 ]),
       ]);
 
-    if (this.view === "graph") return this.graph(t, colors, head);
-    return card(t, [cardHeader(t, head, null, { height: SPACE.paneHeader }), this.search(t, query), this.filterRow(t, chips, filter), body])
+    const strip = this.runStrip(t, colors);
+    if (this.view === "graph") return this.graph(t, colors, head, strip);
+    // No run: no search box or chips, only the block that starts one.
+    const noRun = this.state !== null && this.state !== undefined && this.state.run === null;
+    return card(t, [
+      cardHeader(t, head, null, { height: SPACE.paneHeader }),
+      ...(noRun ? [] : [this.search(t, query), this.filterRow(t, chips, filter)]),
+      body,
+      ...strip,
+    ])
       .id("tasks-card")
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
@@ -863,7 +1287,7 @@ export default class Tasks extends View {
    * with a right-aligned word (`done`, `working`, `waits SHPR-23`). Drawn here from
    * `graphRows`; nothing is asked of a graph program.
    */
-  graph(t, colors, head) {
+  graph(t, colors, head, strip = []) {
     const pane = this.pane();
     const rows = this.state ? graphRows(this.state, this.picked(), spaces()) : [];
     const body =
@@ -879,6 +1303,7 @@ export default class Tasks extends View {
     return card(t, [
       cardHeader(t, head, null, { height: SPACE.paneHeader }),
       v_flex().flex_1().min_h(0).px(8).py(6).gap(1).overflow_y_scrollbar().mode("always").children(body),
+      ...strip,
     ])
       .id("tasks-card")
       .track_focus(this.handle)
@@ -1134,7 +1559,7 @@ export default class Tasks extends View {
   }
 
   /** One button: the form's and the footer's, primary or plain (Shepherdr's three heights). */
-  button(t, id, label, primary, onClick) {
+  button(t, id, label, primary, onClick, color = null) {
     const el = h_flex()
       .id(`tasks-${id}`)
       .h(H.sm)
@@ -1150,7 +1575,7 @@ export default class Tasks extends View {
           .border_1()
           .border_color(t.input)
           .bg(t.background)
-          .text_color(t.foreground)
+          .text_color(color ?? t.foreground)
           .hover((s) => s.bg(t.hover)),
       )
       .child(label);
@@ -1310,6 +1735,11 @@ export default class Tasks extends View {
           .child(div().font_family("JetBrains Mono").text_color(t.dim).child(ref(task.id)))
           .child(div().min_w(0).truncate().child(secondLine(task))),
       )
+      .children(
+        task.synthetic === "integration_pr" && (task.approve_head ?? "") !== ""
+          ? [div().text_size(TEXT.label).text_color(t.dim).truncate().child(APPROVE_NOTE)]
+          : [],
+      )
       // A review that spent its rounds lists the findings still standing (SHP-50).
       .children(
         task.accept_anyway === true
@@ -1355,6 +1785,8 @@ export default class Tasks extends View {
       .when(acts.length > 0, (el) =>
         el.child(this.act(t, task, acts[0])),
       )
+      // The integration pull request: Approve & merge, and Open on GitHub as the other way.
+      .children(task.synthetic === "integration_pr" ? this.prActs(t, task) : [])
       // The coordinator's question: one pill per choice, answered where it is read.
       .children(
         task.synthetic === "coordinator_question" && task.question.answerable
@@ -1437,7 +1869,8 @@ export default class Tasks extends View {
       cx.stop_propagation();
       if (this.busy.has(task.id) || (task.pending && task.pending.kind !== "review")) return;
       // Review is the card, as a dialog: the panel underneath stays as it was.
-      if (act.id === "answer") this.openChat(task);
+      if (act.kind === "answer") this.answerProposal(task, act);
+      else if (act.id === "answer") this.openChat(task);
       else if (act.action === null) {
         this.busy.set(task.id, { id: act.id, label: "Opening…" });
         // The row says "Reviewing…" in every pane until the card is closed.

@@ -620,6 +620,34 @@ pub fn is_scope_card(ask: &str) -> bool {
         || ask.starts_with(crate::gate::HAND_IN_REFUSED_ASK_PREFIX)
 }
 
+/// Whether an ask id is one shprd itself raises (an engine card, a scope or
+/// hand-in card, a proposal): never a worker's question, so it is never routed
+/// to the coordinator.
+pub fn is_engine_card(ask: &str) -> bool {
+    is_scope_card(ask)
+        || ask.starts_with("propose-")
+        || crate::gate::ENGINE_ASK_PREFIXES
+            .iter()
+            .any(|prefix| ask.starts_with(prefix))
+}
+
+/// What every close proposal card's id begins with: `shprd agent propose close`
+/// raises `propose-close-<n>`.
+pub const CLOSE_PROPOSAL_ASK_PREFIX: &str = "propose-close-";
+
+/// The question a close proposal's card asks, after the task it hangs on.
+pub const CLOSE_PROPOSAL_QUESTION: &str = "the run's work is done: run `run close`?";
+
+/// Whether `ask` is an agent's proposal to close the run.
+///
+/// The card hangs on whichever task the agent was working on, and that task is
+/// usually landed by the time the run's work is done. The question it asks is
+/// the run's, not the task's, so a landed or dropped task does not retire it:
+/// every client asks this to agree.
+pub fn is_close_proposal(ask: &str) -> bool {
+    ask.starts_with(CLOSE_PROPOSAL_ASK_PREFIX)
+}
+
 /// The repo's own `high_risk_paths` globs, from `<root>/.agents/orchestration.yaml`
 /// (none when the file or the key is missing).
 pub fn high_risk_globs_in(root: &Path) -> Vec<String> {

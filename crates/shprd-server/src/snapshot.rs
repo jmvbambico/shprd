@@ -77,10 +77,60 @@ pub fn snapshot(state: &RunState, now_ms: u64) -> SnapshotDto {
         asks: open_asks(state, now_ms),
         needs_you: None,
         finished: state.finished,
+        paused: state.paused,
+        run_end: run_end(state),
         integration_pr: integration_pr(state),
+        release_flow: None,
         spaces: Vec::new(),
         live_agents: Vec::new(),
         role_titles: Default::default(),
+    }
+}
+
+/// How the open run can be ended from the board.
+///
+/// Close run is offered once every task landed or was dropped and nothing is
+/// left to merge; End run names what it would leave, from the same list
+/// `shprd run end` checks the person's confirm against, so the two cannot drift.
+pub(crate) fn run_end(state: &RunState) -> Option<shprd_api::dto::RunEndDto> {
+    use shprd_core::rules;
+    state.run.as_ref()?;
+    if state.finished {
+        return None;
+    }
+    let leaves = rules::abandonable_tasks(state)
+        .into_iter()
+        .map(|id| {
+            let task = state.tasks.get(&id);
+            shprd_api::dto::LeftTaskDto {
+                status: task
+                    .map_or("unknown", |task| status_word(task.status))
+                    .to_string(),
+                branch: task
+                    .and_then(|task| task.latest_attempt())
+                    .map(|attempt| attempt.branch.clone()),
+                task: id,
+            }
+        })
+        .collect();
+    Some(shprd_api::dto::RunEndDto {
+        can_close: rules::unfinished_tasks(state).is_empty() && !rules::unlanded(state),
+        close_note: rules::safe_close_note(state),
+        leaves,
+    })
+}
+
+/// A task's status as the End run confirm names it.
+fn status_word(status: shprd_core::state::TaskStatus) -> &'static str {
+    use shprd_core::state::TaskStatus;
+    match status {
+        TaskStatus::Queued => "queued",
+        TaskStatus::Working => "working",
+        TaskStatus::Reported => "reported",
+        TaskStatus::Passed => "passed",
+        TaskStatus::Failed => "failed",
+        TaskStatus::Integrated => "integrated",
+        TaskStatus::Dropped => "dropped",
     }
 }
 
@@ -107,7 +157,32 @@ pub(crate) fn integration_pr(state: &RunState) -> Option<IntegrationPrDto> {
         landed: u32::try_from(landed).unwrap_or(u32::MAX),
         url: None,
         head: None,
+        summary: integration_summary(state),
     })
+}
+
+/// What the integration pull request carries: the tasks that landed, how many
+/// were reviewed, and the rules a person overrode along the way.
+fn integration_summary(state: &RunState) -> crate::dto::IntegrationSummaryDto {
+    use shprd_core::state::TaskStatus;
+    let landed = || {
+        state
+            .tasks
+            .values()
+            .filter(|task| task.status == TaskStatus::Integrated && task.mode.changes_code())
+    };
+    crate::dto::IntegrationSummaryDto {
+        tasks: landed().map(|task| task.id.to_string()).collect(),
+        reviewed: u32::try_from(
+            landed()
+                .filter(|task| task.attempts.iter().any(|a| !a.reviews.is_empty()))
+                .count(),
+        )
+        .unwrap_or(u32::MAX),
+        overrides: u32::try_from(landed().map(|task| task.overrides.len()).sum::<usize>())
+            .unwrap_or(u32::MAX),
+        checks_passed: false,
+    }
 }
 
 /// How long a forge answer about the integration pull request is believed.
@@ -314,6 +389,8 @@ pub(crate) fn settle_integration_pr(
         PrVerdict::Gone | PrVerdict::Held | PrVerdict::Unknown => snapshot.integration_pr = None,
         PrVerdict::Open { url, head } => {
             pr.url = url;
+            // `Open` is clean and green by construction, at `head` when known.
+            pr.summary.checks_passed = head.is_some();
             pr.head = head;
         }
     }
@@ -337,6 +414,9 @@ pub(crate) struct LandWaits {
     /// ([`shprd_core::tick::approval_matches`]): what the task card's
     /// `approved` flag says.
     pub approved: std::collections::BTreeSet<String>,
+    /// Tasks whose Accept is already recorded for the commit their review saw: the
+    /// person has nothing left to accept, so no board offers an Accept step again.
+    pub accepted: std::collections::BTreeSet<String>,
     /// What an engine-landed task is waiting for, when it waits on its pull
     /// request's checks: the words its Merging row shows in place of "Landing".
     pub reasons: BTreeMap<String, String>,
@@ -346,6 +426,46 @@ pub(crate) struct LandWaits {
     /// The queue's head and why it cannot go on yet (the free-disk floor), if
     /// the land step is waiting.
     pub hold: Option<(String, String)>,
+}
+
+/// The config a tick reads, for a board that must agree with the engine.
+pub(crate) fn board_config(
+    repo: &std::path::Path,
+    home: Option<&std::path::Path>,
+) -> shprd_core::config::Config {
+    let global = home.map(|home| home.join(".config").join("shprd").join("config.toml"));
+    let repo_file = repo.join(".shprd").join("config.toml");
+    let base = shprd_core::config::load(global.as_deref(), Some(&repo_file))
+        .unwrap_or_else(|_| shprd_core::config::from_layers(&[]));
+    match home {
+        Some(home) => crate::tick::pass_config(home, repo, &base).0,
+        None => base,
+    }
+}
+
+/// Reads a failed task the engine will send back by itself as Queued ("Going
+/// back: waiting for a free slot"): nothing is left for a person to decide, so
+/// it is not Needs you and raises nothing in For you.
+pub(crate) fn apply_going_back(
+    snapshot: &mut SnapshotDto,
+    state: &RunState,
+    config: &shprd_core::config::Config,
+) {
+    for task in &mut snapshot.tasks {
+        if task.derived.status != DerivedStatusDto::NeedsYou {
+            continue;
+        }
+        let Some(found) = state.tasks.get(&task.id) else {
+            continue;
+        };
+        if shprd_core::tick::going_back(state, found, config.review.rounds, config.review.must_fix)
+        {
+            task.derived.status = DerivedStatusDto::Queued;
+            task.derived.need = None;
+            task.derived.reason = Some(shprd_views::derived::GOING_BACK.to_string());
+            task.derived.for_you = false;
+        }
+    }
 }
 
 /// Sorts the tasks at the land gate into the engine's and the person's.
@@ -363,14 +483,7 @@ pub(crate) fn land_waits(
     if state.run.is_none() {
         return Default::default();
     }
-    let global = home.map(|home| home.join(".config").join("shprd").join("config.toml"));
-    let repo_file = repo.join(".shprd").join("config.toml");
-    let base = shprd_core::config::load(global.as_deref(), Some(&repo_file))
-        .unwrap_or_else(|_| shprd_core::config::from_layers(&[]));
-    let config = match home {
-        Some(home) => crate::tick::pass_config(home, repo, &base).0,
-        None => base,
-    };
+    let config = board_config(repo, home);
     // The facts the last tick pass planned from: the same `local`, protected
     // list and branch tips, so the board cannot disagree with the land step.
     let facts = last_facts(state).unwrap_or_else(|| {
@@ -410,6 +523,12 @@ pub(crate) fn land_waits(
     }) {
         if shprd_core::tick::approval_matches(task, facts.tip(&task.id)) {
             waits.approved.insert(task.id.clone());
+        }
+        if state.accepted_at.contains_key(&task.id)
+            && shprd_core::rules::reviewed_head(task)
+                .is_some_and(|head| shprd_core::rules::approved_at(task, head))
+        {
+            waits.accepted.insert(task.id.clone());
         }
         // A task whose tip is past its review never lands by itself: the planner
         // holds it and raises its card, so it is the person's, never Landing,
@@ -485,6 +604,19 @@ pub(crate) fn apply_landing(snapshot: &mut SnapshotDto, waits: &LandWaits) {
             task.derived.for_you = true;
             task.awaits_accept = false;
             task.derived.reason = Some(reason);
+            continue;
+        }
+        // A recorded Accept is a person's answer given: whatever else the land step
+        // is doing, the person is never asked to accept it again.
+        if waits.accepted.contains(&task.id)
+            && !waits.engine.contains(&task.id)
+            && !waits.held.contains_key(&task.id)
+        {
+            task.derived.status = DerivedStatusDto::Merging;
+            task.derived.need = None;
+            task.derived.reason = Some(ACCEPTED_WAITING.to_string());
+            task.derived.for_you = false;
+            task.awaits_accept = false;
             continue;
         }
         if waits.engine.contains(&task.id) {
@@ -629,9 +761,11 @@ pub(crate) fn apply_row_action(snapshot: &mut SnapshotDto) {
     }
 }
 
-/// The review button's word for one task: Accept when it waits on the person.
+/// The review button's word for one task. No task waits for an Accept any more
+/// (the run's pull request is the person's one gate), so the word is Review,
+/// or the verb that works where the rules refuse a landing.
 pub(crate) fn row_action_of(task: &TaskDto) -> RowActionDto {
-    // A Ready row whose Accept is refused names the button that works.
+    // A Ready row whose landing is refused names the button that works.
     if task.derived.status == DerivedStatusDto::Ready
         && task
             .accept_blocked
@@ -644,13 +778,50 @@ pub(crate) fn row_action_of(task: &TaskDto) -> RowActionDto {
             RowActionDto::Reopen
         };
     }
-    if task.derived.status == DerivedStatusDto::NeedsYou
-        || task.derived.for_you
-        || task.awaits_accept
-    {
-        RowActionDto::Accept
-    } else {
-        RowActionDto::Review
+    RowActionDto::Review
+}
+
+/// What a Ready task says once its Accept is recorded and the land step has not
+/// taken it up yet.
+pub const ACCEPTED_WAITING: &str = "Accepted: waiting to land";
+
+/// Reads each task with an open coordinator proposal (`propose-<verb>-<n>`) as
+/// the person's, whatever state it is in: a queued task, one waiting on another,
+/// a stuck one. The proposal is a decision only the person can make, so the
+/// row reads Needs you · asks and is For you, and its boards draw the card's
+/// Confirm and Decline buttons on it. A landed or dropped task is history.
+///
+/// Run after the passes that rewrite the words (landing, the start queue,
+/// going back), which would otherwise hide it, and before [`apply_row_action`].
+pub(crate) fn apply_proposals(snapshot: &mut SnapshotDto) {
+    let proposals: std::collections::BTreeMap<&str, &AskDto> = snapshot
+        .asks
+        .iter()
+        .filter(|ask| ask.id.starts_with("propose-"))
+        .map(|ask| (ask.task.as_str(), ask))
+        .collect();
+    for task in &mut snapshot.tasks {
+        let Some(ask) = proposals.get(task.id.as_str()) else {
+            continue;
+        };
+        if matches!(
+            task.status,
+            crate::dto::TaskStatusDto::Integrated | crate::dto::TaskStatusDto::Dropped
+        ) {
+            continue;
+        }
+        task.derived.status = DerivedStatusDto::NeedsYou;
+        task.derived.need = Some(crate::dto::NeedKindDto::Asks);
+        task.derived.reason = ask
+            .text
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .or(task.derived.reason.take());
+        task.derived.for_you = true;
+        task.awaits_accept = false;
     }
 }
 
@@ -697,15 +868,21 @@ pub(crate) fn open_asks(state: &RunState, now_ms: u64) -> Vec<AskDto> {
         .asks
         .values()
         .filter(|ask| ask.is_open_at(now_ms))
-        // A finished task has nothing left to decide.
+        // A worker's question waits on the coordinator first: no card until the
+        // coordinator passes it on.
+        .filter(|ask| !state.awaits_coordinator(&ask.task, &ask.id))
+        // A finished task has nothing left to decide, except a proposal to
+        // close the run: that card is the run's, and hangs on a landed task
+        // exactly when the run's work is done.
         .filter(|ask| {
-            state.tasks.get(&ask.task).is_none_or(|task| {
-                !matches!(
-                    task.status,
-                    shprd_core::state::TaskStatus::Integrated
-                        | shprd_core::state::TaskStatus::Dropped
-                )
-            })
+            shprd_core::ask::is_close_proposal(&ask.id)
+                || state.tasks.get(&ask.task).is_none_or(|task| {
+                    !matches!(
+                        task.status,
+                        shprd_core::state::TaskStatus::Integrated
+                            | shprd_core::state::TaskStatus::Dropped
+                    )
+                })
         })
         // A new attempt retires what the old one left open.
         .filter(|ask| {
@@ -771,8 +948,10 @@ fn task_of_indexed(
     now_ms: u64,
 ) -> TaskDto {
     let derived = status::reading_indexed(state, index, &task.id, now_ms).unwrap_or_default();
-    let accept_anyway = shprd_core::gate::spent_review_card(state, task, now_ms).is_some()
-        && !shprd_core::rules::accepted_after_failure(task);
+    // A stalled review is the coordinator's to settle: no row offers the person
+    // an "Accept anyway".
+    let accept_anyway = false;
+    let _ = now_ms;
     TaskDto {
         id: task.id.clone(),
         title: task.title.clone(),
@@ -796,6 +975,7 @@ fn task_of_indexed(
             progress: status.progress,
             seq: status.seq,
         }),
+        coordinator_ask: coordinator_ask(state, &task.id),
         attempts: task.attempts.iter().map(attempt).collect(),
         pr: task.pr.as_ref().map(|pr| task_pr(state, task, pr)),
         space: None,
@@ -821,6 +1001,26 @@ fn task_of_indexed(
         added_at_ms: task.added_at_ms,
         touched_at_ms: task.touched_at_ms,
     }
+}
+
+/// The newest question of `task` that sits with the coordinator: still waiting
+/// on it, or answered by it. A question passed on to the person is a card, not
+/// this.
+fn coordinator_ask(state: &RunState, task: &str) -> Option<shprd_api::dto::CoordinatorAskDto> {
+    state
+        .asks
+        .values()
+        .filter(|ask| ask.task == task)
+        .filter(|ask| {
+            state.awaits_coordinator(&ask.task, &ask.id)
+                || state.answered_by_coordinator(&ask.task, &ask.id)
+        })
+        .max_by_key(|ask| ask.raised_seq)
+        .map(|ask| shprd_api::dto::CoordinatorAskDto {
+            id: ask.id.clone(),
+            question: ask.text.clone(),
+            answer: ask.answer.as_ref().map(|answer| answer.text.clone()),
+        })
 }
 
 /// Why landing would refuse a live task now, in the rule's own words.
@@ -1656,6 +1856,149 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_review_waiting_for_a_slot_reads_going_back_not_needs_you() {
+        use shprd_core::event::{Finding, Severity};
+        // A handed-in attempt whose review failed, one round of the allowance used.
+        let mut events = task_events();
+        events.extend(
+            [
+                (
+                    3,
+                    EventKind::Spawned {
+                        task: "T1".to_string(),
+                        attempt: 1,
+                        agent: "claude".to_string(),
+                        model: None,
+                        worktree: "/wt".to_string(),
+                        branch: "b".to_string(),
+                    },
+                ),
+                (
+                    4,
+                    EventKind::Reported {
+                        task: "T1".to_string(),
+                        attempt: 1,
+                        status: shprd_core::event::ReportStatus::Completed,
+                        summary: "done".to_string(),
+                        tests: Vec::new(),
+                        checks: Vec::new(),
+                        changed_paths: Vec::new(),
+                        commit: Some("abc1234".to_string()),
+                        skills_used: Vec::new(),
+                        proofs: Vec::new(),
+                    },
+                ),
+                (
+                    5,
+                    EventKind::GateFailed {
+                        task: "T1".to_string(),
+                        attempt: 1,
+                        gate: shprd_core::gate::REVIEW_GATE.to_string(),
+                        findings: vec![Finding {
+                            severity: Severity::Major,
+                            title: "shprd test finding".to_string(),
+                            location: None,
+                            detail: String::new(),
+                        }],
+                        source: None,
+                    },
+                ),
+            ]
+            .map(|(seq, kind)| Event {
+                seq,
+                at_ms: NOW,
+                actor: Actor::Engine,
+                kind,
+            }),
+        );
+        let state = RunState::fold(&events).expect("the fixture log folds");
+        assert_eq!(
+            state.tasks["T1"].status,
+            shprd_core::state::TaskStatus::Failed
+        );
+        let mut snap = snapshot(&state, NOW);
+        assert_eq!(snap.tasks[0].derived.status, DerivedStatusDto::NeedsYou);
+        let config = shprd_core::config::from_layers(&[]);
+        super::apply_going_back(&mut snap, &state, &config);
+        let derived = &snap.tasks[0].derived;
+        assert_eq!(derived.status, DerivedStatusDto::Queued);
+        assert_eq!(
+            derived.reason.as_deref(),
+            Some("Going back: waiting for a free slot")
+        );
+        assert!(!derived.for_you && derived.need.is_none());
+    }
+
+    /// SHP-30's case: a queued task with an open `propose drop` card.
+    fn queued_with_a_drop_proposal() -> RunState {
+        with(vec![EventKind::AskRaised {
+            task: "T1".to_string(),
+            ask: "propose-drop-1".to_string(),
+            ask_kind: shprd_core::ask::AskKind::Question,
+            text: "T1: run `drop`?\nreason: stuck".to_string(),
+            options: vec!["confirm drop".to_string(), "leave it".to_string()],
+            created_at_ms: NOW,
+            expires_at_ms: None,
+        }])
+    }
+
+    #[test]
+    fn a_proposal_on_a_queued_task_is_for_you_even_when_the_start_queue_holds_it() {
+        let state = queued_with_a_drop_proposal();
+        assert_eq!(
+            state.tasks["T1"].status,
+            shprd_core::state::TaskStatus::Queued
+        );
+        let mut snap = snapshot(&state, NOW);
+        // The start queue and the going-back pass read a task Queued, hiding the card.
+        snap.tasks[0].derived.status = DerivedStatusDto::Queued;
+        snap.tasks[0].derived.need = None;
+        snap.tasks[0].derived.for_you = false;
+        crate::snapshot::apply_proposals(&mut snap);
+        let derived = &snap.tasks[0].derived;
+        assert_eq!(derived.status, DerivedStatusDto::NeedsYou);
+        assert!(derived.for_you);
+        assert_eq!(derived.reason.as_deref(), Some("T1: run `drop`?"));
+        crate::snapshot::apply_row_action(&mut snap);
+        crate::snapshot::apply_needs_you(&mut snap);
+        let list = snap.needs_you.expect("a list");
+        assert_eq!(list.count, 1);
+        assert_eq!(list.items[0].task.as_deref(), Some("T1"));
+    }
+
+    #[test]
+    fn a_proposal_on_a_landed_or_dropped_task_changes_nothing() {
+        let mut snap = snapshot(&queued_with_a_drop_proposal(), NOW);
+        snap.tasks[0].status = crate::dto::TaskStatusDto::Dropped;
+        snap.tasks[0].derived.status = DerivedStatusDto::Done;
+        snap.tasks[0].derived.for_you = false;
+        crate::snapshot::apply_proposals(&mut snap);
+        assert_eq!(snap.tasks[0].derived.status, DerivedStatusDto::Done);
+    }
+
+    #[test]
+    fn a_ready_task_whose_accept_is_recorded_is_never_asked_to_accept_again() {
+        let mut snap = snapshot(&run_with_a_task(), NOW);
+        snap.tasks[0].derived.status = DerivedStatusDto::Ready;
+        snap.tasks[0].accept_blocked = None;
+        let mut waits = LandWaits::default();
+        // The land step still reads the person's (a tip it could not match), but
+        // the Accept is on the log.
+        waits.person.insert("T1".to_string());
+        waits.accepted.insert("T1".to_string());
+        crate::snapshot::apply_landing(&mut snap, &waits);
+        let task = &snap.tasks[0];
+        assert_eq!(task.derived.status, DerivedStatusDto::Merging);
+        assert_eq!(
+            task.derived.reason.as_deref(),
+            Some(super::ACCEPTED_WAITING)
+        );
+        assert!(!task.derived.for_you && !task.awaits_accept);
+        crate::snapshot::apply_row_action(&mut snap);
+        assert_eq!(snap.tasks[0].row_action, crate::dto::RowActionDto::Review);
+    }
+
+    #[test]
     fn a_failed_task_with_a_queued_retry_reads_queued() {
         let mut state = run_with_a_task();
         state.task_mut("T1").expect("task").status = shprd_core::state::TaskStatus::Failed;
@@ -2374,6 +2717,7 @@ mod tests {
                 landed: 1,
                 url: None,
                 head: None,
+                summary: Default::default(),
             });
             crate::snapshot::settle_integration_pr(snap, dir.path(), &release, &forge);
             snap.integration_pr.as_ref().and_then(|p| p.head.clone())
@@ -2492,6 +2836,7 @@ mod tests {
                 landed: 1,
                 url: None,
                 head: None,
+                summary: Default::default(),
             });
             crate::snapshot::settle_integration_pr(snap, dir.path(), &release, &forge);
             snap.integration_pr.as_ref().and_then(|p| p.head.clone())
@@ -2538,6 +2883,7 @@ mod tests {
             landed: 1,
             url: None,
             head: None,
+            summary: Default::default(),
         });
         crate::snapshot::settle_integration_pr(&mut snap, dir.path(), &release, &forge);
         assert!(
@@ -2589,6 +2935,7 @@ mod tests {
             landed: 1,
             url: None,
             head: None,
+            summary: Default::default(),
         });
         crate::snapshot::settle_integration_pr(&mut snap, dir.path(), &release, &forge);
         let pr = snap.integration_pr.expect("the release card shows");
@@ -2629,6 +2976,7 @@ mod tests {
                 landed: 1,
                 url: None,
                 head: None,
+                summary: Default::default(),
             });
             crate::snapshot::settle_integration_pr(snap, dir.path(), &release, &forge);
             snap.integration_pr.is_some()
@@ -2861,25 +3209,23 @@ mod tests {
     }
 
     #[test]
-    fn row_action_reads_accept_only_where_the_task_waits_on_the_person() {
+    fn no_row_action_ever_reads_accept() {
         let mut snap = snapshot(&run_with_a_task(), NOW);
         let words = |snap: &mut crate::dto::SnapshotDto| {
             crate::snapshot::apply_row_action(snap);
             snap.tasks[0].row_action
         };
-        // Ready and the engine lands it: Review.
         snap.tasks[0].derived.status = DerivedStatusDto::Ready;
         snap.tasks[0].accept_blocked = None;
         snap.tasks[0].derived.for_you = false;
         assert_eq!(words(&mut snap), crate::dto::RowActionDto::Review);
-        // Ready and it waits for the person's Accept.
+        // Neither a flag, a for-you row nor a needs-you row makes it an Accept:
+        // the run's pull request is the person's one gate.
         snap.tasks[0].awaits_accept = true;
-        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Accept);
-        // Needs you reads Accept even when the coordinator settles it.
-        snap.tasks[0].awaits_accept = false;
+        snap.tasks[0].derived.for_you = true;
+        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Review);
         snap.tasks[0].derived.status = DerivedStatusDto::NeedsYou;
-        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Accept);
-        // A task still working is Review.
+        assert_eq!(words(&mut snap), crate::dto::RowActionDto::Review);
         snap.tasks[0].derived.status = DerivedStatusDto::Working;
         assert_eq!(words(&mut snap), crate::dto::RowActionDto::Review);
     }

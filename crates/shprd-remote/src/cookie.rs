@@ -7,14 +7,14 @@
 //! `/` — and `SameSite=Lax` still lets the PWA install flow and a top-level GET
 //! work (M7d §4.4, threat rows 4 and 5).
 //!
-//! **Both the prefix and `Secure` are dropped on plain loopback http**, and only
-//! there: a browser will not store a `Secure` cookie that arrived over
+//! **Both the prefix and `Secure` are dropped on plain http**, and only there
+//! (loopback, or a private network IP such as the local provider's): a browser will not store a `Secure` cookie that arrived over
 //! `http://127.0.0.1`, so a loopback page would sign in and then be forgotten on
 //! every request. The decision is a property of the request's host that reached
 //! this service — a request through a tunnel is https at the edge even though it
 //! is http on the loopback leg, so it gets the secure form.
 
-use crate::hosts::is_loopback_request;
+use crate::hosts::is_plain_http_request;
 
 /// The cookie's name when it is set over https.
 pub const SECURE_NAME: &str = "__Host-shprd";
@@ -24,7 +24,7 @@ pub const PLAIN_NAME: &str = "shprd";
 
 /// The cookie name for a request that arrived on `host`.
 pub fn name_for(host: Option<&str>) -> &'static str {
-    if is_loopback_request(host) {
+    if is_plain_http_request(host) {
         PLAIN_NAME
     } else {
         SECURE_NAME
@@ -39,7 +39,7 @@ pub fn name_for(host: Option<&str>) -> &'static str {
 /// drops the cookie when it closes, while the server keeps the session for its
 /// whole idle window, so "remember this device" forgot the device.
 pub fn set(id: &str, host: Option<&str>, max_age: u64) -> String {
-    let secure = !is_loopback_request(host);
+    let secure = !is_plain_http_request(host);
     let mut cookie = format!(
         "{}={id}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}",
         name_for(host)
@@ -52,7 +52,7 @@ pub fn set(id: &str, host: Option<&str>, max_age: u64) -> String {
 
 /// The `Set-Cookie` value that ends a session in the browser.
 pub fn clear(host: Option<&str>) -> String {
-    let secure = !is_loopback_request(host);
+    let secure = !is_plain_http_request(host);
     let mut cookie = format!(
         "{}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0",
         name_for(host)
@@ -118,6 +118,13 @@ mod tests {
             assert!(!cookie.contains("Secure"), "{host}: {cookie}");
             assert!(cookie.contains("HttpOnly"), "{host}: {cookie}");
         }
+    }
+
+    #[test]
+    fn a_local_network_address_gets_a_plain_cookie_too() {
+        let cookie = set("abc123", Some("192.168.1.20:18080"), 60);
+        assert!(cookie.starts_with("shprd=abc123;"), "{cookie}");
+        assert!(!cookie.contains("Secure"), "{cookie}");
     }
 
     #[test]

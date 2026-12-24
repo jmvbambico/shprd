@@ -332,7 +332,12 @@ impl Shared {
             // binary and carried in ([`crate::service::Config`]); a service
             // prepared by hand reads nothing of the process's environment.
             remote: Arc::new(gateway),
-            home: paths.home,
+            home: {
+                if let Some(home) = &paths.home {
+                    crate::remote::ensure_desktop_key(home);
+                }
+                paths.home
+            },
             state_dir: state_dir.to_path_buf(),
             data: paths.data,
             engine: None,
@@ -485,6 +490,7 @@ impl App {
     /// A test that drives the settings routes passes its own home, so it can
     /// never read or write the developer's own settings file.
     pub fn with_home(mut self, home: PathBuf) -> Self {
+        crate::remote::ensure_desktop_key(&home);
         self.state.home = Some(home);
         self.router = router(self.state.clone());
         self
@@ -789,6 +795,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/tasks/{id}/decisions", get(task_decisions))
         .route("/api/tasks/{id}/remarks/answer", post(answer_remark))
         .route("/api/settings", get(settings).put(put_settings))
+        .route("/api/release-flow", post(answer_release_flow))
         .route("/api/updates", get(updates))
         .route("/api/updates/check", post(updates_check))
         .route("/api/coordinator/restart", post(restart_coordinator))
@@ -855,7 +862,7 @@ async fn health(
 ) -> Json<HealthDto> {
     Json(HealthDto {
         ok: true,
-        id: auth::is_local_caller(peer.address, &headers).then(|| state.id.clone()),
+        id: (peer.local && auth::is_local_caller(peer.address, &headers)).then(|| state.id.clone()),
         version: state.version.clone(),
     })
 }
@@ -1176,6 +1183,13 @@ async fn build_snapshot(state: &AppState) -> Result<SnapshotDto, ApiReject> {
     snapshot.last_tick = last.as_ref().map(crate::dto::LastTickDto::from);
     snapshot.layout_updated = crate::layout_update::LayoutUpdate::read(&state.state_dir)
         .and_then(|record| record.updated_to);
+    // A failed task the engine sends back by itself waits for a slot: it is
+    // Queued, not the person's.
+    {
+        let (repo, home) = (state.repo.clone(), state.home.clone());
+        let config = crate::snapshot::board_config(&repo, home.as_deref());
+        crate::snapshot::apply_going_back(&mut snapshot, &folded, &config);
+    }
     // A Ready task the engine lands by itself is Landing, never the person's.
     let landing = {
         let (repo, home) = (state.repo.clone(), state.home.clone());
@@ -1210,6 +1224,19 @@ async fn build_snapshot(state: &AppState) -> Result<SnapshotDto, ApiReject> {
         })
         .await?;
     }
+    // The release flow the repository's docs state, when it differs from the
+    // settings and the person has not answered: one card, one click.
+    {
+        let release = crate::release::settings(state.home.as_deref(), &state.repo);
+        snapshot.release_flow = crate::flow::pending(&state.repo, &release).map(|left| {
+            shprd_api::dto::ReleaseFlowDto {
+                source: left.source,
+                target: left.target,
+                sync: left.sync,
+                checks: left.checks,
+            }
+        });
+    }
     // The host is asked off the runtime: a host call blocks on its own.
     let live = state.live.clone();
     let repo = state.repo.clone();
@@ -1222,6 +1249,8 @@ async fn build_snapshot(state: &AppState) -> Result<SnapshotDto, ApiReject> {
     })
     .await?;
     crate::live::decorate(&mut snapshot, &state.repo, rows, host_space, branch);
+    // A coordinator's proposal is the person's on a task in any state.
+    crate::snapshot::apply_proposals(&mut snapshot);
     // Last: the review button's word reads the status the passes above settled.
     crate::snapshot::apply_row_action(&mut snapshot);
     crate::snapshot::apply_needs_you(&mut snapshot);
@@ -1599,12 +1628,21 @@ async fn action(
     // the login password in the desktop's Settings (`X-Shprd-User-Key`), or the
     // password itself (`X-Shprd-Password`). With no password set both are refused.
     // Sessions already proved it through the fresh rule.
-    if matches!(
-        action,
-        Action::TaskAccept { .. } | Action::TaskOverride { .. }
-    ) && matches!(door, shprd_remote::Door::Token)
-    {
-        login::require_person(&state, &headers).await?;
+    // Accept and override also take the desktop key, written for the person's own
+    // Herdr window, so a click there needs no web login password.
+    if matches!(door, shprd_remote::Door::Token) {
+        match action {
+            Action::TaskAccept { .. } | Action::TaskOverride { .. } => {
+                login::require_person_or_desktop(&state, &headers).await?;
+            }
+            Action::RunStart { .. }
+            | Action::RunClose { .. }
+            | Action::RunEnd { .. }
+            | Action::RunApprovePr { .. } => {
+                login::require_person(&state, &headers).await?;
+            }
+            _ => {}
+        }
     }
 
     // The context borrows the service, and the work runs on a blocking thread,
@@ -1693,6 +1731,20 @@ async fn put_settings(
         login::require_person(&state, &headers).await?;
     }
     let answer = blocking(move || settings_api::write(&state, &body)).await?;
+    answer.map(Json)
+}
+
+/// `POST /api/release-flow`: the person's answer to the detected-flow card.
+///
+/// `confirm` writes what the docs stated into this repository's settings; either
+/// answer settles the card.
+async fn answer_release_flow(
+    State(state): State<AppState>,
+    Extension(door): Extension<shprd_remote::Door>,
+    body: Bytes,
+) -> Result<Json<SettingsWriteDto>, ApiReject> {
+    state.remote.require_fresh(&door).map_err(login::reject)?;
+    let answer = blocking(move || settings_api::answer_release_flow(&state, &body)).await?;
     answer.map(Json)
 }
 
@@ -1795,9 +1847,14 @@ async fn agent_attach(
 /// the `PATH` the binary passed in ([`AppState::path_env`]), and its answer is
 /// served again for [`roster_api::ROSTER_TTL`] ([`roster_api::cached`]).
 async fn roster(State(state): State<AppState>) -> Result<Json<RosterDto>, ApiReject> {
-    let answer =
-        blocking(move || roster_api::cached(state.data.as_ref(), state.path_env.as_deref()))
-            .await?;
+    let answer = blocking(move || {
+        roster_api::cached(
+            state.data.as_ref(),
+            state.path_env.as_deref(),
+            state.home.as_deref(),
+        )
+    })
+    .await?;
     Ok(Json(answer))
 }
 

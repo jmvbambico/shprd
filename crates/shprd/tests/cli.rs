@@ -101,6 +101,14 @@ fn add_task(root: &Path, id: &str, scope: &str) {
     );
 }
 
+/// A worktree path that does not exist, private to this test's repo. The tests
+/// that record an attempt need a path, not a folder: a fixed `/tmp/wt` would be
+/// a real folder on a machine that has one, and the hand-in checks would then
+/// read it instead of the fixture.
+fn unmade_worktree(root: &Path) -> String {
+    root.join("unmade-worktree").display().to_string()
+}
+
 /// Spawns an attempt for `id`.
 fn spawn(root: &Path, id: &str) {
     ok(
@@ -116,7 +124,7 @@ fn spawn(root: &Path, id: &str) {
             "--agent",
             "w1",
             "--worktree",
-            "/tmp/wt",
+            unmade_worktree(root).as_str(),
             "--branch",
             "feature/x",
         ],
@@ -174,7 +182,7 @@ fn happy_path_reaches_integrated() {
             "--agent",
             "w1/claude-opus-5-5",
             "--worktree",
-            "/tmp/wt",
+            unmade_worktree(root).as_str(),
             "--branch",
             "feature/x",
             "--json",
@@ -433,7 +441,8 @@ fn overlapping_scopes_start_side_by_side_and_add_warns() {
             "--agent",
             "w2",
             "--worktree",
-            "/tmp/wt2",
+            // A second path, so the two side-by-side tasks do not share a folder.
+            format!("{}2", unmade_worktree(root)).as_str(),
             "--branch",
             "feature/y",
         ],
@@ -618,6 +627,23 @@ fn verbs_before_run_start_are_refused() {
     );
 }
 
+#[test]
+fn run_pause_and_resume_are_recorded_and_survive_a_reread() {
+    let dir = repo();
+    let root = dir.path();
+    start(root);
+    refused(root, &["run", "resume"]);
+    ok(root, &["run", "pause"]);
+    // A fresh process folds the log again: the pause is still there.
+    assert_eq!(state(root)["run"]["paused"], Value::Bool(true));
+    let log = read_log(root);
+    assert!(log.contains("\"kind\":\"run_paused\""), "{log}");
+    refused(root, &["run", "pause"]);
+    ok(root, &["run", "resume"]);
+    assert_eq!(state(root)["run"]["paused"], Value::Bool(false));
+    assert!(read_log(root).contains("\"kind\":\"run_resumed\""));
+}
+
 /// Runs the binary with `--repo <root>`, `PATH` set to `bin_dir` and
 /// `SHPRD_DAGR_BIN` unset, so no dagr checker can be found.
 fn run_with_path(root: &Path, args: &[&str], bin_dir: &Path) -> Output {
@@ -701,7 +727,7 @@ fn a_scripted_run_writes_the_document_and_the_views() {
             "--agent",
             "w1",
             "--worktree",
-            "/tmp/wt",
+            unmade_worktree(root).as_str(),
             "--branch",
             "feature/x",
         ],
@@ -1265,7 +1291,7 @@ fn integrated_task(root: &Path, branch: &str) {
             "--agent",
             "w1",
             "--worktree",
-            "/tmp/wt",
+            unmade_worktree(root).as_str(),
             "--branch",
             branch,
         ],
@@ -1415,6 +1441,51 @@ fn run_start_cuts_from_the_remote_base_and_pushes_the_branch() {
     let bare_text = bare.to_string_lossy().into_owned();
     let pushed = git.git(&["--git-dir", &bare_text, "rev-parse", "integration/m9"]);
     assert_eq!(pushed, remote_tip, "the new branch is on the remote");
+}
+
+/// The board's Start run: `run start --from <release target>` cuts the
+/// integration branch from the release target, pushes it, and starts the run
+/// with base and integration both on that new branch.
+#[test]
+fn run_start_from_the_release_target_cuts_pushes_and_bases_the_run_on_it() {
+    let git = GitRepo::new();
+    let root = git.path.clone();
+    let (remote_tip, bare) = stale_local_base(&git);
+
+    let printed = run(
+        &root,
+        &[
+            "run",
+            "start",
+            "--run-id",
+            "r2099",
+            "--base",
+            "integration/r2099",
+            "--integration",
+            "integration/r2099",
+            "--from",
+            "main",
+            "--json",
+        ],
+    );
+    assert!(printed.status.success(), "{printed:?}");
+    assert_eq!(git.git(&["rev-parse", "integration/r2099"]), remote_tip);
+    let bare_text = bare.to_string_lossy().into_owned();
+    assert_eq!(
+        git.git(&["--git-dir", &bare_text, "rev-parse", "integration/r2099"]),
+        remote_tip,
+        "the new branch is on the remote"
+    );
+    let log = std::fs::read_to_string(log_path(&root)).unwrap_or_default();
+    let started = log
+        .lines()
+        .find(|line| line.contains("\"kind\":\"run_started\""))
+        .unwrap_or_default();
+    assert!(
+        started.contains("\"base_branch\":\"integration/r2099\"")
+            && started.contains("\"integration_branch\":\"integration/r2099\""),
+        "base and integration are one branch: {started}"
+    );
 }
 
 /// A remote that cannot be reached is refused: the local base may be stale, so
@@ -1723,10 +1794,12 @@ fn abandoning_refuses_without_a_terminal_and_logs_nothing() {
         String::from_utf8_lossy(&output.stderr)
     );
     let message = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(message.contains("stdin is not a terminal"), "{message}");
+    assert!(message.contains("needs_person.confirm"), "{message}");
+    // Only the refusal line: a host warning before it may carry backticks.
+    let refusal = refusal_line(&message);
     assert!(
-        message.contains("shprd run finish --abandon"),
-        "the refusal names the command to run: {message}"
+        !refusal.contains('`') && !refusal.contains("shprd "),
+        "the refusal hands over no command: {message}"
     );
     assert_eq!(last_event(root), before, "nothing was logged");
     assert!(!state(root)["finished"].as_bool().unwrap_or(false));
@@ -1759,7 +1832,7 @@ fn abandoning_is_refused_for_an_agent_actor_even_with_yes() {
     };
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(stderr.contains("only a human abandons a run"), "{stderr}");
+    assert!(stderr.contains("needs_person.abandon"), "{stderr}");
     assert_eq!(last_event(root), before, "nothing was logged");
 }
 
@@ -1975,6 +2048,7 @@ fn a_human_re_admits_a_dry_agent_and_the_run_may_use_it_again() {
     mark_dry(root, "w1");
 
     // The dry mark holds the run back, and the status says how to lift it.
+    let worktree = unmade_worktree(root);
     let spawn = [
         "agent",
         "spawn",
@@ -1986,7 +2060,7 @@ fn a_human_re_admits_a_dry_agent_and_the_run_may_use_it_again() {
         "--agent",
         "w1",
         "--worktree",
-        "/tmp/wt",
+        worktree.as_str(),
         "--branch",
         "feature/x",
     ];
@@ -2069,7 +2143,7 @@ fn an_orchestrator_may_not_re_admit_an_agent() {
     };
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(stderr.contains("only a human"), "{stderr}");
+    assert!(stderr.contains("needs_person.readmit"), "{stderr}");
     assert_eq!(last_event(root), before, "nothing was logged");
 }
 
@@ -2174,8 +2248,8 @@ fn override_without_a_terminal_and_without_yes_is_refused_and_logs_nothing() {
             "the finding is cosmetic",
         ],
     );
-    assert!(message.contains("stdin is not a terminal"), "{message}");
-    assert!(message.contains("shprd override"), "{message}");
+    assert!(message.contains("needs_person.confirm"), "{message}");
+    assert!(!message.contains('`'), "{message}");
     assert_eq!(last_event(root), before, "nothing was logged");
     assert!(override_events(root).is_empty());
     // And the work still cannot land, so nothing was set aside either.
@@ -2208,7 +2282,7 @@ fn an_orchestrator_override_is_refused_even_with_yes() {
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     assert!(
-        stderr.contains("only a human overrides a rule"),
+        stderr.contains("needs_person.override"),
         "the refusal says who may: {stderr}"
     );
     assert_eq!(last_event(root), before, "nothing was logged");
@@ -2237,7 +2311,7 @@ fn an_agent_override_is_refused_even_with_yes() {
     );
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(stderr.contains("only a human overrides a rule"), "{stderr}");
+    assert!(stderr.contains("needs_person.override"), "{stderr}");
     assert_eq!(last_event(root), before, "nothing was logged");
 }
 
@@ -2491,13 +2565,33 @@ fn every_human_verb_reads_the_actor_the_same_way() {
         let output = run_with_actor(root, "human", "orchestrator", &args);
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         assert_eq!(output.status.code(), Some(2), "{verb}: {stderr}");
-        assert!(stderr.contains("only a human"), "{verb}: {stderr}");
+        assert!(stderr.contains("needs_person."), "{verb}: {stderr}");
+        // No shell command and no key path reach an agent.
+        let refusal = refusal_line(&stderr);
+        assert!(
+            !refusal.contains('`') && !refusal.contains("user.key"),
+            "{verb}: {stderr}"
+        );
+        // SHP-15: a refusal names what the agent does next, never a command
+        // for the person to run.
+        for banned in [
+            "ask the maintainer",
+            "ask the person",
+            "the maintainer runs",
+            "own terminal",
+            "yourself in yours",
+        ] {
+            assert!(
+                !stderr.contains(banned),
+                "{verb}: the refusal hands the person a command ({banned:?}): {stderr}"
+            );
+        }
         assert_eq!(last_event(root), before, "{verb}: nothing was logged");
 
         // And the environment alone says the same thing.
         let output = run_as(root, "agent:w9", &args);
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-        assert!(stderr.contains("only a human"), "{verb}: {stderr}");
+        assert!(stderr.contains("needs_person."), "{verb}: {stderr}");
     }
 }
 
@@ -3206,4 +3300,13 @@ fn research_and_chat_cannot_be_asked_together() {
         ],
     );
     assert!(!output.status.success());
+}
+
+/// The refusal line of a stderr: the one that carries the `needs_person.` code,
+/// so a host warning printed before it cannot trip a check on the refusal.
+fn refusal_line(stderr: &str) -> &str {
+    stderr
+        .lines()
+        .find(|line| line.contains("needs_person."))
+        .unwrap_or(stderr)
 }

@@ -39,7 +39,7 @@ Clicks and keys:
 - Keys (`keys.json`):
   - global (Shepherdr's): `alt-1`…`alt-9` `tab.select:N`; `alt-left` / `alt-right` `tab.prev` / `tab.next`; `alt-down` / `alt-up` `space.next` / `space.prev`; `alt-enter` `pane.split:right`; `alt-shift-enter` `pane.split:down`; `alt-escape` `pane.close`; `ctrl-alt-left/down/up/right` `pane.go:<direction>`.
   - `layout:shprd` (wins over `global` inside the layout): `ctrl-k` and `ctrl-shift-k` `mod.open:shprd-jump` (Jump, a 620 × 480 popup that finds the coordinator, spaces and tasks; ↑ ↓ Enter Esc); `ctrl-shift-/` and `ctrl-shift-?` `mod.open:shprd-keybinds` (every key, 560 × 620); `f2` `shprd-tabs.rename-tab`; `shift-f2` `shprd-tabs.rename-space`; `ctrl-shift-b` `layout.toggle:panel`; `ctrl-shift-a` `shprd-tabs.show-tasks`; `ctrl-shift-w` `tab.close`; `ctrl-shift-n` `shprd-tabs.new-task`; `ctrl-shift-o` `shprd-tabs.open-coordinator`; `ctrl-shift-e` `shprd-tabs.new-space` (Add a folder).
-- Palette entries: "shprd: Accept task…", "shprd: Open task…", "shprd: New task…".
+- Palette entries: "shprd: Review task…", "shprd: Open task…", "shprd: New task…".
 - Look (layout `options`): **Pane gaps** Off (default) / 4 / 8 / 12 (each gap value puts the panes on `chrome` with 11 px rounded, 1 px `border`ed panes); **Sidebar button** Fold to rail (default) / Hide; **Space marks** Dots (default) / Letters / None; **Helpers** Show (default) / Folded.
 
 ## Built from

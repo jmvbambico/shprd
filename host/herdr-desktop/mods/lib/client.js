@@ -58,7 +58,7 @@
 
 import { exec, home, readTextFile, setShared, shared, spaces } from "herdr";
 
-import { needsUserKey, settingNeedsUserKey, userKeyFile, userKeyHeader } from "./userkey.js";
+import { acceptHeaders, needsUserKey, settingNeedsUserKey, userKeyFile, userKeyHeader } from "./userkey.js";
 import * as optimistic from "./optimistic.js";
 import { everyVisible } from "./visible.js";
 
@@ -567,6 +567,8 @@ const VERB_NAMES = {
   "task.reopen": "Reopen",
   "task.override": "Override",
   "run.sync": "Sync",
+  "run.pause": "Pause",
+  "run.resume": "Resume",
   "task.drop_many": "Drop",
   "ask.answer": "Answer",
   "task.resend_brief": "Resend brief",
@@ -1252,7 +1254,8 @@ export class Client {
     // Accept and override are the person's own decision: over this token the service
     // also wants the user key Settings had it write when the login password was set
     // (`userkey.js`). It is read fresh and sent in a header, never in the body.
-    const headers = needsUserKey(payload?.kind) ? await userKeyHeader(this.record?.userKey || userKeyFile()) : null;
+    // Accept and override also carry the desktop key, which needs no password.
+    const headers = needsUserKey(payload?.kind) ? await acceptHeaders(this.record?.userKey || userKeyFile()) : null;
     // A spawn verb answers when the agent is up (up to a minute), so its write waits that long.
     const writeWait = optimistic.SPAWN_KINDS.has(payload?.kind) ? optimistic.SPAWN_WRITE_MS : WRITE_WAIT;
     return this.call("POST", "/api/action", { body: payload, headers, writeWait });

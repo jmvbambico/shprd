@@ -477,10 +477,7 @@ const IMAGES_WITHHELD_NOTE: &str = shprd_core::review::SCREENSHOTS_UNSEEN_NOTE;
 
 /// Whether a proof path names an image by its extension.
 fn is_image_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"]
-        .iter()
-        .any(|ext| lower.ends_with(&format!(".{ext}")))
+    shprd_core::event::is_image_proof(path)
 }
 
 /// Whether `model` reads images: the program's own catalog column first (pi's
@@ -525,8 +522,9 @@ fn withheld_section(withheld: &[String]) -> String {
         "\n## Screenshots you cannot see\n\nYour model does not read images, so these proof \
          images are not in the packet. They were named, so the proof is present: that is not a \
          finding, and neither is your not seeing them. Do not judge a claim that rests only on \
-         them and raise no finding for it; the person checks them when they accept, and the \
-         verdict records that no reviewer saw them. A proof that is missing altogether is still \
+         them and raise no finding for it; the screenshots exist under these names and the person \
+         checks them on the run's pull request, whose body lists them, and the verdict \
+         records that no reviewer saw them. A proof that is missing altogether is still \
          a finding:\n\n",
     );
     for name in withheld {
@@ -2448,6 +2446,23 @@ pub struct Spent {
     pub reason: String,
     /// When the CLI said it comes back, ms since the epoch.
     pub reset_at_ms: Option<u64>,
+    /// When the error that says so happened, when the reviewer's own record
+    /// dates it (a pane has no date).
+    pub evidence_at_ms: Option<u64>,
+}
+
+impl Spent {
+    /// Whether `info` already holds this evidence: the program is on record as
+    /// dry until a time after the error happened, so the error is the one that
+    /// locked it out (or an older one), not a fresh failure. A reviewer
+    /// left open with its error on screen is read again on every pass; without
+    /// this it would lock the program out again each time its cooldown ends.
+    fn already_counted(&self, info: Option<&shprd_core::state::AgentInfo>) -> bool {
+        let (Some(at), Some(info)) = (self.evidence_at_ms, info) else {
+            return false;
+        };
+        info.dry && info.dry_until_ms.is_some_and(|until| at < until)
+    }
 }
 
 /// Reads a reviewer pane's bottom for an out-of-quota or rate-limit message.
@@ -2490,6 +2505,7 @@ pub fn spent_pane(patterns: &[String], screen: &str, working: bool, now_ms: u64)
     Some(Spent {
         reason: format!("{state}: {phrase}"),
         reset_at_ms: reset_at_ms.or(Some(now_ms + cooldown)),
+        evidence_at_ms: None,
     })
 }
 
@@ -2515,6 +2531,7 @@ pub fn spent_record(cut: &shprd_watch::records::Cut, working: bool, now_ms: u64)
     Some(Spent {
         reason: format!("{state}: {}", cut.message.trim()),
         reset_at_ms: cut.resets_at_ms.or(Some(now_ms + cooldown)),
+        evidence_at_ms: Some(cut.at_ms),
     })
 }
 
@@ -2968,6 +2985,15 @@ fn quota_recovery(
     step
 }
 
+/// Closes the reviewer tab of `task` attempt `attempt` and drops its record.
+fn close_dead_reviewer(mux: &dyn Host, env: &ReviewEnv<'_>, task: &str, attempt: u32) {
+    let record = tab_record_path(&env.spawn.briefs_dir, &env.spawn.run, task, attempt);
+    if let Ok(tab) = std::fs::read_to_string(&record) {
+        spawn::close_tab(mux, &shprd_mux::TabId::new(tab.trim()));
+    }
+    let _ = std::fs::remove_file(&record);
+}
+
 /// The body of [`switch_exhausted`] over an already built environment and the
 /// reviews it found waiting.
 fn switch_exhausted_in(
@@ -3158,8 +3184,11 @@ fn switch_exhausted_in(
             .agents
             .get(&reviewer)
             .is_some_and(|info| info.dry && info.dry_until_ms.is_none_or(|until| until > now_ms));
+        // Evidence the program's dry window already holds is not a new failure.
+        let counted = spent.already_counted(state.agents.get(&reviewer));
         if failing_over
             && !already
+            && !counted
             && let Err(err) = ctx.commit(EventKind::Dry {
                 agent: reviewer.clone(),
                 reason: spent.reason.clone(),
@@ -3189,6 +3218,10 @@ fn switch_exhausted_in(
                 out.push(ReviewSwitch::Switched { task, line });
             }
             Err(message) if message.contains(NO_REVIEWER_LEFT) => {
+                // The dead reviewer's tab stays open when nobody takes over,
+                // with its error on screen: close it and forget it, so it is
+                // never read again as fresh evidence.
+                close_dead_reviewer(mux, env, &task, attempt);
                 let why = message
                     .split_once(": ")
                     .map_or(message.as_str(), |(_, rest)| rest)
@@ -6818,6 +6851,100 @@ project_dirs = []
         );
     }
 
+    /// A claude review on its engine failover whose reviewer sits open with a
+    /// rate-limit error dated 2099 in its record; returns the pass's result with
+    /// `dry_before` (the reset it was last dry until, if any) and `now_ms`.
+    fn rate_limited_reviewer_pass(dry_before: Option<u64>, now_ms: u64) -> Option<u64> {
+        use shprd_agents::transcript::{Roots, cwd_slug};
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        scratch.reported(&ctx);
+        for note in [None, Some("review retried on claude because it was spent")] {
+            ctx.commit(EventKind::ReviewRequested {
+                task: "T1".to_string(),
+                attempt: 1,
+                reviewer: "claude".to_string(),
+                degraded: false,
+                note: note.map(str::to_owned),
+                head: None,
+            })
+            .unwrap();
+        }
+        if let Some(until) = dry_before {
+            ctx.commit(EventKind::Dry {
+                agent: "claude".to_string(),
+                reason: "rate-limited: 429".to_string(),
+                reset_at_ms: Some(until),
+            })
+            .unwrap();
+        }
+        let mut env = program_env(&scratch, &ctx, "claude");
+        env.spawn.transcript_roots = Roots::at(scratch.home.path());
+        let packet = real_dir(&packet_dir(&env.reviews_dir, "t1", "T1", 1));
+        std::fs::create_dir_all(&packet).unwrap();
+        let slug = cwd_slug(shprd_agents::spec::TranscriptFormat::ClaudeJsonl, &packet);
+        let dir = scratch.home.path().join(".claude/projects").join(slug);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = r#"{"timestamp":"2099-01-01T00:00:00Z","type":"assistant","isApiErrorMessage":true,"error":"rate_limit","message":{"role":"assistant","content":[{"type":"text","text":"Rate limit reached"}]}}"#;
+        std::fs::write(dir.join("open.jsonl"), line).unwrap();
+        let mux = shprd_mux::fake::FakeMux::default()
+            .with_ready_agent()
+            .with_starter_tab();
+        let space = mux
+            .create_space(
+                &spawn::repo_space_name(&scratch.repo_name()),
+                scratch.root(),
+            )
+            .unwrap();
+        let tab = mux.list_tabs(&space.id).unwrap().remove(0);
+        let record = tab_record_path(&env.spawn.briefs_dir, &env.spawn.run, "T1", 1);
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(&record, tab.id.as_str()).unwrap();
+        let state = ctx.state().unwrap();
+        switch_exhausted_in(
+            &mux,
+            &ctx,
+            scratch.home.path(),
+            &env,
+            &state,
+            vec![("T1".to_string(), 1, "claude".to_string())],
+            now_ms,
+        );
+        ctx.state()
+            .unwrap()
+            .agents
+            .get("claude")
+            .and_then(|info| info.dry.then_some(info.dry_until_ms).flatten())
+    }
+
+    /// A real, fresh rate limit on the reviewer's own record marks its program
+    /// dry (a 2099 error is newer than anything the program was dry until).
+    #[test]
+    fn a_fresh_rate_limit_in_the_reviewers_record_marks_the_program_dry() {
+        let until = rate_limited_reviewer_pass(None, 4_070_908_800_000 + 1_000);
+        assert_eq!(until, Some(4_070_908_800_000 + 1_000 + RATE_COOLDOWN_MS));
+    }
+
+    /// The error a reviewer left open on screen already locked the program out:
+    /// when that cooldown ends the same error is read again and must not lock it
+    /// out a second time (the false 429 lockout of pi).
+    #[test]
+    fn a_stale_error_on_an_open_reviewer_does_not_relock_the_program() {
+        // Dry until after the error's own time; the cooldown has run out by `now`.
+        let until = 4_100_000_000_000;
+        let kept = rate_limited_reviewer_pass(Some(until), until + 1_000);
+        assert_eq!(kept, Some(until), "the old window stands, no fresh one");
+    }
+
+    /// An error newer than the end of the last cooldown is a new failure.
+    #[test]
+    fn an_error_newer_than_the_last_cooldown_locks_the_program_again() {
+        let until = 4_000_000_000_000;
+        let now = 4_100_000_000_000;
+        let kept = rate_limited_reviewer_pass(Some(until), now);
+        assert_eq!(kept, Some(now + RATE_COOLDOWN_MS));
+    }
+
     /// A claude review out for a while, its tab recorded when `with_tab`, and the
     /// pane that tab names.
     fn stuck_fixture<'a>(
@@ -7522,6 +7649,8 @@ project_dirs = []
         );
         let text = withheld_section(&[".shprd/proof/ui.png".to_string()]);
         assert!(text.contains("that is not a finding"), "{text}");
+        assert!(text.contains("run's pull request"), "{text}");
+        assert!(text.contains("`.shprd/proof/ui.png`"), "{text}");
         assert!(
             text.contains("missing altogether is still a finding"),
             "{text}"

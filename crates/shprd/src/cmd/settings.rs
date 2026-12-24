@@ -62,8 +62,8 @@ pub fn run(
     let data = crate::ctx::resolve_data_dir();
     let checker = Checker::load(Some(&data));
     match command {
-        SettingsCommand::Show(args) => show(&loaded, root, args, json, &checker),
-        SettingsCommand::Get(args) => get(&loaded, root, args, json, &checker),
+        SettingsCommand::Show(args) => show(&loaded, &home, root, args, json, &checker),
+        SettingsCommand::Get(args) => get(&loaded, &home, root, args, json, &checker),
         SettingsCommand::Set(args) => set(
             &loaded,
             &home,
@@ -143,6 +143,7 @@ fn task_layer(root: Option<&Path>, task: Option<&str>) -> Result<Option<Layer>, 
 /// Runs `settings show`.
 fn show(
     loaded: &Loaded,
+    home: &Path,
     root: Option<&Path>,
     args: &SettingsShowArgs,
     json: bool,
@@ -150,7 +151,7 @@ fn show(
 ) -> Result<(), CliError> {
     let task = task_layer(root, args.task.as_deref())?;
     let resolved = loaded.resolve(task.as_ref());
-    let checker = with_catalogs(checker.clone(), &resolved);
+    let checker = with_catalogs(checker.clone(), &resolved, home);
     let checked = check(&resolved, &checker);
     let skipped = skipped_note(&checked, &resolved);
     if json {
@@ -187,6 +188,7 @@ fn show(
 /// Runs `settings get`.
 fn get(
     loaded: &Loaded,
+    home: &Path,
     root: Option<&Path>,
     args: &SettingsGetArgs,
     json: bool,
@@ -196,7 +198,7 @@ fn get(
     let task = task_layer(root, args.task.as_deref())?;
     let resolved = loaded.resolve(task.as_ref());
     let row = row_of(&resolved, &key);
-    let checker = with_catalogs(checker.clone(), &resolved);
+    let checker = with_catalogs(checker.clone(), &resolved, home);
     let checked = check(&resolved, &checker);
     let skipped = skipped_note(&checked, &resolved);
     if json {
@@ -323,25 +325,44 @@ fn require_person_for(
     confirm::require_human(
         actor,
         &format!("writes `{name}`"),
-        "ask the person to run it in their own terminal with their accept key",
+        confirm::NeedsPerson::Settings,
     )?;
     let user_key = shprd_remote::UserKey::new(shprd_remote::user_key_file(home));
     if !user_key.exists() {
-        return Err(invalid(anyhow!(
-            "`{name}` decides what runs or lands with no one watching, so only the person may \
-             write it, and there is no accept key yet because no login password is set: \
-             set a login password first (`shprd web password set`, or in Settings), then pass \
-             the key it creates (`--user-key` or SHPRD_USER_KEY). Nothing was written"
-        )));
+        return Err(key_refusal(
+            &name,
+            "there is no accept key yet because no login password is set: set one first (`shprd web password set`, or in Settings), then pass the key it creates (`--user-key` or SHPRD_USER_KEY)",
+        ));
     }
     let env = std::env::var("SHPRD_USER_KEY").ok();
     match given.or(env.as_deref()) {
         Some(given) if user_key.matches(given) => Ok(()),
-        _ => Err(invalid(anyhow!(
-            "`{name}` decides what runs or lands with no one watching, so only the person may \
-             write it: pass their accept key (`--user-key` or SHPRD_USER_KEY; it is in \
-             `~/.config/shprd/user.key`). Nothing was written"
-        ))),
+        _ => Err(key_refusal(
+            &name,
+            "pass their accept key (`--user-key` or SHPRD_USER_KEY; it is in `~/.config/shprd/user.key`)",
+        )),
+    }
+}
+
+/// The refusal for a key-guarded write without the accept key.
+///
+/// A caller with no terminal is an agent: it gets the code and the board
+/// action only, never a command or the key's path. A person at their own
+/// terminal also gets how to pass the key.
+fn key_refusal(name: &str, human_hint: &str) -> CliError {
+    key_refusal_for(name, human_hint, confirm::at_own_terminal())
+}
+
+/// [`key_refusal`] with the terminal answer given.
+fn key_refusal_for(name: &str, human_hint: &str, at_terminal: bool) -> CliError {
+    let act = format!("writes `{name}`");
+    if at_terminal {
+        invalid(format!(
+            "{} ({human_hint})",
+            confirm::NeedsPerson::Settings.message(&act)
+        ))
+    } else {
+        confirm::NeedsPerson::Settings.refusal(&act)
     }
 }
 
@@ -379,7 +400,7 @@ fn check(resolved: &Resolved, checker: &Checker) -> Checked {
 /// Only those are read: a program no role gives an effort is never asked, so a
 /// read of the settings stays a read. A listing that cannot be read is skipped —
 /// the effort check then says nothing rather than guessing.
-fn with_catalogs(checker: Checker, resolved: &Resolved) -> Checker {
+fn with_catalogs(checker: Checker, resolved: &Resolved, home: &Path) -> Checker {
     let roles = resolved.roles();
     let programs: Vec<&str> = roles
         .iter()
@@ -402,7 +423,7 @@ fn with_catalogs(checker: Checker, resolved: &Resolved) -> Checker {
         let Some(spec) = specs.iter().find(|spec| spec.id == program) else {
             continue;
         };
-        if let Some(catalog) = data.catalog(spec, &path_env, CATALOG_TIMEOUT) {
+        if let Some(catalog) = data.catalog(spec, &path_env, Some(home), CATALOG_TIMEOUT) {
             catalogs.insert(program.to_owned(), catalog);
         }
     }
@@ -523,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn the_merge_mode_needs_the_person_and_their_key() {
+    fn the_permission_mode_needs_the_person_and_their_key() {
         let home = tempfile::tempdir().expect("home");
         let remote_key = shprd_remote::UserKey::new(shprd_remote::user_key_file(home.path()));
         remote_key.ensure().expect("key");
@@ -542,27 +563,44 @@ mod tests {
                 actor,
             )
         };
-        for key in [
-            "tasks.merge",
-            "land.merge",
-            " tasks.merge ",
-            "roles.worker.perm",
-        ] {
+        for key in ["roles.worker.perm", " roles.worker.perm "] {
             let err = go(key, None, "").expect_err("no key is refused");
-            assert!(err.to_string().contains("accept key"), "{key}: {err}");
+            assert!(
+                err.to_string().contains("needs_person.settings"),
+                "{key}: {err}"
+            );
             assert!(go(key, Some("wrong"), "").is_err(), "{key}: wrong key");
             let err = go(key, Some(&secret), "worker").expect_err("an agent is refused");
-            assert!(err.to_string().contains("only a human"), "{key}: {err}");
+            assert!(
+                err.to_string().contains("needs_person.settings"),
+                "{key}: {err}"
+            );
+            assert!(!err.to_string().contains("user.key"), "{key}: {err}");
         }
         assert!(!home.path().join("settings.toml").exists());
-        go("land.merge", Some(&secret), "").expect("the person with the key");
+        go("roles.worker.perm", Some(&secret), "").expect("the person with the key");
         let loaded = load(home.path(), None).expect("reloads");
         let unset_args = SettingsUnsetArgs {
-            key: "tasks.merge".into(),
+            key: "roles.worker.perm".into(),
             for_repo: false,
             task: None,
             user_key: None,
         };
         assert!(unset(&loaded, home.path(), &unset_args, true, "").is_err());
+    }
+
+    /// An agent (no terminal) is told no key path and no command; the person
+    /// at their own terminal still is.
+    #[test]
+    fn the_key_path_reaches_only_a_person_at_a_terminal() {
+        let hint = "pass their accept key (`--user-key`; it is in `~/.config/shprd/user.key`)";
+        let agent = key_refusal_for("tasks.merge", hint, false).to_string();
+        assert!(agent.contains("needs_person.settings"), "{agent}");
+        assert!(
+            !agent.contains("user.key") && !agent.contains("--user-key"),
+            "{agent}"
+        );
+        let person = key_refusal_for("tasks.merge", hint, true).to_string();
+        assert!(person.contains("user.key"), "{person}");
     }
 }

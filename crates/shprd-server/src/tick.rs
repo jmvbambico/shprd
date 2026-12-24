@@ -101,6 +101,11 @@ pub trait FactsSource: Send + Sync {
     /// The tasks that have an agent running right now.
     fn live(&self, state: &RunState) -> BTreeSet<String>;
 
+    /// Tells the source the engine reran `task`'s cancelled checks at `head`,
+    /// so later facts count the rerun against the bound and restart the wait
+    /// for a verdict. The default keeps no count.
+    fn note_checks_rerun(&self, _task: &str, _head: &str) {}
+
     /// [`FactsSource::live`], but `None` when the host could not be asked: an
     /// error is not "nothing is live". The news pass skips on `None`, so a
     /// transient host error cannot read as stopped or stalled workers.
@@ -228,6 +233,9 @@ pub struct LiveFacts {
     /// Where `seen_unsettled` is kept on disk, so a restart of the service does
     /// not start the wait again; `None` keeps it in memory only.
     clock_file: Option<std::path::PathBuf>,
+    /// How many times cancelled checks were rerun, by task and the commit.
+    /// A restart of the service forgets it, which only allows the bound again.
+    reruns: std::sync::Mutex<BTreeMap<String, (String, u32)>>,
     /// When each task was first seen idle, kept across passes.
     seen_idle: std::sync::Mutex<BTreeMap<String, u64>>,
     /// When the host was last read for idleness, so a long gap between two
@@ -274,6 +282,7 @@ impl LiveFacts {
             reading: None,
             seen_unsettled: std::sync::Mutex::new(BTreeMap::new()),
             clock_file: None,
+            reruns: std::sync::Mutex::new(BTreeMap::new()),
             seen_idle: std::sync::Mutex::new(BTreeMap::new()),
             last_idle_reading: std::sync::Mutex::new(None),
         }
@@ -296,6 +305,7 @@ impl LiveFacts {
         // and the planner lands it rather than waiting. With no tip read, the
         // forge's head is the only commit there is.
         let at_commit = tip.unwrap_or(&status.head_sha).to_string();
+        let at_commit_for_reruns = at_commit.clone();
         let mut seen = self
             .seen_unsettled
             .lock()
@@ -325,7 +335,20 @@ impl LiveFacts {
                 let _ = std::fs::write(path, text);
             }
         }
+        let reruns = self
+            .reruns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&task.id)
+            .filter(|(commit, _)| *commit == at_commit_for_reruns)
+            .map_or(0, |(_, count)| *count);
         PrFacts {
+            checks_cancelled: if unsettled {
+                status.checks_detail.cancelled.clone()
+            } else {
+                Vec::new()
+            },
+            checks_reruns: reruns,
             open,
             merged: status.merged,
             checks: status.checks_passed,
@@ -380,6 +403,30 @@ impl LiveFacts {
 }
 
 impl FactsSource for LiveFacts {
+    fn note_checks_rerun(&self, task: &str, head: &str) {
+        let mut reruns = self
+            .reruns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = reruns
+            .entry(task.to_string())
+            .or_insert_with(|| (head.to_string(), 0));
+        if entry.0 != head {
+            *entry = (head.to_string(), 0);
+        }
+        entry.1 += 1;
+        drop(reruns);
+        // The rerun starts a new wait: a card follows only when the fresh run
+        // does not settle either.
+        let mut seen = self
+            .seen_unsettled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = seen.get_mut(task) {
+            entry.1 = SystemClock.now_ms();
+        }
+    }
+
     /// The forge's word on the task's pull request, timed at the commit a
     /// landing would push.
     ///
@@ -1278,6 +1325,11 @@ impl Worker {
             let Ok((state, _)) = ledger::load(&self.repo) else {
                 return;
             };
+            // A paused run starts nothing, queued starts included: they stay
+            // queued and go out on the first pass after the resume.
+            if state.paused {
+                return;
+            }
             let startable = state.tasks.get(&task).is_some_and(|found| {
                 matches!(found.status, TaskStatus::Queued | TaskStatus::Failed)
             });
@@ -1362,6 +1414,12 @@ impl Worker {
         }
     }
 
+    /// Whether the run is paused now, reading the log again; `planned` is what
+    /// the pass planned from, kept when the log cannot be read.
+    fn paused_now(&self, planned: &RunState) -> bool {
+        ledger::load(&self.repo).map_or(planned.paused, |(fresh, _)| fresh.paused)
+    }
+
     /// Whether a new worker must wait for disk space; the reason when it must.
     ///
     /// Below `tasks.min_free_gb` the janitor's cleanup of past runs and handed-in
@@ -1389,6 +1447,10 @@ impl Worker {
         }
         self.clean_for_space(&layout);
         free = read(&layout.root).unwrap_or(free);
+        if free < floor {
+            self.free_own_build_cache(read, &layout, floor_gb);
+            free = read(&layout.root).unwrap_or(free);
+        }
         if free >= floor {
             let _ = std::fs::remove_file(&marker);
             return None;
@@ -1424,12 +1486,14 @@ impl Worker {
         ))
     }
 
-    /// The environment that points a build in `worktree` at the run's shared
-    /// build cache (`tasks.build_cache`); empty when nothing is shared.
-    pub(crate) fn build_cache_env(
+    /// The environment that points a build of `task` in `worktree` at that
+    /// task's own build folder (`tasks.build_cache`); empty when nothing is
+    /// shared. No two worktrees build into one folder.
+    pub fn build_cache_env(
         &self,
         run: &str,
         worktree: &std::path::Path,
+        task: &str,
     ) -> Vec<(String, Option<String>)> {
         use shprd_core::settings::Loaded;
 
@@ -1440,13 +1504,35 @@ impl Worker {
             return Vec::new();
         };
         let layout = Layout::from_settings(&self.home, &self.repo);
-        shprd_git::build_cache::env(
-            &loaded.resolve(None).tasks().build_cache,
-            worktree,
-            &layout,
-            &repo_name,
-            run,
-        )
+        let setting = loaded.resolve(None).tasks().build_cache;
+        shprd_git::build_cache::env(&setting, worktree, &layout, &repo_name, run, task)
+    }
+
+    /// Frees shprd's own build cache (idle tasks' folders, then the seed's
+    /// incremental output and stale artifacts) for a start held by the disk
+    /// floor, and logs what it freed.
+    fn free_own_build_cache(&self, read: &crate::disk::FreeSpace, layout: &Layout, floor_gb: u32) {
+        let Ok((state, _)) = ledger::load(&self.repo) else {
+            return;
+        };
+        let Some(name) = self
+            .repo
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+        else {
+            return;
+        };
+        let busy: Vec<String> = state
+            .tasks
+            .values()
+            .filter(|task| task.status == shprd_core::state::TaskStatus::Working)
+            .map(|task| task.id.to_string())
+            .collect();
+        let run = state.run.as_ref().map(|run| run.run_id.as_str());
+        match crate::disk::guard(read, layout, &name, run, &busy, floor_gb) {
+            Ok(Some(line)) | Err(line) => tracing::info!("{line}"),
+            Ok(None) => {}
+        }
     }
 
     /// The janitor's disk cleanup, for a start that found the disk below its
@@ -2432,13 +2518,31 @@ impl Worker {
         if !shprd_core::tick::same_commit(reviewed, &tip) || !worktree.is_dir() {
             return Ok(false);
         }
+        let base_ref = shprd_git::sync::freshest_base(&Git::new(&self.repo), base_name);
+        // A base that holds the task's own merge (the engine's, or one made on
+        // the forge or by hand, squashed or not) is a landing to record, never
+        // a clash with "work that landed after it".
+        if let Some(outcome) = self.merged_into_base(task, &tip, &base_ref) {
+            return match self.record_landed(
+                &task.id,
+                base_name,
+                &tip,
+                task.pr.as_ref().map(|pr| pr.number),
+                outcome,
+            ) {
+                Ok(_) => Ok(true),
+                Err(err) => {
+                    tracing::warn!(task = %task.id, %err, "could not record the task's landing");
+                    Ok(false)
+                }
+            };
+        }
         // The merge and the checks it re-runs build in the task's worktree: they
         // wait for space like a start does, and run again once it is back.
         if self.disk_held().is_some() {
             return Err(DiskHeld);
         }
         let (config, _) = self.pass_config();
-        let base_ref = shprd_git::sync::freshest_base(&Git::new(&self.repo), base_name);
         let check_timeout = shprd_core::settings::Loaded::read(&self.home, Some(&self.repo))
             .map(|loaded| loaded.resolve(None).tasks().check_timeout_mins)
             .unwrap_or(shprd_core::settings::DEFAULT_CHECK_TIMEOUT_MINS);
@@ -2460,6 +2564,28 @@ impl Worker {
                 Ok(false)
             }
         }
+    }
+
+    /// How the task's work is already in `base_ref`, when it is: git sees its
+    /// commits or its squashed change there, or the forge says its pull request
+    /// merged at this very head.
+    fn merged_into_base(
+        &self,
+        task: &Task,
+        tip: &str,
+        base_ref: &str,
+    ) -> Option<shprd_core::event::LandOutcome> {
+        let git = Git::new(&self.repo);
+        if let Some(outcome) = land::work_in_base(&git, tip, base_ref, land::has_work(task)) {
+            return Some(outcome);
+        }
+        let pr = task.pr.as_ref()?;
+        if self.local {
+            return None;
+        }
+        let status = self.forge().status(pr.number).ok()?;
+        (status.merged && status.head_sha == tip)
+            .then_some(shprd_core::event::LandOutcome::AlreadyMerged)
     }
 
     /// One task's update: merge, judge, record. See [`Self::update_ready_tasks`].
@@ -2497,7 +2623,7 @@ impl Worker {
                     );
                 }
                 let cache_env = match one.state.run.as_ref() {
-                    Some(run) => self.build_cache_env(&run.run_id, worktree),
+                    Some(run) => self.build_cache_env(&run.run_id, worktree, &task.id),
                     None => Vec::new(),
                 };
                 // The gate commands, then the tests of each crate the task
@@ -2934,6 +3060,7 @@ impl Worker {
         let (live, idle, odd) = (&reading.live, &reading.idle, &reading.odd);
         let written = &reading.written;
         let index = shprd_views::cards::EscalationIndex::new(state);
+        let (config, _) = self.pass_config();
         state
             .tasks
             .keys()
@@ -2946,6 +3073,14 @@ impl Worker {
                 )
                 .unwrap_or_default();
                 signal.provider_cut = retries.get(id).cloned();
+                signal.going_back = state.tasks.get(id).is_some_and(|task| {
+                    shprd_core::tick::going_back(
+                        state,
+                        task,
+                        config.review.rounds,
+                        config.review.must_fix,
+                    )
+                });
                 signal.started_ms = started.and_then(|at| at.get(id).copied());
                 let agents = if live.contains(id) {
                     // An agent seen idle is quiet since it was first seen so: the
@@ -3226,6 +3361,15 @@ impl Worker {
         quiet: &BTreeSet<(String, String)>,
     ) -> StepReport {
         let mut cause: Option<String> = None;
+        // The person may pause between the plan and this step: the log is read
+        // again, so a pause recorded meanwhile still holds the step back.
+        if matches!(
+            step,
+            Step::Start { .. } | Step::SendBack { .. } | Step::Land { .. }
+        ) && self.paused_now(state)
+        {
+            return StepReport::done(step, "held: the run is paused", None);
+        }
         let result = match step {
             Step::Start { .. } | Step::SendBack { .. } if self.disk_held().is_some() => {
                 // Held, not failed: the task stays queued and the next pass asks again.
@@ -3264,6 +3408,13 @@ impl Worker {
             Step::DepDropped { task, dep, body } => self.dep_dropped_card(step, task, dep, body),
             Step::ChecksStuck { task, ask, body } => self.checks_stuck_card(step, task, ask, body),
             Step::ChecksStuckClose { task, ask } => self.checks_stuck_close(step, task, ask),
+            Step::RerunChecks {
+                task,
+                number,
+                head,
+                checks,
+                attempt,
+            } => self.rerun_checks(step, task, *number, head, checks, *attempt),
             Step::SendBack { task, attempt } => self.send_back(state, task, *attempt),
             Step::Escalate {
                 task,
@@ -3519,6 +3670,53 @@ impl Worker {
             self.notify(Some(seq));
         }
         Ok(StepReport::done(step, body.to_string(), seq))
+    }
+
+    /// Reruns a pull request's cancelled checks (a job no runner picked up) and
+    /// records it in the log, so no card is raised for a runner shortage.
+    fn rerun_checks(
+        &self,
+        step: &Step,
+        task: &str,
+        number: u64,
+        head: &str,
+        checks: &[String],
+        attempt: u32,
+    ) -> Result<StepReport, String> {
+        let names = checks.join(", ");
+        // Counted even when the forge fails or reran nothing, so a forge that
+        // cannot rerun still ends in the card instead of a loop.
+        self.facts.note_checks_rerun(task, head);
+        let reran = self.forge().rerun_cancelled(number).map_err(|err| {
+            format!("{task}: could not rerun the cancelled checks ({names}): {err}")
+        })?;
+        let line = if reran.is_empty() {
+            format!(
+                "{task}: checks {names} were cancelled and the forge reran none (rerun {attempt} of {})",
+                shprd_core::gate::MAX_CHECKS_RERUNS
+            )
+        } else {
+            format!(
+                "{task}: reran cancelled checks {} (no runner picked them up; rerun {attempt} of {})",
+                reran.join(", "),
+                shprd_core::gate::MAX_CHECKS_RERUNS
+            )
+        };
+        // A progress record in the run's log (it never moves the task's status),
+        // so the rerun shows in the task's history, not only in a tracing line.
+        let message: String = line
+            .strip_prefix(&format!("{task}: "))
+            .unwrap_or(&line)
+            .chars()
+            .take(shprd_core::event::TASK_STATUS_MAX_CHARS)
+            .collect();
+        let seq = self.commit(EventKind::TaskStatus {
+            task: task.to_string(),
+            message,
+            progress: None,
+        })?;
+        self.notify(Some(seq));
+        Ok(StepReport::done(step, line, Some(seq)))
     }
 
     /// Closes a stuck-checks card that says "no checks" now that checks exist.
@@ -5270,9 +5468,6 @@ pub fn pass_config(home: &Path, repo: &Path, base: &Config) -> (Config, Option<u
     };
     let mut config = base.clone();
     let mut interval = None;
-    if named(TaskKey::Merge) {
-        config.land.merge = tasks.merge;
-    }
     if named(TaskKey::MaxRunning) {
         config.tick.max_running = tasks.max_running;
     }
@@ -5364,6 +5559,9 @@ pub async fn run(
     let marker = pass_marker(&worker.state_dir, &worker.repo);
     // A marker left by a service that died mid-pass says nothing about this one.
     let _ = std::fs::remove_file(&marker);
+    // A request left by a verb before this service started is answered by the
+    // first pass, which runs at once anyway.
+    take_tick_request(&worker.repo);
     let mut wait = interval;
     tokio::pin!(shutdown);
     loop {
@@ -5408,9 +5606,56 @@ pub async fn run(
             }
         }
         tokio::select! {
-            _ = tokio::time::sleep(wait) => {}
+            _ = wait_for_next_pass(&worker.repo, wait) => {}
             _ = &mut shutdown => return,
         }
+    }
+}
+
+/// The file whose presence asks the service for a pass now.
+fn tick_request_file(repo: &Path) -> PathBuf {
+    repo.join(".shprd").join("tick-request")
+}
+
+/// Asks the service that serves `repo` for a pass at once, instead of at the
+/// end of its interval.
+///
+/// A task added or released by another process (the coordinator's `shprd agent
+/// task add`) should start now, not up to a tick later, and nobody should have
+/// to run `shprd tick` to make it. The request is a file in the repository's
+/// own `.shprd` folder, which the service and every verb already agree on; the
+/// service's wait polls it. It writes nothing when no service has ever served
+/// the repository (no `.shprd/engine.lock`), so a repository with no service
+/// is left as it was. A failure to write is not the caller's: the interval
+/// still starts the task.
+pub fn request_tick(repo: &Path) {
+    let dir = repo.join(".shprd");
+    if !dir.join("engine.lock").exists() {
+        return;
+    }
+    let _ = std::fs::write(tick_request_file(repo), b"");
+}
+
+/// Whether a pass was asked for, clearing the request.
+fn take_tick_request(repo: &Path) -> bool {
+    std::fs::remove_file(tick_request_file(repo)).is_ok()
+}
+
+/// How often the wait between passes looks for a request.
+const REQUEST_POLL: Duration = Duration::from_millis(250);
+
+/// Waits out `wait`, or less when [`request_tick`] is called.
+async fn wait_for_next_pass(repo: &Path, wait: Duration) {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        if take_tick_request(repo) {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        tokio::time::sleep(REQUEST_POLL.min(deadline - now)).await;
     }
 }
 
@@ -5769,6 +6014,41 @@ mod coordinator_nudge_tests {
             })
             .unwrap_or(0);
         assert_eq!(held, 1);
+    }
+}
+
+#[cfg(test)]
+mod tick_request_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_repository_no_service_served_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        request_tick(dir.path());
+        assert!(!dir.path().join(".shprd").exists());
+        assert!(!take_tick_request(dir.path()));
+    }
+
+    #[tokio::test]
+    async fn a_request_ends_the_wait_and_is_spent() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".shprd")).unwrap();
+        std::fs::write(dir.path().join(".shprd").join("engine.lock"), b"").unwrap();
+        request_tick(dir.path());
+        let began = std::time::Instant::now();
+        wait_for_next_pass(dir.path(), Duration::from_secs(30)).await;
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert!(!take_tick_request(dir.path()), "the request is spent");
+    }
+
+    #[tokio::test]
+    async fn without_a_request_the_wait_runs_its_course() {
+        let dir = tempfile::tempdir().unwrap();
+        let began = std::time::Instant::now();
+        wait_for_next_pass(dir.path(), Duration::from_millis(300)).await;
+        assert!(began.elapsed() >= Duration::from_millis(290));
     }
 }
 

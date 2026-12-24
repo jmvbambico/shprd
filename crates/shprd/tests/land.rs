@@ -31,6 +31,9 @@ const ACTOR_ENV: &str = "SHPRD_ACTOR";
 /// The branch the run pushes.
 const INT_BRANCH: &str = "shprd/r1/int";
 
+/// The integration branch a run with its own branch pushes.
+const SEPARATE_BRANCH: &str = "integration/r1";
+
 /// A repository, a bare `origin`, a home, and the temp directory holding them.
 struct Fixture {
     /// Keeps the temp directory alive.
@@ -236,6 +239,22 @@ merge = \"{merge}\"
             "main",
             "--integration",
             "main",
+        ]);
+    }
+
+    /// Starts run `r1` cut from `main`, integrating on its own branch.
+    fn start_separate(&self) {
+        self.git(&["push", "origin", "main"]);
+        self.git(&["switch", "--detach"]);
+        self.ok(&[
+            "run",
+            "start",
+            "--run-id",
+            "r1",
+            "--base",
+            "main",
+            "--integration",
+            SEPARATE_BRANCH,
         ]);
     }
 
@@ -999,10 +1018,7 @@ fn merge_waits_for_approval_and_merges_once_a_human_approves() {
 
     fixture.script_forge(&status_script(&head, false, Some(true)));
     let message = fixture.refused(&["land", "--merge"]);
-    assert!(
-        message.contains("waiting for your approval: run `shprd approve`"),
-        "{message}"
-    );
+    assert!(message.contains("waiting for your OK"), "{message}");
     assert!(calls_with(&fixture.forge_calls(), "merge ").is_empty());
 
     fixture.script_forge(&status_script(&head, true, Some(true)));
@@ -1066,7 +1082,7 @@ fn approve_waits_for_the_runs_integration_lock() {
 fn approve_without_a_terminal_and_without_yes_is_refused() {
     let fixture = landed();
     let message = fixture.refused(&["approve"]);
-    assert!(message.contains("stdin is not a terminal"), "{message}");
+    assert!(message.contains("needs_person.confirm"), "{message}");
     assert_eq!(fixture.approved_head(), None);
 }
 
@@ -1083,7 +1099,7 @@ fn approve_is_refused_for_an_agent_actor_even_with_yes() {
     };
     assert_eq!(output.status.code(), Some(2));
     let message = String::from_utf8_lossy(&output.stderr).to_string();
-    assert!(message.contains("only a human approves"), "{message}");
+    assert!(message.contains("needs_person.approve"), "{message}");
     assert_eq!(fixture.approved_head(), None, "nothing was written");
 }
 
@@ -1132,7 +1148,7 @@ fn an_approval_of_an_older_head_still_waits() {
     assert_ne!(head, approved, "the head moved past the approval");
     fixture.script_forge(&status_script(&head, false, Some(true)));
     let message = fixture.refused(&["land", "--merge"]);
-    assert!(message.contains("waiting for your approval"), "{message}");
+    assert!(message.contains("waiting for your OK"), "{message}");
     assert!(calls_with(&fixture.forge_calls(), "merge ").is_empty());
     assert!(!fixture.recorded_merge(1));
 }
@@ -1166,7 +1182,7 @@ fn auto_never_merges_into_a_protected_base() {
     fixture.script_forge(&status_script(&head, false, Some(true)));
     let message = fixture.refused(&["land", "--merge"]);
     assert!(
-        message.contains("waiting for your approval: run `shprd approve`"),
+        message.contains("waiting for your OK"),
         "main is protected, so auto still waits: {message}"
     );
     assert!(!fixture.recorded_merge(1));
@@ -1225,7 +1241,7 @@ fn a_merge_done_on_the_forge_is_recorded_once() {
     fixture.script_forge(&merged_script(&head));
     let printed = fixture.ok(&["land", "--merge"]);
     assert!(
-        printed.contains("merged https://example.invalid/pull/1"),
+        printed.contains("pull request #1 is merged (https://example.invalid/pull/1)"),
         "{printed}"
     );
     assert_eq!(
@@ -1419,7 +1435,7 @@ fn drop_is_refused_without_a_terminal_and_for_an_agent_actor() {
     // No terminal and no --yes: nobody answered the question, so nothing is
     // dropped and nothing is written.
     let message = fixture.refused(&["drop", "T2", "--reason", "not needed"]);
-    assert!(message.contains("stdin is not a terminal"), "{message}");
+    assert!(message.contains("needs_person.confirm"), "{message}");
     assert_eq!(fixture.events().len(), before, "nothing was logged");
 
     // An agent pane may not drop its own work, even with `--yes`.
@@ -1433,7 +1449,7 @@ fn drop_is_refused_without_a_terminal_and_for_an_agent_actor() {
     };
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("SHPRD_ACTOR=orchestrator"),
+        String::from_utf8_lossy(&output.stderr).contains("needs_person.drop"),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -1506,65 +1522,21 @@ fn a_second_landing_of_a_merged_task_records_nothing() {
 }
 
 #[test]
-fn a_repository_config_merge_auto_with_no_settings_lands_as_ask() {
+fn a_config_naming_the_retired_merge_mode_lands_after_checks() {
+    // `ask` in the person's file and `auto` in the repository's: neither is a
+    // setting any more, so the task lands once its checks pass, with no approval.
     let (fixture, head) = landing_task_fixture("ask");
-    // No settings: only the repository file, which now says `auto`.
-    let _ = std::fs::remove_file(fixture.home.join(".config/shprd/settings.toml"));
     write(
         &fixture.root.join(".shprd/config.toml"),
-        "[gates]\nworker = [\"true\"]\nintegration = [\"true\"]\n\n[land]\nmerge = \"auto\"\nprotected = []\n",
+        "[gates]\nworker = [\"true\"]\nintegration = [\"true\"]\n\n[land]\nmerge = \"auto\"\n",
     );
     fixture.script_forge(&task_script("shprd/r1/T1", &head, Some(true), false));
-    let printed = fixture.ok(&["land", "T1"]);
-    assert!(
-        printed.contains("waiting for your approval"),
-        "the repository file cannot turn on auto: {printed}"
-    );
-    assert!(calls_with(&fixture.forge_calls(), "merge").is_empty());
-}
-
-#[test]
-fn ask_landing_waits_for_the_human_then_merges_after_approve() {
-    let (fixture, head) = landing_task_fixture("ask");
-    fixture.script_forge(&task_script("shprd/r1/T1", &head, Some(true), false));
-    let printed = fixture.ok(&["land", "T1"]);
-    assert!(
-        printed.contains("waiting for your approval: run `shprd approve T1`"),
-        "{printed}"
-    );
-    assert!(
-        calls_with(&fixture.forge_calls(), "merge").is_empty(),
-        "nothing merges before the human: {:?}",
-        fixture.forge_calls()
-    );
-    assert!(
-        fixture.landed_outcomes("T1").is_empty(),
-        "a waiting landing has no outcome"
-    );
-
-    let approved = fixture.ok(&["approve", "T1", "--yes"]);
-    assert!(
-        approved.contains("approved https://example.invalid/pull/1"),
-        "{approved}"
-    );
-    let head_approved = fixture
-        .events()
-        .into_iter()
-        .find_map(|event| match event.kind {
-            EventKind::TaskApproved {
-                task,
-                number,
-                head_sha,
-            } if task == "T1" && number == 1 => Some(head_sha),
-            _ => None,
-        });
-    assert_eq!(head_approved.as_deref(), Some(head.as_str()));
-
-    fixture.script_forge(&task_script("shprd/r1/T1", &head, Some(true), true));
     let printed = fixture.ok(&["land", "T1"]);
     assert!(printed.contains("merged"), "{printed}");
-    let outcomes = fixture.landed_outcomes("T1");
-    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert_eq!(
+        calls_with(&fixture.forge_calls(), &format!("merge 1 {head}")).len(),
+        1
+    );
 }
 
 #[test]
@@ -1572,7 +1544,10 @@ fn checks_landing_waits_for_the_checks_and_merges_once_they_pass() {
     let (fixture, head) = landing_task_fixture("checks");
     fixture.script_forge(&task_script("shprd/r1/T1", &head, None, false));
     let printed = fixture.ok(&["land", "T1"]);
-    assert!(printed.contains("waiting for its checks"), "{printed}");
+    assert!(
+        printed.contains("waiting for GitHub checks, it lands by itself"),
+        "{printed}"
+    );
     assert!(
         calls_with(&fixture.forge_calls(), "merge").is_empty(),
         "{:?}",
@@ -1656,22 +1631,17 @@ fn a_task_whose_checks_failed_is_refused_until_they_pass() {
 }
 
 #[test]
-fn a_protected_base_waits_for_a_human_even_under_auto() {
+fn a_task_lands_after_checks_even_into_a_protected_base() {
+    // Only the run's own pull request waits for the person: a task's landing
+    // asks for no Accept whatever its base is.
     let fixture = Fixture::new();
-    fixture.write_land_config("auto", &["main"]);
+    fixture.write_land_config("ask", &["main"]);
     fixture.start();
     let (_, head) = fixture.landable_task("T1", "shprd/r1/T1");
     fixture.script_forge(&task_script("shprd/r1/T1", &head, Some(true), false));
     let printed = fixture.ok(&["land", "T1"]);
-    assert!(
-        printed.contains("waiting for your approval: run `shprd approve T1`"),
-        "{printed}"
-    );
-    assert!(
-        calls_with(&fixture.forge_calls(), "merge").is_empty(),
-        "a protected base is never merged without the human: {:?}",
-        fixture.forge_calls()
-    );
+    assert!(printed.contains("merged"), "{printed}");
+    assert!(!printed.contains("waiting for your approval"), "{printed}");
 }
 
 /// The cards-hidden-2 bug: a landing after an override merged in shprd's own
@@ -1781,4 +1751,215 @@ fn a_run_with_its_own_integration_branch_lands_from_a_detached_int_worktree() {
         created[0].starts_with("create main integration/r1 "),
         "{calls:?}"
     );
+}
+
+/// A run with its own integration branch, one landed task and its pull request
+/// open on the forge, as `shprd land` leaves it.
+fn landed_separate() -> Fixture {
+    let fixture = Fixture::new();
+    fixture.start_separate();
+    fixture.land_a_task("T1");
+    fixture.script_forge("{}");
+    fixture.ok(&["land"]);
+    fixture
+}
+
+/// A forge script whose recorded pull request #1 is merged at `head` (a merge
+/// commit or a squash: the forge says MERGED either way).
+fn squash_merged_script(head: &str) -> String {
+    serde_json::json!({
+        "status": [{
+            "number": 1,
+            "url": "https://example.invalid/pull/1",
+            "head": SEPARATE_BRANCH,
+            "approved": true,
+            "checks_passed": true,
+            "merged": true,
+            "head_sha": head,
+        }],
+    })
+    .to_string()
+}
+
+#[test]
+fn run_close_ends_a_run_whose_pull_request_was_merged_on_the_forge() {
+    let fixture = landed_separate();
+    let before = fixture.refused(&["run", "close"]);
+    assert!(before.contains("has not merged"), "{before}");
+    fixture.script_forge(&squash_merged_script(&fixture.integration_head()));
+    fixture.ok(&["run", "close"]);
+    assert!(
+        fixture.root.join(".shprd/runs/r1.jsonl").is_file(),
+        "the run ended and its log is archived, with no abandon"
+    );
+}
+
+#[test]
+fn run_close_finds_a_merged_pull_request_by_its_head_when_none_is_recorded() {
+    let fixture = landed_separate();
+    // The forge's merged pull request is another number than the recorded one.
+    fixture.script_forge(
+        &serde_json::json!({
+            "merged_prs": [{
+                "number": 9,
+                "url": "https://example.invalid/pull/9",
+                "head": SEPARATE_BRANCH,
+            }],
+        })
+        .to_string(),
+    );
+    fixture.ok(&["run", "close"]);
+    let log =
+        std::fs::read_to_string(fixture.root.join(".shprd/runs/r1.jsonl")).unwrap_or_default();
+    assert!(
+        log.contains("\"pr_merged\"") && log.contains("\"number\":9"),
+        "the merge of #9 is in the archived log"
+    );
+}
+
+#[test]
+fn run_close_ends_a_run_whose_work_is_already_in_the_release_target() {
+    let fixture = landed_separate();
+    let head = fixture.integration_head();
+    // The work reached `main` some other way: no merged pull request at all.
+    fixture.git(&["push", "origin", &format!("{head}:refs/heads/main")]);
+    fixture.script_forge("{}");
+    fixture.ok(&["run", "close"]);
+    assert!(fixture.root.join(".shprd/runs/r1.jsonl").is_file());
+}
+
+#[test]
+fn run_close_still_refuses_work_that_is_not_in_the_base() {
+    let fixture = landed_separate();
+    fixture.script_forge("{}");
+    let message = fixture.refused(&["run", "close"]);
+    assert!(message.contains("has not merged"), "{message}");
+}
+
+#[test]
+fn land_after_a_merge_commit_merge_records_it_and_opens_nothing() {
+    let fixture = landed_separate();
+    fixture.script_forge(&squash_merged_script(&fixture.integration_head()));
+    let printed = fixture.ok(&["land"]);
+    assert!(printed.contains("is merged"), "{printed}");
+    assert!(fixture.recorded_merge(1));
+    let calls = fixture.forge_calls();
+    assert!(calls_with(&calls, "create ").is_empty(), "{calls:?}");
+    assert!(calls_with(&calls, "edit_body").is_empty(), "{calls:?}");
+}
+
+#[test]
+fn land_with_the_work_already_in_the_base_records_the_pull_request_and_opens_nothing() {
+    let fixture = landed_separate();
+    let head = fixture.integration_head();
+    fixture.git(&["push", "origin", &format!("{head}:refs/heads/main")]);
+    fixture.script_forge("{}");
+    let printed = fixture.ok(&["land"]);
+    assert!(printed.contains("is merged"), "{printed}");
+    assert!(fixture.recorded_merge(1));
+    let calls = fixture.forge_calls();
+    assert!(calls_with(&calls, "create ").is_empty(), "{calls:?}");
+}
+
+#[test]
+fn land_with_the_work_in_the_base_and_no_pull_request_says_so_and_opens_nothing() {
+    let fixture = Fixture::new();
+    fixture.start_separate();
+    fixture.land_a_task("T1");
+    let head = fixture.integration_head();
+    fixture.git(&["push", "origin", &format!("{head}:refs/heads/main")]);
+    fixture.script_forge("{}");
+    let printed = fixture.ok(&["land"]);
+    assert!(printed.contains("already in main"), "{printed}");
+    let calls = fixture.forge_calls();
+    assert!(calls_with(&calls, "create ").is_empty(), "{calls:?}");
+    assert!(calls_with(&calls, "edit_body").is_empty(), "{calls:?}");
+}
+
+#[test]
+fn a_second_land_after_the_merge_is_recorded_opens_nothing() {
+    let fixture = landed_separate();
+    fixture.script_forge(&squash_merged_script(&fixture.integration_head()));
+    fixture.ok(&["land"]);
+    assert!(fixture.recorded_merge(1));
+    let printed = fixture.ok(&["land"]);
+    assert!(printed.contains("is merged"), "{printed}");
+    let calls = fixture.forge_calls();
+    assert!(calls_with(&calls, "create ").is_empty(), "{calls:?}");
+    assert!(calls_with(&calls, "edit_body").is_empty(), "{calls:?}");
+}
+
+#[test]
+fn run_close_ends_a_run_already_in_the_base_that_never_had_a_pull_request() {
+    let fixture = Fixture::new();
+    fixture.start_separate();
+    fixture.land_a_task("T1");
+    let head = fixture.integration_head();
+    fixture.git(&["push", "origin", &format!("{head}:refs/heads/main")]);
+    fixture.script_forge("{}");
+    let printed = fixture.ok(&["land"]);
+    assert!(printed.contains("already in main"), "{printed}");
+    // The advice it gave works: close ends the run, with no abandon.
+    fixture.ok(&["run", "close"]);
+    assert!(fixture.root.join(".shprd/runs/r1.jsonl").is_file());
+}
+
+#[test]
+fn a_coordinator_lands_a_task_as_the_orchestrator_with_no_as_flag() {
+    let (fixture, head) = landing_task_fixture("auto");
+    fixture.script_forge(&task_script("shprd/r1/T1", &head, Some(true), false));
+    let output = match fixture
+        .command(&["land", "T1"])
+        .env("SHPRD_ACTOR", "orchestrator")
+        .output()
+    {
+        Ok(output) => output,
+        Err(err) => panic!("running {BIN}: {err}"),
+    };
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        printed.contains("merged https://example.invalid/pull/1"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn an_agent_land_is_refused_before_anything_is_pushed_or_checked() {
+    let (fixture, head) = landing_task_fixture("auto");
+    fixture.script_forge(&task_script("shprd/r1/T1", &head, Some(true), false));
+    let before = fixture.events().len();
+    for args in [&["land", "T1"][..], &["land"][..]] {
+        let output = match fixture
+            .command(args)
+            .env("SHPRD_ACTOR", "agent:claude")
+            .output()
+        {
+            Ok(output) => output,
+            Err(err) => panic!("running {BIN}: {err}"),
+        };
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let message = String::from_utf8_lossy(&output.stderr).to_string();
+        assert!(message.contains("Ask the coordinator"), "{message}");
+        assert!(
+            message.contains("Nothing was checked or pushed"),
+            "{message}"
+        );
+    }
+    assert!(
+        fixture.forge_calls().is_empty(),
+        "the forge was not touched"
+    );
+    assert!(
+        fixture
+            .git(&["ls-remote", "origin", "refs/heads/shprd/r1/T1"])
+            .trim()
+            .is_empty(),
+        "nothing was pushed"
+    );
+    assert_eq!(fixture.events().len(), before, "nothing was logged");
 }

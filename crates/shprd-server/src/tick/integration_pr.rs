@@ -40,12 +40,10 @@ impl Worker {
     /// Runs the full checks on the integration branch and opens the run's pull
     /// request, once every task has landed or been dropped.
     ///
-    /// Does nothing unless `tasks.merge` is `auto`, the repository has a forge,
-    /// the release target is a different branch from the integration branch, and
+    /// Does nothing unless the repository has a forge, the release target is a different branch from the integration branch, and
     /// the run has no pull request recorded yet.
     pub(super) fn integration_pass(&self, state: &RunState, config: &shprd_core::config::Config) {
         if self.local
-            || config.land.merge != shprd_core::config::MergePolicy::Auto
             || state.pr.is_some()
             || state.finished
             || crate::snapshot::integration_pr(state).is_none()
@@ -195,7 +193,7 @@ impl Worker {
             data: None,
         };
         let mut pairs = launch_env(&base, Role::Worker, &ctx).as_pairs();
-        pairs.extend(self.build_cache_env(run, worktree));
+        pairs.extend(self.build_cache_env(run, worktree, "_int"));
         pairs
     }
 

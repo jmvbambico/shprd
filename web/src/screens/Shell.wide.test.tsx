@@ -43,6 +43,7 @@ const board = (repo: string, tasks: unknown[]) => ({
   needs: [],
   asks: [],
   finished: false,
+  paused: false,
   spaces: [{ id: "sp-x", name: "x", folder: repo, branch: "integration/m13.7" }],
   live_agents: [],
   role_titles: {},
@@ -207,7 +208,7 @@ describe("the wide window", () => {
     fireEvent.click(await within(nav).findByText("Worker · codex"));
     expect(globalThis.location.search).toBe("?repo=b2");
     expect(await screen.findByRole("tab", { name: "T2" })).toBeDefined();
-    fireEvent.click(await screen.findByRole("button", { name: "Accept" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Review" }));
     const dialog = await screen.findByRole("dialog", { name: /T2/ });
     expect(within(dialog).getByTestId("accept-space").textContent).toBe("in jmanager");
   });

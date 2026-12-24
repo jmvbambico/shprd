@@ -327,6 +327,18 @@ pub fn is_proof_file(path: &str) -> bool {
     }
 }
 
+/// Whether a proof path names a picture, by its extension.
+///
+/// The review packet and the run's pull request body both ask this one
+/// predicate, so the screenshots a reviewer could not see are the ones the
+/// pull request lists for the person.
+pub fn is_image_proof(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"]
+        .iter()
+        .any(|ext| lower.ends_with(&format!(".{ext}")))
+}
+
 /// The extensions a review packet copies as proof: the pictures and notes a
 /// reviewer can read.
 pub const PACKET_PROOF_EXTENSIONS: [&str; 7] = ["png", "jpg", "jpeg", "gif", "webp", "md", "txt"];
@@ -787,6 +799,19 @@ pub enum EventKind {
         ask: AskId,
         /// What the person answered.
         answer: String,
+    },
+    /// The coordinator judged a worker's question to be the person's decision
+    /// and passed it on: from now on it is a needs-you card.
+    ///
+    /// Until then a worker's question or plan is the coordinator's to answer
+    /// (see [`crate::state::RunState::awaits_coordinator`]) and no card shows.
+    /// The ask itself stays as it was: the person's answer reaches the waiting
+    /// worker exactly as before.
+    AskEscalated {
+        /// The task it belongs to.
+        task: TaskId,
+        /// The ask.
+        ask: AskId,
     },
     /// A gate passed for an attempt.
     GatePassed {
@@ -1311,6 +1336,15 @@ pub enum EventKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         abandoned: Vec<TaskId>,
     },
+    /// The run was paused: the engine starts no new task and lands nothing
+    /// until [`EventKind::RunResumed`].
+    ///
+    /// Workers already running keep their work, and reviews in flight may
+    /// finish. It is the person's decision (or the coordinator's, when the
+    /// person asks), recorded so it survives a restart.
+    RunPaused,
+    /// The run was resumed after a pause: the engine starts and lands again.
+    RunResumed,
     /// An event whose kind this build does not know: a newer build wrote it.
     ///
     /// The log reader keeps such a line as this opaque event instead of failing
@@ -1371,6 +1405,7 @@ impl EventKind {
             | Self::ChecksFailed { task, .. }
             | Self::AskRaised { task, .. }
             | Self::AskAnswered { task, .. }
+            | Self::AskEscalated { task, .. }
             | Self::GatePassed { task, .. }
             | Self::GateFailed { task, .. }
             | Self::Integrated { task, .. }
@@ -1732,13 +1767,15 @@ mod tests {
             EventKind::RunFinished {
                 abandoned: Vec::new(),
             },
+            EventKind::RunPaused,
+            EventKind::RunResumed,
         ]
     }
 
     #[test]
     fn every_kind_round_trips() {
         let kinds = every_kind();
-        assert_eq!(kinds.len(), 34, "one case per EventKind variant");
+        assert_eq!(kinds.len(), 36, "one case per EventKind variant");
 
         for (index, kind) in kinds.into_iter().enumerate() {
             let event = Event {

@@ -236,7 +236,13 @@ pub fn card_at_indexed(
             &[action::ASK_ASSISTANT, action::DISMISS],
         ));
     };
-    if matches!(task.status, TaskStatus::Integrated | TaskStatus::Dropped) {
+    // A proposal to close the run is the run's decision, not the task's: it
+    // hangs on a landed task exactly when the run's work is done, so the
+    // landed-task rule does not retire it.
+    let proposes_close = escalation
+        .body
+        .contains(shprd_core::ask::CLOSE_PROPOSAL_QUESTION);
+    if matches!(task.status, TaskStatus::Integrated | TaskStatus::Dropped) && !proposes_close {
         return None;
     }
     // A card about an attempt names it, and a newer attempt is the answer to the
@@ -487,6 +493,11 @@ fn task_card(task: &shprd_core::state::Task, escalation: &Escalation, now_ms: u6
     }
     if spent_review_attempt(id, body).is_some() {
         return decision(plain_body(body), &[action::REVIEW, action::DROP]);
+    }
+    // A hand-off that could not stop the old agent: a worker whose terminal has
+    // finished is replaced by a retry, and one still running refuses it.
+    if body.starts_with("could not stop ") {
+        return decision(plain_body(body), &[action::RETRY, action::DROP]);
     }
     if body.starts_with(&format!("{id}: sending attempt "))
         || body.starts_with(&format!("{id}: sending {id}·a"))
@@ -1095,6 +1106,21 @@ mod tests {
     }
 
     #[test]
+    fn a_proposal_to_close_the_run_survives_the_landed_task_it_hangs_on() {
+        // The run's work is done exactly when its last task has landed, so a
+        // close proposal on a landed or dropped task is the run's, and shown.
+        for status in [TaskStatus::Integrated, TaskStatus::Dropped] {
+            let (mut state, mut escalation) = spent_run(None);
+            state.task_mut("T1").expect("the task").status = status;
+            escalation.body = format!(
+                "T1: {}\nreason: every task landed",
+                shprd_core::ask::CLOSE_PROPOSAL_QUESTION
+            );
+            assert!(card(&state, &escalation).is_some(), "{status:?}");
+        }
+    }
+
+    #[test]
     fn a_run_wide_card_is_always_kept() {
         let mut state = RunState::default();
         let escalation = Escalation {
@@ -1422,6 +1448,17 @@ mod tests {
         };
         let card = card_at(&RunState::default(), &run_wide, 0).unwrap();
         assert_eq!(ids(&card), ["ask_assistant", "dismiss"]);
+    }
+
+    #[test]
+    fn a_could_not_stop_card_offers_a_respawn_on_a_working_task() {
+        let card = card_at(
+            &run_with(TaskStatus::Working),
+            &raised(5, "could not stop sh; hand-off aborted", "stop the run"),
+            0,
+        )
+        .unwrap();
+        assert_eq!(ids(&card), ["retry", "drop"]);
     }
 
     #[test]

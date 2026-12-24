@@ -105,9 +105,10 @@ pub(crate) fn role_titles(state: &AppState) -> std::collections::BTreeMap<String
 /// `web.*` settings, or their built-in values when this service cannot read
 /// them (no home directory, an unreadable file).
 ///
-/// Unreadable settings are not an error here: the answer is the safe default —
-/// Tailscale, the one provider that is not on the public internet — so a
-/// broken settings file can only ever start a *more* private tunnel.
+/// Unreadable settings are not an error here: the answer is the default —
+/// the local network address, which needs nothing installed and, like every
+/// provider but Tailscale, needs the login password — so a broken settings
+/// file can only ever start the narrowest tunnel.
 pub(crate) fn tunnel_defaults(
     state: &AppState,
 ) -> (
@@ -120,42 +121,32 @@ pub(crate) fn tunnel_defaults(
         Err(_) => resolve(&File::default(), &Request::default()),
     };
     let provider = shprd_remote::tunnel::Provider::parse(resolved.web_tunnel())
-        .unwrap_or(shprd_remote::tunnel::Provider::Tailscale);
+        .unwrap_or(shprd_remote::tunnel::Provider::Local);
     let options = shprd_remote::tunnel::Options {
         stable: resolved.web_stable(),
-        cloudflared_name: resolved.web_cloudflared_name().to_owned(),
-        cloudflared_host: resolved.web_cloudflared_host().to_owned(),
     };
     (provider, options)
 }
 
-/// The merge policy this service resolves, when it can read the settings at all.
+/// The merge policy this service lands under: always "once the checks pass".
 ///
-/// It is the one setting an *action* reads: `task.accept` records a human's
-/// approval, and only `tasks.merge = "ask"` waits for one. A service with no home
-/// directory cannot resolve anything, so this answers `None` and the caller
-/// leaves the decision to the run's rules rather than refusing for a reason it
-/// could not check.
-pub(crate) fn merge_policy(state: &AppState) -> Option<MergePolicy> {
-    let document = read(state).ok()?;
-    let row = document
-        .values
-        .iter()
-        .find(|row| row.key == "tasks.merge")?;
-    let text = row.value.as_ref()?.as_str()?;
-    shprd_core::settings::merge_of(text)
+/// No setting chooses it any more, so an *action* never waits for a person's
+/// acceptance: `task.accept` is refused wherever the engine lands the task by
+/// itself, which is every ready task.
+pub(crate) fn merge_policy(_state: &AppState) -> Option<MergePolicy> {
+    Some(MergePolicy::Checks)
 }
 
 /// `PUT /api/settings`: write one key, and answer the settings as they now are.
 /// Whether a settings write is one only the person may make over the token door:
-/// the merge mode (`tasks.merge`) and a role's permission mode
-/// (`roles.<id>.perm`), which decide what runs or lands with no one watching. A body that is not a write is not one (the write
+/// a role's permission mode (`roles.<id>.perm`), which decides what runs with no
+/// one watching. A body that is not a write is not one (the write
 /// refuses it itself).
 pub(crate) fn needs_person(body: &Bytes) -> bool {
     let Ok(request) = serde_json::from_slice::<SettingsPutDto>(body) else {
         return false;
     };
-    // Read from the parsed key, so an alias (`land.merge`), padding or a
+    // Read from the parsed key, so an alias, padding or a
     // role id's case cannot go round the check on the raw text.
     std::iter::once(&request.key)
         .chain(request.also.iter().map(|more| &more.key))
@@ -173,11 +164,78 @@ pub(crate) fn touches_updates_auto(body: &Bytes) -> bool {
         .any(|key| matches!(Key::parse(key), Ok(Key::UpdatesAuto)))
 }
 
+/// `POST /api/release-flow`: confirm or dismiss the flow read from the docs.
+///
+/// A confirm is one write of the three release keys for this repository, through
+/// the same path a settings write takes, so it is judged and stored the same way.
+pub(crate) fn answer_release_flow(
+    state: &AppState,
+    body: &Bytes,
+) -> Result<SettingsWriteDto, ApiReject> {
+    let request: shprd_api::dto::ReleaseFlowAnswerDto =
+        serde_json::from_slice(body).map_err(|err| {
+            ApiReject::bad_request(format!(
+                "the body is not an answer: {err}; send {{\"answer\": \"confirm\"}} or \
+                 {{\"answer\": \"dismiss\"}}"
+            ))
+        })?;
+    let confirm = match request.answer.as_str() {
+        "confirm" => true,
+        "dismiss" => false,
+        other => {
+            return Err(ApiReject::bad_request(format!(
+                "`{other}` is not an answer: send confirm or dismiss"
+            )));
+        }
+    };
+    if !confirm {
+        crate::flow::settle(&state.repo);
+        return read(state).map(|settings| SettingsWriteDto {
+            outcome: shprd_api::dto::SettingsOutcomeDto::WasUnset,
+            settings,
+        });
+    }
+    let release = crate::release::settings(state.home.as_deref(), &state.repo);
+    let Some(left) = crate::flow::pending(&state.repo, &release) else {
+        return read(state).map(|settings| SettingsWriteDto {
+            outcome: shprd_api::dto::SettingsOutcomeDto::WasUnset,
+            settings,
+        });
+    };
+    let mut keys: Vec<(&str, serde_json::Value)> = Vec::new();
+    if let Some(target) = left.target {
+        keys.push(("tasks.release_target", serde_json::json!(target)));
+    }
+    if let Some(sync) = left.sync {
+        keys.push(("tasks.release_sync", serde_json::json!(sync)));
+    }
+    if !left.checks.is_empty() {
+        keys.push(("tasks.release_checks", serde_json::json!(left.checks)));
+    }
+    let mut keys = keys.into_iter();
+    let Some((first, value)) = keys.next() else {
+        crate::flow::settle(&state.repo);
+        return read(state).map(|settings| SettingsWriteDto {
+            outcome: shprd_api::dto::SettingsOutcomeDto::WasUnset,
+            settings,
+        });
+    };
+    let also: Vec<serde_json::Value> = keys
+        .map(|(key, value)| serde_json::json!({"key": key, "value": value}))
+        .collect();
+    let put = serde_json::json!({
+        "key": first, "value": value, "for_repo": true, "also": also
+    });
+    let written = write(state, &Bytes::from(put.to_string()))?;
+    crate::flow::settle(&state.repo);
+    Ok(written)
+}
+
 pub(crate) fn write(state: &AppState, body: &Bytes) -> Result<SettingsWriteDto, ApiReject> {
     let place = Place::of(state)?;
     let request: SettingsPutDto = serde_json::from_slice(body).map_err(|err| {
         ApiReject::bad_request(format!(
-            "the body is not a settings write: {err}; send {{\"key\": \"tasks.merge\", \"value\": \"checks\"}}"
+            "the body is not a settings write: {err}; send {{\"key\": \"tasks.must_fix\", \"value\": \"major\"}}"
         ))
     })?;
     // The key itself first, then the ones written with it, each checked alone.

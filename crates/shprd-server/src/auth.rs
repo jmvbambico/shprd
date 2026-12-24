@@ -60,11 +60,11 @@ pub(crate) async fn peer(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let socket = request
+    let (socket, source_port) = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|info| info.0.ip())
-        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        .map(|info| (info.0.ip(), info.0.port()))
+        .unwrap_or((IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
     let headers = request.headers();
     let address = shprd_remote::tunnel::client_address(
         state.tunnels.edge().as_ref(),
@@ -77,7 +77,8 @@ pub(crate) async fn peer(
     // address, a loopback name, and no tunnel header. Over a tunnel every peer
     // is loopback too, but its headers say so, and the person's own loopback
     // must not share the visitors' bucket (S36).
-    let local = is_local_caller(address, headers);
+    let local = is_local_caller(address, headers)
+        && !shprd_remote::tunnel::is_forwarded(SocketAddr::new(socket, source_port));
     request.extensions_mut().insert(Peer { address, local });
     next.run(request).await
 }

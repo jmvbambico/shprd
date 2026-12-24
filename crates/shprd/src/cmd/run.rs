@@ -14,7 +14,7 @@ use shprd_core::state::RunState;
 use shprd_git::git::Git;
 use shprd_mux::{Host, PaneId};
 
-use crate::cli::{EndRunArgs, RunStartArgs};
+use crate::cli::{EndKeepingArgs, EndRunArgs, RunStartArgs};
 use crate::cmd::{confirm, emit, spawn};
 use crate::ctx::{CliError, Ctx};
 
@@ -43,7 +43,8 @@ pub fn start(ctx: &Ctx, args: &RunStartArgs) -> Result<(), CliError> {
     // before the branch is made.
     ctx.check(&kind)?;
     refuse_a_held_branch(&ctx.root, &args.run_id, &args.integration)?;
-    let made = ensure_branch(&ctx.root, &args.base, &args.integration)?;
+    let cut_from = args.from.as_deref().unwrap_or(&args.base);
+    let made = ensure_branch(&ctx.root, cut_from, &args.integration)?;
     let event = ctx.commit(kind)?;
     if let Err(err) = record_baselines(ctx, &args.base) {
         eprintln!("warning: no gate baseline recorded: {err:#}");
@@ -486,6 +487,11 @@ fn warn_if_behind(git: &Git, base: &str, local: Option<&str>, remote_tip: &str) 
 /// collected, reported and escalated while the ledger still accepts an
 /// escalation.
 pub fn finish(mux: &dyn Host, ctx: &Ctx, home: Option<&Path>, end: EndRun) -> Result<(), CliError> {
+    // `run close` asks the forge first: a pull request merged outside shprd is
+    // recorded as merged, so the run is not refused for work that landed.
+    if end.reconcile {
+        crate::cmd::land::reconcile_merged(ctx, home)?;
+    }
     let state = ctx.state()?;
     let archive = end.archive;
     let kind = end_kind(&state, end)?;
@@ -533,14 +539,67 @@ pub fn finish_verb(ctx: &Ctx, args: &EndRunArgs, home: Option<&Path>) -> Result<
 /// request to wait for. Anything else is refused with the tasks named, and the
 /// refusal points at `run finish --abandon` for throwing work away.
 pub fn close_verb(ctx: &Ctx, home: Option<&Path>) -> Result<(), CliError> {
+    let before = ctx.state()?;
     finish(
         &spawn::real_mux(),
         ctx,
         home,
         EndRun::finish(false, false)
             .archiving()
+            .reconciling()
+            .acting_as(confirm::named_actor()),
+    )?;
+    if !ctx.json
+        && let Some(why) = shprd_core::rules::safe_close_note(&before)
+    {
+        println!("{why}");
+    }
+    Ok(())
+}
+
+/// `shprd run end`: ends the run keeping the branches of what it leaves, and
+/// archives its log.
+///
+/// It is `run finish --abandon` plus the archive `run close` does. A run with
+/// nothing unfinished is a normal close. The question the terminal would ask is
+/// the board's when `--confirmed` says the person already answered it there;
+/// that never lets an agent end a run, because the actor check comes first.
+pub fn end_verb(ctx: &Ctx, args: &EndKeepingArgs, home: Option<&Path>) -> Result<(), CliError> {
+    finish(
+        &spawn::real_mux(),
+        ctx,
+        home,
+        EndRun::finish(true, false)
+            .confirmed_on_board(args.confirmed)
+            .archiving()
             .acting_as(confirm::named_actor()),
     )
+}
+
+/// `run pause` and `run resume`: records the person's (or, on their word, the
+/// orchestrator's) pause of the engine, or its end.
+///
+/// The rules refuse a pause of a paused run and a resume of one that is not, so
+/// a repeat says so instead of writing an event that changes nothing.
+pub fn pause_verb(ctx: &Ctx, pause: bool) -> Result<(), CliError> {
+    let event = ctx.commit(if pause {
+        EventKind::RunPaused
+    } else {
+        EventKind::RunResumed
+    })?;
+    emit(ctx, &event)?;
+    if !ctx.json {
+        println!(
+            "{}",
+            if pause {
+                "paused: no new task starts and nothing lands until `shprd run resume`; \
+                 running workers and reviews carry on"
+            } else {
+                "resumed: tasks start and land again"
+            }
+        );
+    }
+    Ok(())
 }
 
 /// The event that ends the run, or the refusal that says why it cannot.
@@ -598,13 +657,13 @@ fn end_kind(state: &RunState, end: EndRun) -> Result<EventKind, CliError> {
     if abandoned.is_empty() {
         return Ok(kind);
     }
-    confirm::require_human(
-        &end.actor,
-        "abandons a run",
-        &format!("ask the maintainer to run `{}`", end.verb),
-    )?;
+    confirm::require_human(&end.actor, "abandons a run", confirm::NeedsPerson::Abandon)?;
     let question = abandon_question(state, abandoned);
-    let answer = confirm::answered(end.yes, end.verb, &question)?;
+    let answer = if end.confirmed {
+        true
+    } else {
+        confirm::answered(end.yes, end.verb, &question)?
+    };
     decided(state, abandoned, answer)?;
     Ok(kind)
 }
@@ -649,8 +708,8 @@ fn decided(state: &RunState, abandoned: &[TaskId], answer: bool) -> Result<(), C
     }
     Err(CliError::Invalid(anyhow!(
         "not abandoned: run {} is still in flight, so nothing was logged and no tab was \
-         closed\nkept: {}\nthe run is as it was: end it with `shprd run finish --abandon` \
-         when you mean it",
+         closed\nkept: {}\nthe run is as it was: ending it anyway is the run strip's \
+         button on the board, when the person means it",
         run_id(state),
         left_list(state, abandoned)
     )))
@@ -666,10 +725,15 @@ pub(crate) struct EndRun {
     pub abandon: bool,
     /// Answer the abandon's question for the record: a debug build only.
     pub yes: bool,
+    /// The person answered the abandon's question on the board, naming what it
+    /// leaves: there is no terminal to ask. The actor check still runs first.
+    pub confirmed: bool,
     /// The command a refusal names, e.g. `shprd run finish --abandon`.
     pub verb: &'static str,
     /// Move the finished log to `.shprd/runs/<run-id>.jsonl` once it is closed.
     pub archive: bool,
+    /// Ask the forge whether the run's pull request merged before deciding.
+    reconcile: bool,
     /// The actor the environment named, read at the verb's boundary.
     ///
     /// Empty is "nothing was named", which is a human. The constructors leave
@@ -685,8 +749,10 @@ impl EndRun {
         Self {
             abandon,
             yes,
+            confirmed: false,
             verb: FINISH_VERB,
             archive: false,
+            reconcile: false,
             actor: String::new(),
         }
     }
@@ -695,6 +761,20 @@ impl EndRun {
     #[must_use]
     pub const fn archiving(mut self) -> Self {
         self.archive = true;
+        self
+    }
+
+    /// Skip the terminal question: the board already took the person's answer.
+    #[must_use]
+    pub const fn confirmed_on_board(mut self, confirmed: bool) -> Self {
+        self.confirmed = confirmed;
+        self
+    }
+
+    /// Look for a merge the forge made without shprd before deciding.
+    #[must_use]
+    pub const fn reconciling(mut self) -> Self {
+        self.reconcile = true;
         self
     }
 
@@ -721,8 +801,9 @@ const FINISH_VERB: &str = "shprd run finish --abandon";
 /// What a human can do instead of ending a run with work still in it.
 ///
 /// The escape hatch says what it keeps: the branches their work sits on.
-const RESTART_ADVICE: &str = "to end the run anyway and keep the branches, run \
-     `shprd run finish --abandon`";
+const RESTART_ADVICE: &str = "finish or drop the unfinished tasks (`shprd agent propose drop \
+     <task> --reason \"<why>\"` raises a Confirm card on the board), or tell the person in one \
+     line that ending the run anyway, keeping the branches, is the run strip's button on the board";
 
 /// One line per unfinished task, naming the task and where it sits.
 fn unfinished_lines(state: &RunState, unfinished: &[TaskId]) -> String {
@@ -1349,7 +1430,7 @@ mod tests {
         assert_eq!(err.exit_code(), 2, "{err}");
         let message = err.to_string();
         assert!(message.contains("working"), "{message}");
-        assert!(message.contains("shprd run finish --abandon"), "{message}");
+        assert!(message.contains("agent propose drop"), "{message}");
         assert!(
             !ctx.state().map_err(failed)?.finished,
             "a refused finish writes nothing"
@@ -1371,7 +1452,7 @@ mod tests {
         assert!(message.contains("M4.1"), "{message}");
         assert!(message.contains("reported"), "{message}");
         assert!(message.contains("1 task(s) unfinished"), "{message}");
-        assert!(message.contains("shprd run finish --abandon"), "{message}");
+        assert!(message.contains("agent propose drop"), "{message}");
         let state = ctx.state().map_err(failed)?;
         assert!(!state.finished, "a refused finish writes nothing");
         assert_eq!(state.last_seq, before, "a refusal appends no event");
@@ -1409,10 +1490,7 @@ mod tests {
 
         assert_eq!(err.exit_code(), 2, "{err}");
         assert!(err.to_string().contains("shprd land"), "{err}");
-        assert!(
-            err.to_string().contains("shprd run finish --abandon"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("agent propose drop"), "{err}");
         assert!(!ctx.state().map_err(failed)?.finished);
         Ok(())
     }
@@ -1537,7 +1615,7 @@ mod tests {
         .context("an abandon must refuse a named non-human actor")?;
 
         assert_eq!(err.exit_code(), 2, "{err}");
-        assert!(err.to_string().contains("SHPRD_ACTOR=engine"), "{err}");
+        assert!(err.to_string().contains("needs_person.abandon"), "{err}");
         let after = ctx.state().map_err(failed)?;
         assert!(!after.finished, "the refused abandon wrote nothing");
         assert_eq!(
@@ -1644,6 +1722,96 @@ mod tests {
         Ok(())
     }
 
+    /// A run with a separate integration branch whose one task landed through
+    /// its own pull request into the base (run r1796790722's shape).
+    fn landed_through_its_own_pr(ctx: &Ctx) -> Result<()> {
+        passed_task(ctx)?;
+        ctx.commit(EventKind::TaskPrOpened {
+            task: "M4.1".to_string(),
+            number: 5,
+            url: "https://example.invalid/pr/5".to_string(),
+            head: "feature/m4-up".to_string(),
+        })
+        .map_err(failed)?;
+        ctx.commit(EventKind::TaskLanded {
+            task: "M4.1".to_string(),
+            base: "main".to_string(),
+            head: "abc1234".to_string(),
+            number: Some(5),
+            outcome: shprd_core::event::LandOutcome::Merged,
+        })
+        .map_err(failed)?;
+        Ok(())
+    }
+
+    #[test]
+    fn close_ends_a_run_whose_tasks_landed_through_their_own_prs_and_says_why_it_is_safe()
+    -> Result<()> {
+        let (fixture, ctx, mux) = end_fixture()?;
+        landed_through_its_own_pr(&ctx)?;
+        let before = ctx.state().map_err(failed)?;
+        let run = before.run.clone().context("the run started")?;
+        assert_ne!(run.base_branch, run.integration_branch, "a separate branch");
+        let why = shprd_core::rules::safe_close_note(&before)
+            .context("the board has a reason to give")?;
+        assert!(why.contains(&run.base_branch), "{why}");
+        assert!(why.contains(&run.integration_branch), "{why}");
+        finish(
+            &mux,
+            &ctx,
+            Some(fixture.home.path()),
+            EndRun::finish(false, false),
+        )
+        .map_err(failed)?;
+        let state = ctx.state().map_err(failed)?;
+        assert!(state.finished);
+        assert!(state.abandoned.is_empty(), "closing abandons nothing");
+        Ok(())
+    }
+
+    /// The board's End run: the person's confirm there replaces the terminal
+    /// question, and the unfinished task is left with its branch kept.
+    #[test]
+    fn end_keeps_the_branches_on_the_boards_confirm_without_a_terminal() -> Result<()> {
+        let (fixture, ctx, mux) = end_fixture()?;
+        reported_task(&ctx)?;
+        finish(
+            &mux,
+            &ctx,
+            Some(fixture.home.path()),
+            EndRun::finish(true, false).confirmed_on_board(true),
+        )
+        .map_err(failed)?;
+        let state = ctx.state().map_err(failed)?;
+        assert!(state.finished);
+        assert_eq!(state.abandoned, vec!["M4.1".to_string()]);
+        Ok(())
+    }
+
+    /// An agent cannot end a run with the board's confirm: the actor check
+    /// comes before the question, whatever `--confirmed` says.
+    #[test]
+    fn the_boards_confirm_does_not_let_an_agent_end_a_run() -> Result<()> {
+        let (fixture, ctx, mux) = end_fixture()?;
+        reported_task(&ctx)?;
+        let before = ctx.state().map_err(failed)?;
+        let err = finish(
+            &mux,
+            &ctx,
+            Some(fixture.home.path()),
+            EndRun::finish(true, false)
+                .confirmed_on_board(true)
+                .acting_as("claude"),
+        )
+        .err()
+        .context("an agent must not end a run")?;
+        assert!(err.to_string().contains("needs_person.abandon"), "{err}");
+        let after = ctx.state().map_err(failed)?;
+        assert!(!after.finished);
+        assert_eq!(after.last_seq, before.last_seq, "nothing was written");
+        Ok(())
+    }
+
     #[test]
     fn close_still_refuses_unlanded_work_on_a_separate_integration_branch() -> Result<()> {
         let (fixture, ctx, mux) = end_fixture()?;
@@ -1662,7 +1830,7 @@ mod tests {
         .err()
         .context("work with a pull request to merge must not close")?;
         assert!(err.to_string().contains("pull request"), "{err}");
-        assert!(err.to_string().contains("--abandon"), "{err}");
+        assert!(err.to_string().contains("agent propose drop"), "{err}");
         Ok(())
     }
 
@@ -1688,6 +1856,7 @@ mod tests {
             run_id: "r9".to_string(),
             base: "main".to_string(),
             integration: integration.to_string(),
+            from: None,
             yes: true,
         }
     }

@@ -85,6 +85,10 @@ pub const FAILED: &str = "Its attempt failed";
 /// What a waiting task says when a dependency has to land first.
 pub const WAITING: &str = "after";
 
+/// What a failed task says while it is queued to go back by itself and every
+/// worker slot is busy.
+pub const GOING_BACK: &str = "Going back: waiting for a free slot";
+
 /// What a dropped task says when no reason was recorded.
 pub const DROPPED: &str = "Dropped";
 
@@ -579,6 +583,10 @@ pub struct TaskSignal {
     /// True when a person accepted the newest failure
     /// (`shprd_core::rules::accepted_after_failure`): the task then reads Ready.
     pub accepted_failure: bool,
+    /// True when the engine owes the failed task a send-back
+    /// ([`shprd_core::tick::going_back`]): it goes back by itself once a worker
+    /// slot is free, so it reads Queued, not Needs you.
+    pub going_back: bool,
     /// Why a person dropped it, when one did.
     pub dropped_reason: Option<String>,
     /// Asks still waiting for the person, oldest first.
@@ -625,6 +633,7 @@ impl Default for TaskSignal {
             failure: None,
             stopped: false,
             accepted_failure: false,
+            going_back: false,
             dropped_reason: None,
             open_asks: Vec::new(),
             cards: Vec::new(),
@@ -676,6 +685,9 @@ impl TaskSignal {
                 .asks
                 .values()
                 .filter(|ask| ask.task == id && ask.answer.is_none())
+                // A question the coordinator has yet to answer is not the
+                // person's: the task reads Working, and no card shows.
+                .filter(|ask| !state.awaits_coordinator(&ask.task, &ask.id))
                 .filter(|_| !matches!(task.status, TaskStatus::Integrated | TaskStatus::Dropped))
                 .filter(|ask| !ask.is_retired_by_newer_attempt(task))
                 .filter(|ask| !shprd_core::ask::is_scope_card(&ask.id))
@@ -1025,6 +1037,11 @@ fn parked(signal: &TaskSignal) -> Derived {
             // is left is their Accept, so it reads Ready like a passed task.
             if signal.accepted_failure {
                 return Derived::new(DerivedStatus::Ready, None, None);
+            }
+            // The engine sends it back by itself when a slot is free: nothing
+            // is left for the person to decide.
+            if signal.going_back {
+                return Derived::new(DerivedStatus::Queued, None, Some(GOING_BACK.to_string()));
             }
             Derived::needs(Need::Attention, signal.failure.as_deref().unwrap_or(FAILED))
         }

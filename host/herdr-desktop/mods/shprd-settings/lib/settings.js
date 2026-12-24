@@ -997,7 +997,6 @@ export function levelNote(scope, repository = null) {
  * the service would answer with a sentence instead of a write.
  */
 export const RANGE = {
-  "tasks.review_rounds": [0, 10],
   "tasks.max_running": [1, 10],
   "tasks.archive_after": [0, 3650],
   "tasks.min_free_gb": [0, 100000],
@@ -1016,7 +1015,7 @@ export const ARCHIVE_PRESETS = [
  * Settings keys the service keeps for `shprd settings set` but no row draws:
  * they tune the engine, not a person's own work.
  */
-export const HIDDEN = ["tasks.tick_secs", "tasks.news_settle_secs"];
+export const HIDDEN = ["tasks.tick_secs", "tasks.news_settle_secs", "tasks.review_rounds"];
 
 /**
  * What is wrong with a branch-name pattern, in a sentence, or null when it is
@@ -1070,24 +1069,6 @@ export function boxProblem(key, text) {
  * person leaves it).
  */
 export const WORKFLOW = [
-  {
-    key: "tasks.merge",
-    title: "When a task lands",
-    about: "When a finished task is merged: when you accept it, once its checks pass, or at once.",
-    kind: "choice",
-    choices: [
-      ["ask", "On Accept"],
-      ["checks", "After checks pass"],
-      ["auto", "Right away"],
-    ],
-  },
-  {
-    key: "tasks.review_rounds",
-    title: "Rounds before the coordinator looks",
-    about: "How many failed reviews a task may have before the coordinator looks at it; Off skips the review.",
-    kind: "number",
-    zero: "Off",
-  },
   {
     key: "tasks.must_fix",
     title: "Must-fix findings",
@@ -1432,6 +1413,33 @@ export function qrBoxes(svg) {
   return { size, rects: joined };
 }
 
+/** The words the Provider list shows for each provider's id. */
+const PROVIDER_LABELS = {
+  local: "Default (local)",
+  cloudflared: "Cloudflared",
+  ngrok: "Ngrok",
+  tailscale: "Tailscale",
+  tunnl: "Tunnl",
+};
+
+/** A provider's name as the list shows it. */
+export function providerLabel(id) {
+  return PROVIDER_LABELS[id] ?? id;
+}
+
+/** What the page says about the provider picked, in plain words; null when nothing needs saying. */
+export function providerNote(id, passwordSet, needsPassword) {
+  if (needsPassword && !passwordSet) {
+    return id === "local"
+      ? "Default (local) opens the web app on this computer's local network address, so a phone on the same network can use it. It needs a login password first: set one in the Login password row below."
+      : `${providerLabel(id)} needs a login password first: set one in the Login password row below.`;
+  }
+  if (id === "local") {
+    return "Anyone on the same network can reach the login page at this computer's local address; they still need the login password.";
+  }
+  return null;
+}
+
 /**
  * The tunnel section as the page draws it: the state, the pill and the one
  * action in the heading row, whether a start is possible with the provider
@@ -1444,7 +1452,8 @@ export function tunnelView(status, picked = null, { busy = null, stale = null, n
   if (!status) return null;
   const provider = picked ?? status.default_provider ?? status.providers?.[0]?.id ?? null;
   const chosen = (status.providers ?? []).find((entry) => entry.id === provider) ?? null;
-  const needsPassword = chosen?.public_internet === true && status.password_set !== true;
+  const requiresPassword = (chosen?.needs_password ?? chosen?.public_internet) === true;
+  const needsPassword = requiresPassword && status.password_set !== true;
   const on = status.on === true;
   const starting = !on && (status.starting === true || busy === "start");
   const why = on ? null : (status.why ?? null);
@@ -1475,7 +1484,7 @@ export function tunnelView(status, picked = null, { busy = null, stale = null, n
     provider,
     providers: (status.providers ?? []).map((entry) => ({
       id: entry.id,
-      word: entry.public_internet ? `${entry.id} · public` : entry.id,
+      word: providerLabel(entry.id),
     })),
     live,
     version: status.version ?? null,
@@ -1489,7 +1498,7 @@ export function tunnelView(status, picked = null, { busy = null, stale = null, n
     why,
     tailnetUser: status.tailnet_user ?? null,
     needsPassword,
-    note: needsPassword ? "A public tunnel needs a login password first: set one in the Login password row below." : null,
+    note: provider ? providerNote(provider, status.password_set === true, requiresPassword) : null,
   };
 }
 

@@ -637,6 +637,13 @@ pub(crate) fn send(
     if pending_question(state, &space).is_some() {
         return Err(ApiReject::question_waiting());
     }
+    // The first message to the coordinator of a space with no open run opens
+    // one by itself, as the board's Start run would; a repository that cannot
+    // hold a run says why and nothing is typed.
+    if space == Space::Coordinator {
+        let state = state.clone();
+        crate::actions::open_run_for_chat(&state)?;
+    }
     // Resolving the space first means a task that does not exist is refused
     // before anything is typed anywhere.
     let began = std::time::Instant::now();

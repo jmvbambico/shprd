@@ -342,23 +342,25 @@ describe("SettingsDialog: Tasks", () => {
       }),
     );
     fireEvent.click(screen.getByRole("button", { name: "Tasks" }));
-    await screen.findByText("When a task lands");
+    await screen.findByText("Must-fix findings");
     return kit;
   }
 
   it("writes a choice, a switch and a step as they are made", async () => {
     const { calls } = await tasks();
-    fireEvent.click(screen.getByRole("button", { name: "When a task lands" }));
-    fireEvent.click(await screen.findByRole("option", { name: "By itself" }));
+    expect(screen.queryByText("When a task lands")).toBeNull();
+    expect(screen.queryByText("Rounds before the coordinator looks")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Must-fix findings" }));
+    fireEvent.click(await screen.findByRole("option", { name: "Minor" }));
     await waitFor(() => expect(calls.filter((c) => c.method === "PUT")).toHaveLength(1));
     fireEvent.click(screen.getByRole("switch", { name: "Ask for proof" }));
     await waitFor(() => expect(calls.filter((c) => c.method === "PUT")).toHaveLength(2));
-    fireEvent.click(screen.getByRole("button", { name: "More: Rounds before the coordinator looks" }));
+    fireEvent.click(screen.getByRole("button", { name: "More: Tasks at once" }));
     await waitFor(() => expect(calls.filter((c) => c.method === "PUT")).toHaveLength(3));
     expect(calls.filter((c) => c.method === "PUT").map((c) => c.body)).toEqual([
-      { key: "tasks.merge", value: "auto" },
+      { key: "tasks.must_fix", value: "minor" },
       { key: "tasks.proof", value: false },
-      { key: "tasks.review_rounds", value: 4 },
+      { key: "tasks.max_running", value: 5 },
     ]);
   });
 

@@ -51,32 +51,69 @@ default_effort = "medium"
 
 [[model]]
 id = "opus"
-name = "Opus 5.5"
+name = "Opus 5.6"
 efforts = ["low", "medium", "high", "xhigh", "max"]
 default_effort = "medium"
 fast = true
 
 [[model]]
 id = "opus[1m]"
-name = "Opus 5.5 · 1M"
+name = "Opus 5.6 · 1M"
 efforts = ["low", "medium", "high", "xhigh", "max"]
 default_effort = "medium"
 fast = true
 
 [[model]]
 id = "sonnet"
-name = "Sonnet 5.5"
+name = "Sonnet 5.6"
 efforts = ["low", "medium", "high", "xhigh", "max"]
 default_effort = "medium"
 
 [[model]]
 id = "sonnet[1m]"
-name = "Sonnet 5.5 · 1M"
+name = "Sonnet 5.6 · 1M"
 efforts = ["low", "medium", "high", "xhigh", "max"]
 default_effort = "medium"
 
 [[model]]
 id = "haiku"
+name = "Haiku 5.5"
+efforts = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+
+# Opus 5.6 and Sonnet 5.6 (released 2026-12-21), by full name. Claude Code
+# 2.1.334's binary does not carry them yet, so these rows are unchecked against
+# an installed Claude Code until `claude update` brings one that does; the
+# aliases above are named for them because the aliases follow the latest model.
+# The 5.5 full names stay: a role may still pin one.
+[[model]]
+id = "claude-opus-5-6"
+name = "Opus 5.6"
+efforts = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+fast = true
+
+[[model]]
+id = "claude-opus-5-5"
+name = "Opus 5.5"
+efforts = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+fast = true
+
+[[model]]
+id = "claude-sonnet-5-6"
+name = "Sonnet 5.6"
+efforts = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+
+[[model]]
+id = "claude-sonnet-5-5"
+name = "Sonnet 5.5"
+efforts = ["low", "medium", "high", "xhigh", "max"]
+default_effort = "medium"
+
+[[model]]
+id = "claude-haiku-5-5"
 name = "Haiku 5.5"
 efforts = ["low", "medium", "high", "xhigh", "max"]
 default_effort = "medium"

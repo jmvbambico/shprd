@@ -110,28 +110,48 @@ pub enum WaitReason {
 }
 
 impl WaitReason {
-    /// What a human has to do for the landing to go on.
-    pub fn advice(self, task: &str) -> String {
+    /// What a landing waits for, in words that send nobody anywhere: the board,
+    /// the news and the coordinator read this one.
+    pub fn advice(self, _task: &str) -> String {
         match self {
-            WaitReason::Approval => format!(
-                "waiting for your approval: run `shprd approve {task}`, or approve the pull request"
-            ),
-            WaitReason::Checks => {
-                String::from("waiting for its checks: run `shprd land` again once they pass")
-            }
+            WaitReason::Approval => String::from("waiting for your OK"),
+            WaitReason::Checks => String::from("waiting for GitHub checks, it lands by itself"),
         }
     }
 
-    /// The same advice for a local landing, which has no pull request to
-    /// approve on a forge.
-    pub fn local_advice(self, task: &str) -> String {
+    /// The same for a local landing, which has no pull request on a forge.
+    pub fn local_advice(self, _task: &str) -> String {
+        match self {
+            WaitReason::Approval => String::from("waiting for your OK"),
+            WaitReason::Checks => String::from("waiting for its checks, it lands by itself"),
+        }
+    }
+
+    /// The neutral line plus the shell step, for a person's own CLI stdout
+    /// only: an agent or a log never reads this one.
+    pub fn shell_advice(self, task: &str) -> String {
+        match self {
+            WaitReason::Approval => format!(
+                "{}: run `shprd approve {task}`, or approve the pull request",
+                self.advice(task)
+            ),
+            WaitReason::Checks => format!(
+                "{}: or run `shprd land` again once they pass",
+                self.advice(task)
+            ),
+        }
+    }
+
+    /// [`Self::shell_advice`] for a local landing.
+    pub fn local_shell_advice(self, task: &str) -> String {
         match self {
             WaitReason::Approval => {
-                format!("waiting for your approval: run `shprd approve {task}`")
+                format!("{}: run `shprd approve {task}`", self.local_advice(task))
             }
-            WaitReason::Checks => {
-                String::from("waiting for its checks: run `shprd land` again once they pass")
-            }
+            WaitReason::Checks => format!(
+                "{}: or run `shprd land` again once they pass",
+                self.local_advice(task)
+            ),
         }
     }
 }
@@ -1267,6 +1287,23 @@ fn already_landed(
     Ok(None)
 }
 
+/// Whether the task's work is already in `base`, as the outcome a landing
+/// would record: its own commits are in it (`AlreadyMerged`), or its change is
+/// there as other commits, a squash merge (`SquashMerged`). `None` when the
+/// branch still has something to land, when it never had work, or when git
+/// cannot tell.
+///
+/// It is the question a branch must be asked before it is compared with the
+/// base as a clash: a base that holds the task's own merge is not work that
+/// landed after it.
+pub fn work_in_base(git: &Git, head: &str, base: &str, has_work: bool) -> Option<LandOutcome> {
+    match already_landed(git, head, base, has_work).ok()?? {
+        Reached::AlreadyMerged => Some(LandOutcome::AlreadyMerged),
+        Reached::SquashMerged => Some(LandOutcome::SquashMerged),
+        Reached::NothingToMerge => None,
+    }
+}
+
 /// The revision to compare the branch with: the base fetched from the remote
 /// first, so a merge made on the forge since is seen.
 ///
@@ -1403,6 +1440,26 @@ mod tests {
     use crate::worktree::Layout;
     use std::path::PathBuf;
     use std::process::Command;
+
+    /// A landing wait reads neutrally; only the shell variant names a command.
+    #[test]
+    fn a_landing_wait_reads_neutrally_and_shell_hints_are_separate() {
+        for reason in [WaitReason::Approval, WaitReason::Checks] {
+            for line in [reason.advice("T1"), reason.local_advice("T1")] {
+                assert!(!line.contains('`') && !line.contains("shprd "), "{line}");
+            }
+        }
+        assert_eq!(WaitReason::Approval.advice("T1"), "waiting for your OK");
+        assert_eq!(
+            WaitReason::Checks.advice("T1"),
+            "waiting for GitHub checks, it lands by itself"
+        );
+        assert!(
+            WaitReason::Approval
+                .shell_advice("T1")
+                .contains("shprd approve T1")
+        );
+    }
 
     /// A repository, its bare `origin`, and a task branch with one commit.
     struct Fixture {

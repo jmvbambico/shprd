@@ -171,6 +171,18 @@ pub enum RuleError {
         /// Who tried.
         actor: Actor,
     },
+    /// A pause or resume was recorded by something that may not.
+    #[error("{actor} cannot pause or resume the run: only a person or the orchestrator can")]
+    PauseNotAllowed {
+        /// Who tried.
+        actor: Actor,
+    },
+    /// The run is already paused.
+    #[error("the run is already paused")]
+    AlreadyPaused,
+    /// The run is not paused, so there is nothing to resume.
+    #[error("the run is not paused")]
+    NotPaused,
     /// A new scope widening: declared paths are a hint, so there is nothing to
     /// widen. A log that already holds one still folds.
     #[error(
@@ -492,6 +504,32 @@ pub enum RuleError {
         /// The ask.
         ask: crate::ask::AskId,
     },
+    /// The ask is not waiting on the coordinator, so there is nothing to
+    /// escalate: it is the person's already, or it was answered.
+    #[error("ask {ask:?} of task {task:?} is not waiting on the coordinator")]
+    NotWithCoordinator {
+        /// The task.
+        task: TaskId,
+        /// The ask.
+        ask: crate::ask::AskId,
+    },
+    /// The coordinator tried to answer a card that is the person's: a
+    /// permission, a question already passed on, or an engine card. The message
+    /// says which board button the person presses instead.
+    #[error(
+        "ask {ask:?} of task {task:?} is {why}: the coordinator does not answer it; the person \
+         presses {buttons} on its card on the board"
+    )]
+    PersonsCard {
+        /// The task.
+        task: TaskId,
+        /// The ask.
+        ask: crate::ask::AskId,
+        /// Why it is the person's.
+        why: &'static str,
+        /// The button(s) the person presses, as text.
+        buttons: String,
+    },
     /// The ask timed out before anyone answered it.
     #[error("ask {ask:?} of task {task:?} expired at {expires_at_ms}")]
     AskExpired {
@@ -715,7 +753,7 @@ pub fn landing_conflict(task: &Task) -> bool {
 }
 
 /// The gate a landing records as failed when the pull request's CI checks
-/// failed under `tasks.merge = checks`.
+/// failed.
 ///
 /// Like [`LANDING_CONFLICT_GATE`] it sends the task back at once without
 /// spending a review round; its finding names the failing check and carries the
@@ -898,6 +936,11 @@ fn check_with(
         // An unsafe run id is refused however the event is checked: a run id
         // names folders, so it is never read back as history either.
         check_id("run", run_id)?;
+        // Starting a run is the person's (or the coordinator's) act: a worker
+        // agent never opens a run by itself.
+        if provenance == Provenance::Required {
+            check_trusted_actor(actor, "a run start")?;
+        }
         return match state.run {
             None => Ok(()),
             Some(_) => Err(RuleError::RunAlreadyStarted),
@@ -1033,6 +1076,7 @@ fn check_with(
         EventKind::AskAnswered {
             task, ask, answer, ..
         } => check_ask_answered(state, actor, task, ask, answer, now_ms, provenance),
+        EventKind::AskEscalated { task, ask } => check_ask_escalated(state, actor, task, ask),
         EventKind::TaskDropped { task, reason } => {
             check_task_dropped(state, actor, task, reason, provenance)
         }
@@ -1228,6 +1272,32 @@ fn check_with(
         EventKind::RunFinished { abandoned } => {
             check_run_finished(state, actor, abandoned, provenance)
         }
+        EventKind::RunPaused | EventKind::RunResumed => check_pause(state, kind, actor, provenance),
+    }
+}
+
+/// Pause and resume are the person's (or the orchestrator's, on their word).
+///
+/// A repeat is refused as new input, so the log never holds a pause that
+/// changed nothing; history is not re-judged.
+fn check_pause(
+    state: &RunState,
+    kind: &EventKind,
+    actor: &Actor,
+    provenance: Provenance,
+) -> Result<(), RuleError> {
+    if provenance == Provenance::Historical {
+        return Ok(());
+    }
+    if !matches!(actor, Actor::Human | Actor::Orchestrator) {
+        return Err(RuleError::PauseNotAllowed {
+            actor: actor.clone(),
+        });
+    }
+    match kind {
+        EventKind::RunPaused if state.paused => Err(RuleError::AlreadyPaused),
+        EventKind::RunResumed if !state.paused => Err(RuleError::NotPaused),
+        _ => Ok(()),
     }
 }
 
@@ -2003,6 +2073,43 @@ fn check_ask_raised(
     Ok(())
 }
 
+/// Rules for passing a worker's question to the person: only the coordinator
+/// (or the person) does it, the ask is the coordinator's to answer and still
+/// open.
+fn check_ask_escalated(
+    state: &RunState,
+    actor: &Actor,
+    task: &str,
+    ask: &str,
+) -> Result<(), RuleError> {
+    if !matches!(actor, Actor::Orchestrator | Actor::Human) {
+        return Err(RuleError::ActorNotAllowed {
+            actor: actor.clone(),
+            kind: "an escalation of a worker's question",
+        });
+    }
+    task_in(state, task)?;
+    let Some(record) = state.asks.get(&(task.to_string(), ask.to_string())) else {
+        return Err(RuleError::UnknownAsk {
+            task: task.to_string(),
+            ask: ask.to_string(),
+        });
+    };
+    if record.answer.is_some() {
+        return Err(RuleError::AskAlreadyAnswered {
+            task: task.to_string(),
+            ask: ask.to_string(),
+        });
+    }
+    if !state.awaits_coordinator(task, ask) {
+        return Err(RuleError::NotWithCoordinator {
+            task: task.to_string(),
+            ask: ask.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Rules for answering an ask: the log knows it, it has no answer yet, it has
 /// not timed out, and the answer says something.
 fn check_ask_answered(
@@ -2044,6 +2151,40 @@ fn check_ask_answered(
             expires_at_ms: until,
         });
     }
+    // The coordinator answers only what waits on it. A permission, a question
+    // it already passed to the person and an engine card whose answer releases
+    // a gate only a person may release are the person's to answer.
+    if provenance == Provenance::Required
+        && matches!(actor, Actor::Orchestrator)
+        && !state.awaits_coordinator(task, ask)
+        // An engine card the coordinator may answer (retry a stalled review)
+        // stays answerable; only one whose answer releases a gate is the person's.
+        && (!crate::ask::is_engine_card(ask) || crate::gate::answer_releases_gate(ask, answer))
+    {
+        let why = if crate::ask::is_engine_card(ask) {
+            "an engine card whose answer releases a gate only a person may release"
+        } else if record.kind == crate::ask::AskKind::Permission {
+            "a permission card"
+        } else {
+            "a question already passed on to the person (or a chat task's)"
+        };
+        let buttons = if record.options.is_empty() {
+            "the answer button".to_string()
+        } else {
+            record
+                .options
+                .iter()
+                .map(|option| format!("`{option}`"))
+                .collect::<Vec<_>>()
+                .join(" or ")
+        };
+        return Err(RuleError::PersonsCard {
+            task: task.to_string(),
+            ask: ask.to_string(),
+            why,
+            buttons,
+        });
+    }
     if answer.trim().is_empty() {
         return Err(RuleError::EmptyAsk {
             task: task.to_string(),
@@ -2060,7 +2201,10 @@ fn check_ask_answered(
     let engine_close = matches!(actor, Actor::Engine)
         && ((ask.starts_with(crate::gate::CHECKS_STUCK_ASK_PREFIX)
             && answer == crate::state::CLOSED_CHECKS_STARTED)
-            || answer == crate::state::CLOSED_PROMPT_GONE);
+            || answer == crate::state::CLOSED_PROMPT_GONE
+            // The engine records what the person answered in the worker's own
+            // terminal: their words, not one of the card's choices.
+            || record.kind == crate::ask::AskKind::Question);
     if provenance == Provenance::Required
         && !engine_close
         && !record.options.is_empty()
@@ -2753,11 +2897,48 @@ pub fn unlanded(state: &RunState) -> bool {
     {
         return false;
     }
-    let integrated = state
+    let carried_by_run_pr = state.pr.as_ref().is_some_and(|pr| pr.merged);
+    !carried_by_run_pr
+        && state
+            .tasks
+            .values()
+            .any(|task| task.status == TaskStatus::Integrated && !landed_on_its_own(task))
+}
+
+/// Whether a landed task's work is already where it was headed, with no run
+/// pull request left to carry it: its own pull request merged into the run's
+/// base, or it had nothing of its own to merge.
+///
+/// A run whose tasks all land this way leaves nothing on its integration
+/// branch, so ending it throws no work away.
+pub fn landed_on_its_own(task: &Task) -> bool {
+    task.nothing_to_merge.is_some() || task.pr.as_ref().is_some_and(|pr| pr.merged)
+}
+
+/// Why closing a run whose integration branch is not its base threw nothing
+/// away, or `None` when there is nothing to explain.
+///
+/// Every landed task reached the base through its own pull request (or had
+/// nothing to merge), so the integration branch holds nothing the base does
+/// not: no run pull request is owed and no work is left behind.
+pub fn safe_close_note(state: &RunState) -> Option<String> {
+    let run = state.run.as_ref()?;
+    if run.base_branch == run.integration_branch {
+        return None;
+    }
+    let landed: Vec<_> = state
         .tasks
         .values()
-        .any(|task| task.status == TaskStatus::Integrated);
-    integrated && state.pr.as_ref().is_none_or(|pr| !pr.merged)
+        .filter(|task| task.status == TaskStatus::Integrated)
+        .collect();
+    if landed.is_empty() || !landed.iter().all(|task| landed_on_its_own(task)) {
+        return None;
+    }
+    Some(format!(
+        "safe to close without --abandon: every task landed straight into {} through its own \
+         pull request, so {} holds nothing beyond it",
+        run.base_branch, run.integration_branch
+    ))
 }
 
 /// What a human's `--abandon` may name: the work ending the run would leave.
@@ -2777,7 +2958,9 @@ pub fn abandonable_tasks(state: &RunState) -> Vec<TaskId> {
             state
                 .tasks
                 .iter()
-                .filter(|(_, task)| task.status == TaskStatus::Integrated)
+                .filter(|(_, task)| {
+                    task.status == TaskStatus::Integrated && !landed_on_its_own(task)
+                })
                 .map(|(id, _)| id.clone()),
         );
     }
@@ -3466,6 +3649,25 @@ mod tests {
             state.check_as(&Actor::Human, &bad, 1),
             Err(RuleError::BadId { .. })
         ));
+    }
+
+    #[test]
+    fn a_worker_agent_cannot_start_a_run_but_the_person_can() {
+        let state = RunState::default();
+        let start = EventKind::RunStarted {
+            run_id: "r2099".to_string(),
+            repo: "/repo".to_string(),
+            base_branch: "integration/r2099".to_string(),
+            integration_branch: "integration/r2099".to_string(),
+        };
+        let worker = Actor::Agent {
+            id: "claude".to_string(),
+        };
+        assert!(matches!(
+            state.check_as(&worker, &start, 1),
+            Err(RuleError::ActorNotAllowed { .. })
+        ));
+        assert!(state.check_as(&Actor::Human, &start, 1).is_ok());
     }
 
     #[test]
@@ -4651,6 +4853,50 @@ mod tests {
     }
 
     #[test]
+    fn pause_and_resume_are_a_person_s_or_the_orchestrator_s_and_never_repeat() {
+        let state = folded(&in_flight());
+        let agent = Actor::Agent {
+            id: "claude".to_string(),
+        };
+        for actor in [agent, Actor::Engine] {
+            assert!(
+                matches!(
+                    state.check_as(&actor, &EventKind::RunPaused, 13_000),
+                    Err(RuleError::PauseNotAllowed { .. })
+                ),
+                "{actor:?} must not pause"
+            );
+        }
+        // Nothing to resume while running.
+        assert!(matches!(
+            state.check_as(&Actor::Human, &EventKind::RunResumed, 13_000),
+            Err(RuleError::NotPaused)
+        ));
+        for actor in [Actor::Human, Actor::Orchestrator] {
+            state
+                .check_as(&actor, &EventKind::RunPaused, 13_000)
+                .unwrap_or_else(|err| panic!("{actor:?} may pause: {err}"));
+        }
+        let mut log = in_flight();
+        let seq = log.len() as u64 + 1;
+        log.push(Event {
+            seq,
+            at_ms: 13_000,
+            actor: Actor::Human,
+            kind: EventKind::RunPaused,
+        });
+        let paused = folded(&log);
+        assert!(paused.paused);
+        assert!(matches!(
+            paused.check_as(&Actor::Human, &EventKind::RunPaused, 14_000),
+            Err(RuleError::AlreadyPaused)
+        ));
+        paused
+            .check_as(&Actor::Orchestrator, &EventKind::RunResumed, 14_000)
+            .unwrap_or_else(|err| panic!("resume: {err}"));
+    }
+
+    #[test]
     fn a_base_sync_is_never_an_agent_s() {
         // Merging the base into the run's own branch moves the head the gate
         // and the pull request are pinned to, so a worker may not do it: the
@@ -4782,6 +5028,65 @@ mod tests {
             state.check_as(&Actor::Orchestrator, &finish_kind(), 9_000),
             Err(RuleError::PullRequestUnmerged)
         ));
+    }
+
+    /// Every task landed through its own pull request into the run's base: no
+    /// run pull request is owed, and the integration branch holds nothing.
+    fn landed_through_own_prs() -> Vec<Event> {
+        let mut log = vec![
+            started(1),
+            added(2, "a", &["src/a"], &[]),
+            added(3, "b", &["src/b"], &[]),
+        ];
+        for (seq, id, agent) in [(4, "a", "agent-1"), (9, "b", "agent-2")] {
+            let changed = format!("src/{id}/x.rs");
+            log.push(spawned(seq, id, 1, agent));
+            log.push(reported(seq + 1, id, 1, &[changed.as_str()]));
+            log.push(review_requested(seq + 2, id, 1, "codex/m1", false));
+            log.push(passed_review(seq + 2, id, 1, seq + 2));
+            log.push(ev(
+                seq + 3,
+                EventKind::TaskPrOpened {
+                    task: id.to_string(),
+                    number: seq,
+                    url: "https://example.invalid/pr".to_string(),
+                    head: format!("shprd/r1/{id}"),
+                },
+            ));
+            log.push(ev(
+                seq + 4,
+                EventKind::TaskLanded {
+                    task: id.to_string(),
+                    base: "main".to_string(),
+                    head: "abc1234".to_string(),
+                    number: Some(seq),
+                    outcome: crate::event::LandOutcome::Merged,
+                },
+            ));
+        }
+        log
+    }
+
+    #[test]
+    fn a_run_whose_tasks_landed_through_their_own_prs_closes_without_an_abandon() {
+        let state = folded(&landed_through_own_prs());
+        assert!(!unlanded(&state), "their pull requests carried the work");
+        assert!(abandonable_tasks(&state).is_empty());
+        state
+            .check_as(&Actor::Human, &finish_kind(), 20_000)
+            .unwrap_or_else(|err| panic!("the close was refused: {err}"));
+        // A task that landed locally has no pull request of its own: the run's
+        // pull request is still what carries it.
+        let mut mixed = landed_through_own_prs();
+        mixed.push(added(30, "c", &["src/c"], &[]));
+        mixed.push(spawned(31, "c", 1, "agent-3"));
+        mixed.push(reported(32, "c", 1, &["src/c/x.rs"]));
+        mixed.push(review_requested(33, "c", 1, "codex/m1", false));
+        mixed.push(passed_review(33, "c", 1, 33));
+        mixed.push(integrated(34, "c"));
+        let state = folded(&mixed);
+        assert!(unlanded(&state));
+        assert_eq!(abandonable_tasks(&state), strings(&["c"]));
     }
 
     #[test]
@@ -6593,6 +6898,31 @@ mod tests {
             task: "a".to_string(),
             ask: "p1".to_string(),
             answer: crate::state::CLOSED_PROMPT_GONE.to_string(),
+        };
+        assert!(state.check_as(&Actor::Engine, &closing, 2_000).is_ok());
+        assert!(matches!(
+            state.check_as(&Actor::Human, &closing, 2_000),
+            Err(RuleError::AskNotAChoice { .. })
+        ));
+    }
+
+    /// SHP-23: the engine records a person's own words, answered in the worker's
+    /// terminal, on a question card; nobody else may answer outside its choices.
+    #[test]
+    fn only_the_engine_records_a_terminal_answer_on_a_question() {
+        let mut raised = ask_raised(3, "a", "q1");
+        if let EventKind::AskRaised {
+            options, ask_kind, ..
+        } = &mut raised.kind
+        {
+            *options = vec!["Yes".to_string(), "No".to_string()];
+            *ask_kind = crate::ask::AskKind::Question;
+        }
+        let state = folded(&[started(1), added(2, "a", &["src/a"], &[]), raised]);
+        let closing = EventKind::AskAnswered {
+            task: "a".to_string(),
+            ask: "q1".to_string(),
+            answer: "something else entirely".to_string(),
         };
         assert!(state.check_as(&Actor::Engine, &closing, 2_000).is_ok());
         assert!(matches!(

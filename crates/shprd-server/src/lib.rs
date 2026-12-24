@@ -60,6 +60,7 @@
 pub mod after_land;
 pub mod agents;
 pub mod api;
+pub mod approve;
 pub mod attachments;
 #[cfg(feature = "export-ts")]
 pub mod bindings;
@@ -70,6 +71,7 @@ pub mod clean;
 pub mod disk;
 pub mod engine;
 pub mod error;
+pub mod flow;
 pub mod graph;
 pub mod layout_update;
 pub mod pass;

@@ -330,6 +330,13 @@ pub struct TaskDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "export-ts", ts(optional))]
     pub last_status: Option<TaskProgressDto>,
+    /// The newest question this task's worker put to the coordinator: still
+    /// waiting on it, or with the coordinator's own answer. Absent when the
+    /// worker asked none, or the coordinator passed the last one on to the
+    /// person (that one is a card).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub coordinator_ask: Option<CoordinatorAskDto>,
     /// Attempts made so far, in order.
     pub attempts: Vec<AttemptDto>,
     /// The task's own pull request, once a landing opened one.
@@ -516,6 +523,21 @@ pub struct TaskProgressDto {
     pub progress: Option<u8>,
     /// The log sequence that recorded it.
     pub seq: u64,
+}
+
+/// A worker's question to the coordinator, and what the coordinator said.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "CoordinatorAskDto.ts"))]
+pub struct CoordinatorAskDto {
+    /// The ask's id, unique inside the task.
+    pub id: String,
+    /// What the worker asked.
+    pub question: String,
+    /// The coordinator's answer; absent while it has not answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub answer: Option<String>,
 }
 
 /// One attempt at a task.
@@ -1041,12 +1063,28 @@ pub struct SnapshotDto {
     pub needs_you: Option<NeedsYouDto>,
     /// Whether the run has finished.
     pub finished: bool,
+    /// Whether the run is paused: the engine starts nothing new and lands
+    /// nothing until it is resumed. Absent from an old service: not paused.
+    #[serde(default)]
+    pub paused: bool,
+    /// How the open run can be ended from the board: Close run when its work is
+    /// done, End run keeping branches when it is not. Absent from an old service
+    /// and once the run has finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub run_end: Option<RunEndDto>,
     /// The integration pull request, once every task has landed or been
     /// dropped: the one card besides a protected-path accept that is the
     /// person's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "export-ts", ts(optional))]
     pub integration_pr: Option<IntegrationPrDto>,
+    /// The release flow the engine read from the repository's own docs when the
+    /// space was made, that differs from the settings and waits for one click:
+    /// Confirm writes it for this repository, Dismiss keeps the settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub release_flow: Option<ReleaseFlowDto>,
     /// The spaces the sidebar's tree draws: one per repository this service
     /// serves.
     #[serde(default)]
@@ -1059,6 +1097,72 @@ pub struct SnapshotDto {
     /// role shows this word.
     #[serde(default)]
     pub role_titles: std::collections::BTreeMap<String, String>,
+}
+
+/// A release flow read from a repository's docs, waiting for the person's word.
+///
+/// Only the parts that differ from the settings in force are set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ReleaseFlowDto.ts"))]
+pub struct ReleaseFlowDto {
+    /// The doc it was read from, e.g. `CONTRIBUTING.md`.
+    pub source: String,
+    /// The branch work lands on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub target: Option<String>,
+    /// How a release branch syncs to it: `merge`, `rebase` or `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub sync: Option<String>,
+    /// The checks that gate a release.
+    #[serde(default)]
+    pub checks: Vec<String>,
+}
+
+/// The body of `POST /api/release-flow`: the person's answer to the card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "ReleaseFlowAnswerDto.ts"))]
+pub struct ReleaseFlowAnswerDto {
+    /// `confirm` writes the detected flow for this repository; `dismiss` keeps
+    /// the settings as they are. Either way the card goes.
+    pub answer: String,
+}
+
+/// How an open run can be ended, as the board's run controls draw it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "RunEndDto.ts"))]
+pub struct RunEndDto {
+    /// Whether Close run is offered: every task landed or was dropped, and the
+    /// work needs no run pull request to carry it.
+    pub can_close: bool,
+    /// Why closing throws nothing away, when the run's integration branch is
+    /// not its base and the answer is not obvious.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub close_note: Option<String>,
+    /// What End run (keeping branches) would leave behind, one entry per task.
+    /// Empty when there is nothing to leave: Close run is the way to end it.
+    #[serde(default)]
+    pub leaves: Vec<LeftTaskDto>,
+}
+
+/// A task that ending the run now would leave, and the branch that keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "LeftTaskDto.ts"))]
+pub struct LeftTaskDto {
+    /// The task's id.
+    pub task: String,
+    /// Where it stands (`working`, `reported`, `integrated`, …).
+    pub status: String,
+    /// The branch its work sits on; absent when it never started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub branch: Option<String>,
 }
 
 /// The run's integration pull request, as the board's "For you" draws it.
@@ -1081,6 +1185,29 @@ pub struct IntegrationPrDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "export-ts", ts(optional))]
     pub head: Option<String>,
+    /// What went into it, for the summary the person approves from.
+    #[serde(default)]
+    pub summary: IntegrationSummaryDto,
+}
+
+/// What an integration pull request carries, as its row summarises it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "export-ts", derive(TS))]
+#[cfg_attr(feature = "export-ts", ts(export_to = "IntegrationSummaryDto.ts"))]
+pub struct IntegrationSummaryDto {
+    /// The tasks that landed on the integration branch.
+    #[serde(default)]
+    pub tasks: Vec<String>,
+    /// How many of those tasks had their work reviewed before it landed.
+    #[serde(default)]
+    pub reviewed: u32,
+    /// How many rules a person overrode across the landed tasks.
+    #[serde(default)]
+    pub overrides: u32,
+    /// True when the forge says the pull request is clean and its checks pass
+    /// at the head named in `head`.
+    #[serde(default)]
+    pub checks_passed: bool,
 }
 
 /// One space of the sidebar's tree: a repository.
@@ -1354,10 +1481,10 @@ pub struct NewTaskDto {
     /// Tasks that must be integrated first.
     #[serde(default)]
     pub deps: Vec<String>,
-    /// Add the task and start it. Left out, or `false`, the task is only
-    /// queued: nothing starts it until a person presses Start on its row. The
-    /// board's add form sends `true` for Add and start, its default.
-    #[serde(default)]
+    /// Add the task and start it. Left out it is `true`, as `shprd agent task
+    /// add` does without `--queue`; `false` only queues it, and nothing starts
+    /// it until a person presses Start on its row.
+    #[serde(default = "yes")]
     pub start: bool,
     /// What the task is for. Left out it is a code task; `research` and `chat`
     /// change no code, run no checks, are not reviewed and land nothing.
@@ -1638,9 +1765,9 @@ pub enum Action {
     ///
     /// A solo maintainer cannot approve their own pull request on a forge, so
     /// the approval is recorded in the log, pinned to the commit it was given
-    /// for. It only means something where `tasks.merge` is `ask`: with `checks`
-    /// or `auto` the task lands without an approval, and the service refuses
-    /// this action rather than recording a decision nothing waits on.
+    /// for. No task waits for one any more: a reviewed task lands by itself once
+    /// its checks pass, so the service refuses this action wherever the engine
+    /// lands the task itself, rather than recording a decision nothing waits on.
     #[serde(rename = "task.accept")]
     TaskAccept {
         /// The task to accept.
@@ -1703,6 +1830,55 @@ pub enum Action {
     /// the reason.
     #[serde(rename = "run.sync")]
     RunSync {},
+    /// Start a run from the board, as `shprd run start` does at a terminal.
+    ///
+    /// The service cuts `integration/<run>` from the current
+    /// `tasks.release_target` (the checked-out branch when none is set), pushes
+    /// it, and starts the run with its base and integration both on that
+    /// branch. The click is the person's confirm: the run's first event is
+    /// recorded as theirs. Refused while a run is open.
+    #[serde(rename = "run.start")]
+    RunStart {
+        /// The run id to use; left out, the service proposes `r<seconds>`.
+        #[serde(default)]
+        #[cfg_attr(feature = "export-ts", ts(optional))]
+        run_id: Option<String>,
+    },
+    /// Close the run once its work is done, as `shprd run close` does: every
+    /// task landed or dropped and nothing left to merge. It throws nothing
+    /// away, so it needs no `--abandon`; a run with work left is refused with
+    /// the tasks named. The click is the person's confirm.
+    #[serde(rename = "run.close")]
+    RunClose {},
+    /// Approve and merge the run's integration pull request from the board: an
+    /// approving review with the person's own forge sign-in when the forge
+    /// allows one (it does not for a pull request that sign-in opened, which
+    /// then merges without a review), then the merge, only once the pull
+    /// request is clean and green at `head`, the commit the person saw. Never
+    /// available to an agent: no verb, and the HTTP door needs the person's proof.
+    #[serde(rename = "run.approve_pr")]
+    RunApprovePr {
+        /// The head commit the card was checked at; the merge is refused if the
+        /// pull request has moved since.
+        head: String,
+    },
+    /// End the run keeping the branches of its unfinished tasks, as `shprd run
+    /// end` does. `tasks` are the tasks the person saw named in the confirm: if
+    /// the run's unfinished work has changed since, it is refused and nothing
+    /// is ended. The click is the person's confirm, in place of a terminal's.
+    #[serde(rename = "run.end")]
+    RunEnd {
+        /// The tasks the confirm named as left behind.
+        tasks: Vec<String>,
+    },
+    /// Pause the run: the engine starts no new task and lands nothing until it
+    /// is resumed. Running workers keep their work and reviews in flight may
+    /// finish. Recorded as the person's, as `shprd run pause` does.
+    #[serde(rename = "run.pause")]
+    RunPause {},
+    /// Resume a paused run, as `shprd run resume` does.
+    #[serde(rename = "run.resume")]
+    RunResume {},
 }
 
 impl Action {
@@ -1742,6 +1918,18 @@ impl Action {
         "agent_readmit",
         "run.sync",
         "run_sync",
+        "run.start",
+        "run_start",
+        "run.close",
+        "run_close",
+        "run.end",
+        "run_end",
+        "run.approve_pr",
+        "run_approve_pr",
+        "run.pause",
+        "run_pause",
+        "run.resume",
+        "run_resume",
     ];
 
     /// Whether this action undoes something a person cannot get back, or lands
@@ -1758,6 +1946,10 @@ impl Action {
             self,
             Self::TaskAdd { .. }
                 | Self::RunSync { .. }
+                | Self::RunStart { .. }
+                | Self::RunClose { .. }
+                | Self::RunEnd { .. }
+                | Self::RunApprovePr { .. }
                 | Self::TaskDrop { .. }
                 | Self::TaskDropMany { .. }
                 | Self::TaskAccept { .. }
@@ -1790,6 +1982,12 @@ impl Action {
             Self::TaskOverride { .. } => "task.override",
             Self::AgentReadmit { .. } => "agent.readmit",
             Self::RunSync { .. } => "run.sync",
+            Self::RunStart { .. } => "run.start",
+            Self::RunClose { .. } => "run.close",
+            Self::RunEnd { .. } => "run.end",
+            Self::RunApprovePr { .. } => "run.approve_pr",
+            Self::RunPause { .. } => "run.pause",
+            Self::RunResume { .. } => "run.resume",
         }
     }
 
@@ -1817,6 +2015,12 @@ impl Action {
                 "task_override" => Some("task.override"),
                 "agent_readmit" => Some("agent.readmit"),
                 "run_sync" => Some("run.sync"),
+                "run_start" => Some("run.start"),
+                "run_close" => Some("run.close"),
+                "run_end" => Some("run.end"),
+                "run_approve_pr" => Some("run.approve_pr"),
+                "run_pause" => Some("run.pause"),
+                "run_resume" => Some("run.resume"),
                 _ => None,
             };
             if let (Some(canonical), Some(object)) = (canonical, value.as_object_mut()) {
@@ -2123,7 +2327,7 @@ pub struct SettingsDto {
 #[cfg_attr(feature = "export-ts", derive(TS))]
 #[cfg_attr(feature = "export-ts", ts(export_to = "SettingsPutDto.ts"))]
 pub struct SettingsPutDto {
-    /// The key to write, e.g. `tasks.merge`.
+    /// The key to write, e.g. `tasks.must_fix`.
     pub key: String,
     /// The value to store, or absent to remove the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2266,6 +2470,12 @@ pub struct ProgramDto {
     /// that would start a program dims the ones it cannot find; a service that
     /// was told no `PATH` answers `false` rather than guessing.
     pub installed: bool,
+    /// The command that signs the CLI in, e.g. `claude auth login`, for a
+    /// "Sign in" button that opens a pane running it. Absent when the harness
+    /// table names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "export-ts", ts(optional))]
+    pub signin_hint: Option<String>,
     /// The vendor that ships the CLI, e.g. `anthropic`.
     pub vendor: String,
     /// Whether the CLI runs other vendors' models, so a model names its own.
@@ -2721,6 +2931,10 @@ pub fn exports(cfg: &ts_rs::Config) -> Result<Vec<(String, String)>, ts_rs::Expo
         one::<ReportStatusDto>(cfg)?,
         one::<SeverityDto>(cfg)?,
         one::<RunDto>(cfg)?,
+        one::<RunEndDto>(cfg)?,
+        one::<ReleaseFlowDto>(cfg)?,
+        one::<ReleaseFlowAnswerDto>(cfg)?,
+        one::<LeftTaskDto>(cfg)?,
         one::<FailedStepDto>(cfg)?,
         one::<LastTickDto>(cfg)?,
         one::<TaskDto>(cfg)?,
@@ -2731,6 +2945,7 @@ pub fn exports(cfg: &ts_rs::Config) -> Result<Vec<(String, String)>, ts_rs::Expo
         one::<AgentTabDto>(cfg)?,
         one::<SpaceDto>(cfg)?,
         one::<IntegrationPrDto>(cfg)?,
+        one::<IntegrationSummaryDto>(cfg)?,
         one::<LiveAgentDto>(cfg)?,
         one::<LiveSpaceDto>(cfg)?,
         one::<LiveTaskDto>(cfg)?,
@@ -2745,6 +2960,7 @@ pub fn exports(cfg: &ts_rs::Config) -> Result<Vec<(String, String)>, ts_rs::Expo
         one::<CommitDto>(cfg)?,
         one::<TaskChangesDto>(cfg)?,
         one::<TaskProgressDto>(cfg)?,
+        one::<CoordinatorAskDto>(cfg)?,
         one::<AttemptDto>(cfg)?,
         one::<ReportDto>(cfg)?,
         one::<CheckDto>(cfg)?,

@@ -15,7 +15,7 @@ import { useEffect, useState } from "react";
 
 import type { ApiClient } from "../api/client";
 import type { TaskChangesDto } from "../gen";
-import { PR_WORDS, canReview, openUrl, prSize, reportLine, taskPr, threadViews, type ThreadView } from "./accept";
+import { PR_WORDS, canReview, coordinatorLine, openUrl, prSize, reportLine, taskPr, threadViews, type ThreadView } from "./accept";
 import { look, modeLabel, progressOf, ref, rowVerb, taskById } from "./board";
 import { ChatView } from "../agent/ChatView";
 import { cards, forTask } from "./asks";
@@ -63,6 +63,7 @@ export function TaskThread({ client, board, taskId, onBack, onReview, chatInPane
   const segs = threadViews(task, live, view);
   const shape = look(task);
   const said = reportLine(task);
+  const coordinator = coordinatorLine(task);
 
   return (
     <section className="card thread" aria-label={task ? `${task.id} thread` : "Task thread"}>
@@ -93,6 +94,11 @@ export function TaskThread({ client, board, taskId, onBack, onReview, chatInPane
               <span className="thread-title-words">{task?.title ?? ""}</span>
             </p>
             <p className="thread-says">{said ?? ""}</p>
+            {coordinator ? (
+              <p className="thread-says" data-coordinator>
+                {coordinator}
+              </p>
+            ) : null}
           </div>
         </div>
         {chatInPane ? null : <div className="seg" role="tablist" aria-label="Thread view">

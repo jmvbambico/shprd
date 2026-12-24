@@ -35,14 +35,14 @@ export const FILES_SHOWN = 8;
 
 /** The card's words, in one place so the header, the sections and the tests agree. */
 export const WORDS = {
-  title: "Accept",
+  title: "Review",
   // Accept or Override refused for want of the user key (no login password set yet).
   locked: "A login password must be set in Settings first to accept or override tasks here.",
   // The password is set but this machine has no key for it (set with the CLI, or the key file is gone).
   lockedKey: "Enter your login password once in Settings to accept or override tasks here.",
   underway: "Already under way: another action on this task is still running.",
   openSettings: "Open Settings",
-  question: (ref) => `Accept ${ref}?`,
+  question: (ref) => `Review ${ref}`,
   reading: "Reading the task…",
   notYet: "not acceptable right now",
   noSummary: "The agent wrote no summary.",
@@ -54,8 +54,6 @@ export const WORDS = {
   noChanges: "Nothing changed on its branch yet.",
   noChecks: "The hand-in named no checks.",
   noReview: "No review was asked for this attempt.",
-  accept: "Accept",
-  accepting: "Accepting…",
   sendBack: "Send back",
   sendingBack: "Sending back…",
   dropOpen: "Drop task…",
@@ -98,14 +96,6 @@ export const SEVERITY = {
 
 /** The states a check can be in, in the words a card shows. */
 export const CHECK_STATE = { passed: "Passed", failed: "Failed", unknown: "No exit code" };
-
-/** Whether `policy` leaves anything for a person to accept. */
-export function asksFirst(policy) {
-  // A service that could not be asked for its settings answers `null`, and then
-  // the engine's own rules are the judge: showing the button lets the person try
-  // and hear the refusal, which is better than hiding a verb that may work.
-  return policy === null || policy === undefined || policy === "ask";
-}
 
 /**
  * The task the card is about, from a snapshot and the id the panel picked.
@@ -317,49 +307,31 @@ export function reviewLine(task) {
 /**
  * What the card's footer offers, and why.
  *
- * The verbs are the engine's: `task.accept` records the person's approval at the
- * branch's head, `task.retry` is the spawn a failed review's send-back runs, and
- * `task.drop` is the person's decision not to do the task. Accept is only
- * offered where `tasks.merge` is `ask` — with `checks` or `auto` nothing waits
- * for an approval, so a button that recorded one would be a decision with no
- * effect — and `note` says that in words rather than leaving the footer empty.
+ * The verbs are the engine's: `task.retry` is the spawn a failed review's
+ * send-back runs, and `task.drop` is the person's decision not to do the task.
+ * No verb accepts a task: a reviewed task lands by itself once its checks pass,
+ * and the run's pull request is the person's one gate. `accept` stays in the
+ * shape, always false, so callers keep reading one record; `note` tells why a
+ * reviewed task will not land yet.
  *
  * A task that already landed, or was dropped, offers nothing: the card then says
  * where the task is instead ([`whereNow`]).
  */
-export function verbs(task, policy, changes = null) {
+export function verbs(task, _policy = null, _changes = null) {
   const status = task?.status;
   const live = !isOver(task);
   if (!live) return { accept: false, acceptBlocked: null, sendBack: false, drop: false, note: null };
-  // Accept is for work that has been decided: a review that passed, which is
-  // what `passed` and the Ready word mean. A hand-in nobody has reviewed yet is
-  // not a decision waiting for the person, and an approval there would be a
-  // stamp on work the run has not looked at.
-  // A passed task whose agent took the work up again reads Working: that is not a
-  // decision waiting for the person either (the row's Review follows the same word).
   const word = task?.derived?.status;
   const reviewed = word === "ready" || task?.accepted_failure === true || (status === "passed" && (word == null || word === "needs_you"));
-  // A task that touched a protected path it did not declare waits for the
-  // person's Accept whatever the merge policy (`protected` in its changes).
-  const waits = task?.awaits_accept === true || asksFirst(policy) || protectedLine(changes) !== null;
-  const accept = reviewed && waits;
-  // Landing would refuse this task now (no review, a failing check, a failed
-  // gate): Accept stays on the card but disabled, with the reason, because an
-  // approval recorded here is one landing then refuses.
-  const blocked = accept && typeof task?.accept_blocked === "string" ? task.accept_blocked : null;
-  // The reason is told in every merge mode: a task landing refuses does not land by itself.
-  const reason = blocked ?? (reviewed && typeof task?.accept_blocked === "string" ? task.accept_blocked : null);
-  const note = reason
-    ? `Can't accept yet: ${reason}`
-    : reviewed && !waits
-      ? `tasks.merge is ${policy}: ${task?.id ?? "it"} lands without an approval`
-      : null;
+  // The reason a landing refuses the task is told: it does not land by itself yet.
+  const reason = reviewed && typeof task?.accept_blocked === "string" ? task.accept_blocked : null;
+  const note = reason ? `It will not land yet: ${reason}` : null;
   // A send-back is a spawn, and the rules refuse one while the task is not
   // failed: a "send back" on work in progress would spawn a second attempt at a
   // task that already has one.
   const sendBack = status === "failed";
   const drop = live;
-  return { accept, acceptBlocked: blocked, sendBack, drop, note };
+  return { accept: false, acceptBlocked: null, sendBack, drop, note };
 }
 
 /** Where a task the card can no longer accept is now, calmly. */
@@ -526,6 +498,21 @@ export function reportLine(task) {
   if (said === "") return null;
   const done = task?.last_status?.progress;
   return typeof done === "number" ? `${said} · ${done}%` : said;
+}
+
+/**
+ * The worker's question to the coordinator, under the status line: still waiting
+ * on it, or with the coordinator's own answer. Null when the worker asked none
+ * (or the coordinator passed it on: that one is a card).
+ */
+export function coordinatorLine(task) {
+  const ask = task?.coordinator_ask;
+  const question = String(ask?.question ?? "").trim().replace(/\s+/g, " ");
+  if (!ask || question === "") return null;
+  const answer = String(ask.answer ?? "").trim().replace(/\s+/g, " ");
+  return answer === ""
+    ? `Asked the coordinator: ${question}`
+    : `Coordinator answered: ${answer} (asked: ${question})`;
 }
 
 /**

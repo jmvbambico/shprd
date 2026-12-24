@@ -715,6 +715,9 @@ pub fn handoff(
         spawn::close_tab(mux, &tab_id);
         return Err(err);
     }
+    // The newcomer is up, so what a failed attempt to stop the old agent said
+    // is no longer so.
+    spawn::settle_stop_cards(env, &task.id);
     Ok(HandoffReport {
         task: task.id.clone(),
         attempt: attempt.n,
@@ -772,7 +775,7 @@ fn close_old_tab(
     // worker under that address, drawn into a tab it no longer lists by handle.
     // Launching the newcomer then would put two agents in one worktree and
     // leave the record pointing at the wrong one, so say so instead.
-    if host_has(mux, &tab) == Some(true) {
+    if spawn::agent_running(mux, &tab) == Some(true) {
         return Err(CliError::other(anyhow!(
             "the outgoing agent at {tab} is still running after its tab was closed"
         )));
@@ -780,8 +783,9 @@ fn close_old_tab(
     Ok(OldTab::Stopped)
 }
 
-/// Whether the host has a tab or agent at `tab`: `Some(false)` only when the
-/// host answered and does not, `None` when it could not be asked.
+/// Whether the host has a tab or agent at `tab`, running or not: `Some(false)`
+/// only when the host answered and does not, `None` when it could not be asked.
+/// Whether its agent still runs is [`spawn::agent_running`].
 fn host_has(mux: &dyn Host, tab: &TabId) -> Option<bool> {
     let handles = spawn::all_handles(mux).ok()?;
     if handles.iter().any(|found| &found.id == tab) {
@@ -1522,6 +1526,166 @@ project_dirs = []
             .iter()
             .filter(|call| matches!(call, Call::Spawn(..)))
             .count()
+    }
+
+    /// The terminal the attempt's `.tab` record names, set to `state` on the
+    /// host the way a killed or exited program leaves it.
+    fn set_old_terminal(mux: &FakeMux, env: &SpawnEnv<'_>, state: shprd_mux::AgentState) {
+        let record = spawn::tab_path(&env.briefs_dir, &env.run, "T1", 1);
+        let id = std::fs::read_to_string(record).unwrap_or_else(|err| panic!("{err}"));
+        let tab = shprd_mux::TabId::new(id.trim());
+        let pane = spawn::all_handles(mux)
+            .unwrap_or_else(|err| panic!("{err}"))
+            .into_iter()
+            .find(|found| found.id == tab)
+            .unwrap_or_else(|| panic!("no tab {tab}"))
+            .root_pane;
+        mux.set_state(&pane, state);
+    }
+
+    #[test]
+    fn a_finished_terminal_the_host_keeps_is_a_stopped_agent_and_settles_the_stop_cards() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        // An earlier hand-off found the killed worker listed and gave up.
+        escalate(
+            &env,
+            "T1",
+            "could not stop sh; hand-off aborted",
+            "stop the run",
+        );
+        set_old_terminal(&mux, &env, shprd_mux::AgentState::Done);
+        let kept = FlakyMux::new(mux, Fault::KeepOnClose);
+
+        handoff(&kept, &env, &request(None)).unwrap_or_else(|err| panic!("{err}"));
+
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        let card = state
+            .escalations
+            .iter()
+            .find(|escalation| escalation.body.starts_with("could not stop "))
+            .unwrap_or_else(|| panic!("the card is gone from the log"));
+        assert!(
+            state.dismissed_needs.contains(&card.seq),
+            "the succeeded hand-off left its 'could not stop' card open"
+        );
+    }
+
+    #[test]
+    fn a_terminal_the_host_keeps_running_still_aborts_the_hand_off() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        set_old_terminal(&mux, &env, shprd_mux::AgentState::Working);
+        let kept = FlakyMux::new(mux, Fault::KeepOnClose);
+
+        let err = match handoff(&kept, &env, &request(None)) {
+            Ok(report) => panic!("handed off to {} over a running agent", report.to),
+            Err(err) => format!("{err}"),
+        };
+        assert!(err.contains("still running"), "{err}");
+    }
+
+    #[test]
+    fn a_respawn_replaces_a_working_task_whose_terminal_finished() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        escalate(
+            &env,
+            "T1",
+            "could not stop sh; hand-off aborted",
+            "stop the run",
+        );
+        set_old_terminal(&mux, &env, shprd_mux::AgentState::Done);
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(state.tasks["T1"].status, TaskStatus::Working);
+        let request = SpawnRequest {
+            task: "T1".to_string(),
+            agent: Some("sh".to_string()),
+            effort: None,
+        };
+
+        let report = spawn::spawn(&mux, &env, &request).unwrap_or_else(|err| panic!("{err}"));
+
+        assert_eq!(report.attempt, 2);
+        let state = ctx.state().unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(state.tasks["T1"].status, TaskStatus::Working);
+        assert_eq!(state.tasks["T1"].attempts.len(), 2);
+        let card = state
+            .escalations
+            .iter()
+            .find(|escalation| escalation.body.starts_with("could not stop "))
+            .unwrap_or_else(|| panic!("the card is gone from the log"));
+        assert!(state.dismissed_needs.contains(&card.seq));
+    }
+
+    #[test]
+    fn a_respawn_replaces_a_working_task_whose_terminal_was_removed() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        let record = spawn::tab_path(&env.briefs_dir, &env.run, "T1", 1);
+        let id = std::fs::read_to_string(record).unwrap_or_else(|err| panic!("{err}"));
+        let tab = shprd_mux::TabId::new(id.trim());
+        mux.close_tab(&tab).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(spawn::agent_running(&mux, &tab), Some(false));
+        let request = SpawnRequest {
+            task: "T1".to_string(),
+            agent: Some("sh".to_string()),
+            effort: None,
+        };
+
+        let report = spawn::spawn(&mux, &env, &request).unwrap_or_else(|err| panic!("{err}"));
+
+        assert_eq!(report.attempt, 2);
+    }
+
+    #[test]
+    fn a_respawn_refuses_a_task_when_the_host_cannot_be_asked() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        mux.failing_call("list_agents", None, "the host went away");
+        let flaky = &mux;
+        let record = spawn::tab_path(&env.briefs_dir, &env.run, "T1", 1);
+        let id = std::fs::read_to_string(record).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(
+            spawn::agent_running(flaky, &shprd_mux::TabId::new(id.trim())),
+            None
+        );
+        let request = SpawnRequest {
+            task: "T1".to_string(),
+            agent: Some("sh".to_string()),
+            effort: None,
+        };
+        assert!(spawn::spawn(flaky, &env, &request).is_err());
+    }
+
+    #[test]
+    fn a_respawn_still_refuses_a_task_whose_terminal_runs() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        let request = SpawnRequest {
+            task: "T1".to_string(),
+            agent: Some("sh".to_string()),
+            effort: None,
+        };
+        assert!(spawn::spawn(&mux, &env, &request).is_err());
     }
 
     #[test]

@@ -336,6 +336,10 @@ pub const CHECKS_STUCK_ASK_PREFIX: &str = "checks-stuck-";
 /// The choices a stuck-checks card offers.
 pub const CHECKS_STUCK_OPTIONS: [&str; 3] = ["land anyway", "keep waiting", "drop it"];
 
+/// How many times the engine reruns a pull request's cancelled checks (a job no
+/// runner picked up) at one commit before a person is asked.
+pub const MAX_CHECKS_RERUNS: u32 = 2;
+
 /// How long a pull request's checks may stay unfinished before a person is
 /// asked (45 minutes, in milliseconds).
 pub const CHECKS_WAIT_MS: u64 = 45 * 60 * 1000;

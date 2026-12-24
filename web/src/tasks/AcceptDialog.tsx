@@ -75,7 +75,6 @@ export function AcceptDialog({
   onClose,
 }: AcceptDialogProps) {
   const task = taskById(board.state, taskId);
-  const [policy, setPolicy] = useState<string | null>(null);
   const [changes, setChanges] = useState<TaskChangesDto | null>(null);
   const [changesError, setChangesError] = useState<string | null>(null);
   const [details, setDetails] = useState(false);
@@ -86,26 +85,10 @@ export function AcceptDialog({
   const pending = useRef<{ verb: Verb; extra: { reason?: string } } | null>(null);
   // The verb the service wants the password for, and what the person typed.
   const [askPassword, setAskPassword] = useState(false);
+  // With no login password set at all, Accept offers to set one right here.
+  const [noPassword, setNoPassword] = useState(false);
   const [password, setPassword] = useState("");
   const readAt = useRef(0);
-
-  // The merge policy decides whether an acceptance is a decision at all; a
-  // service that cannot say leaves Accept showing and lets the engine refuse it.
-  useEffect(() => {
-    let live = true;
-    client
-      .settings()
-      .then((settings) => {
-        const row = settings.values.find((entry) => entry.key === "tasks.merge");
-        if (live) {
-          setPolicy(typeof row?.value === "string" ? row.value : null);
-        }
-      })
-      .catch(() => undefined);
-    return () => {
-      live = false;
-    };
-  }, [client]);
 
   // The branch is a git read at the service: asked for when the task or its
   // attempt moves, not on every wake-up.
@@ -204,6 +187,11 @@ export function AcceptDialog({
         if (failure instanceof ApiError && failure.code === "reauth") {
           // The app's own dialog is asking for the password; the verb goes again after.
           pending.current = { verb, extra };
+          const unset = await client
+            .passwordState()
+            .then((state) => state.set === false)
+            .catch(() => false);
+          setNoPassword(unset);
           setAskPassword(true);
           setError(null);
         } else {
@@ -224,6 +212,9 @@ export function AcceptDialog({
     setBusy(again.verb);
     setError(null);
     try {
+      if (noPassword) {
+        await client.setPassword(password);
+      }
       await client.login(password, false);
     } catch (failure) {
       setBusy(null);
@@ -233,13 +224,14 @@ export function AcceptDialog({
     setBusy(null);
     setPassword("");
     setAskPassword(false);
+    setNoPassword(false);
     void send(again.verb, again.extra);
-  }, [busy, client, password, send]);
+  }, [busy, client, noPassword, password, send]);
 
-  const wired = verbs(task, policy, changes);
+  const wired = verbs(task);
   const said = words(task);
   const settled = task !== null && (task.status === "integrated" || task.status === "dropped");
-  const title = !task ? WORDS.title : wired.accept ? WORDS.question(task.id) : task.id;
+  const title = !task ? WORDS.title : WORDS.question(task.id);
   const counts = changeCounts(changes);
   const commits = commitRows(changes);
   const listed = changeRows(changes);
@@ -430,18 +422,21 @@ export function AcceptDialog({
                 void confirmPassword();
               }}
             >
+              {noPassword ? (
+                <p className="dim small">No login password is set yet. Choose one here to accept from the web.</p>
+              ) : null}
               <input
                 className="input"
                 type="password"
-                aria-label="Your password"
-                placeholder="Your password, to go ahead"
-                autoComplete="current-password"
+                aria-label={noPassword ? "New login password" : "Your password"}
+                placeholder={noPassword ? "Choose a login password (12+ characters)" : "Your password, to go ahead"}
+                autoComplete={noPassword ? "new-password" : "current-password"}
                 autoFocus
                 value={password}
                 onChange={(event) => setPassword(event.target.value)}
               />
               <button type="submit" className="primary-button" disabled={busy !== null || password === ""}>
-                Continue
+                {noPassword ? "Set password and continue" : "Continue"}
               </button>
             </form>
           ) : null}
@@ -522,17 +517,6 @@ export function AcceptDialog({
                     onClick={() => void send("task.override")}
                   >
                     {busy === "task.override" ? WORDS.overriding : WORDS.override}
-                  </button>
-                ) : null}
-                {wired.accept ? (
-                  <button
-                    type="button"
-                    className="primary-button"
-                    disabled={busy !== null || wired.acceptBlocked !== null}
-                    title={wired.acceptBlocked ?? undefined}
-                    onClick={() => void send("task.accept")}
-                  >
-                    {busy === "task.accept" ? WORDS.accepting : WORDS.accept}
                   </button>
                 ) : null}
               </>

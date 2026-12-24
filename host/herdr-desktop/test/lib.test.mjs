@@ -809,14 +809,14 @@ test("a panel without a service says why in one plain sentence, never a command"
   assert.doesNotMatch(downNotice("/work/shop"), /shprd serve/);
 });
 
-test("a ready task's needs-you words point at the Tasks pane, never a command or the forge", async () => {
+test("a ready task's needs-you words point at the run's pull request, never a command or the forge", async () => {
   const { desktopWords } = await import("../mods/lib/tokens.js");
   for (const body of [
     "T5 is ready to land and its merge policy asks: approve its pull request on the forge, or run `shprd approve T5`",
     "T1 is ready to land: run `shprd approve T1`",
   ]) {
     const words = desktopWords(body, "T5");
-    assert.match(words, /Accept it in the Tasks pane/);
+    assert.match(words, /Its run's pull request is yours to approve/);
     assert.doesNotMatch(words, /shprd approve|forge/);
   }
   assert.equal(desktopWords("which format?", "T1"), "which format?");
@@ -914,11 +914,26 @@ test("the login password rows ask for what each change needs, and the user key i
     throw new Error("denied");
   });
   assert.equal(await readUserKey(), null, "an unreadable file is no key");
-  assert.ok(needsUserKey("task.accept") && needsUserKey("task.override"));
+  assert.ok(needsUserKey("task.accept") && needsUserKey("task.override") && needsUserKey("run.start"));
   assert.ok(!needsUserKey("task.drop") && !needsUserKey("task.send_back") && !needsUserKey(undefined));
   // The merge mode and a role's permission are the person's own decision too (NS2).
   assert.ok(settingNeedsUserKey("tasks.merge") && settingNeedsUserKey("roles.worker.perm"));
   assert.ok(!settingNeedsUserKey("web.tunnel") && !settingNeedsUserKey("roles.worker.title") && !settingNeedsUserKey(undefined));
+});
+
+test("Accept and Override carry the desktop key, which needs no login password", async () => {
+  const { userKeyFile, desktopKeyFile, acceptHeaders } = await import("../mods/lib/userkey.js");
+  herdr.setHome("/private/tmp/shprd-test-2099-home");
+  assert.equal(desktopKeyFile(), "/private/tmp/shprd-test-2099-home/.config/shprd/desktop.key");
+  herdr.putFile(userKeyFile(), () => {
+    throw new Error("no user key");
+  });
+  herdr.putFile(desktopKeyFile(), "");
+  assert.equal(await acceptHeaders(), null, "no key at all sends nothing");
+  herdr.putFile(desktopKeyFile(), "dk2099\n");
+  assert.deepEqual(await acceptHeaders(), { "x-shprd-desktop-key": "dk2099" }, "no password set: the desktop key alone");
+  herdr.putFile(userKeyFile(), "uk2099\n");
+  assert.deepEqual(await acceptHeaders(), { "x-shprd-user-key": "uk2099", "x-shprd-desktop-key": "dk2099" });
 });
 
 test("putSetting with no user key says where to set the password, not 'enter it again'", async () => {

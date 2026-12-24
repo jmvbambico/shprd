@@ -217,6 +217,24 @@ const WORKER_M14_PRE_SELF_REVIEW: &str =
 const WORKER_M14_PRE_SELF_REVIEW_DIGEST: &str =
     "ba17c97fee7331be4c1b3789bda5fa52aec5f19352fb78808ef6baeafcf560e4";
 
+/// The worker wording that said the person's accept lands a task.
+#[cfg(test)]
+const WORKER_M14_PRE_NO_ACCEPT: &str =
+    include_str!("../../../data/templates/history/worker-m14-pre-no-accept.md");
+
+/// The SHA-256 of [`WORKER_M14_PRE_NO_ACCEPT`].
+const WORKER_M14_PRE_NO_ACCEPT_DIGEST: &str =
+    "dc83bb906d552ce3aff45ef5f7f83c347282a79db3c40370e727c70ceb444479";
+
+/// The worker wording before a worker's question went to the coordinator first.
+#[cfg(test)]
+const WORKER_M14_PRE_COORDINATOR_ASKS: &str =
+    include_str!("../../../data/templates/history/worker-m14-pre-coordinator-asks.md");
+
+/// The SHA-256 of [`WORKER_M14_PRE_COORDINATOR_ASKS`].
+const WORKER_M14_PRE_COORDINATOR_ASKS_DIGEST: &str =
+    "35cae45875c09834667924fd40a2180aaeaec4cfadf0f519686dad53c2274227";
+
 /// The worker's retired defaults.
 #[cfg(test)]
 const WORKER_OLD: &[&str] = &[
@@ -234,6 +252,8 @@ const WORKER_OLD: &[&str] = &[
     WORKER_M14_PRE_NEUTRAL_DIGEST,
     WORKER_M14_PRE_ENGINE_CHECKS_DIGEST,
     WORKER_M14_PRE_SELF_REVIEW_DIGEST,
+    WORKER_M14_PRE_NO_ACCEPT_DIGEST,
+    WORKER_M14_PRE_COORDINATOR_ASKS_DIGEST,
 ];
 
 /// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
@@ -243,6 +263,8 @@ const WORKER_OLD: &[&str] = &[
     WORKER_M14_PRE_NEUTRAL_DIGEST,
     WORKER_M14_PRE_ENGINE_CHECKS_DIGEST,
     WORKER_M14_PRE_SELF_REVIEW_DIGEST,
+    WORKER_M14_PRE_NO_ACCEPT_DIGEST,
+    WORKER_M14_PRE_COORDINATOR_ASKS_DIGEST,
 ];
 
 /// The backup wording M9.5 shipped, retired for the same reason as the worker's:
@@ -503,6 +525,67 @@ const ASSISTANT_M14_PRE_STALL_GUARD: &str =
 const ASSISTANT_M14_PRE_STALL_GUARD_DIGEST: &str =
     "e4fd27e82e42bffde601cde430a3b6d81fcffe876078c41f7da7d88bb5d50eec";
 
+/// The coordinator wording that did not say a refused step is redone with the
+/// coordinator's own verbs or raised as a board card, never handed to the
+/// person as a terminal command.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_NO_COMMANDS: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-no-commands.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_NO_COMMANDS`].
+const ASSISTANT_M14_PRE_NO_COMMANDS_DIGEST: &str =
+    "8d275b5cff8a184a9e4f1782637fcd9b65b1360724de43df73dd38722438cd1b";
+
+/// The coordinator wording that sent each ready task to the person's Accept
+/// and named a Rounds setting.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_NO_ACCEPT: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-no-accept.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_NO_ACCEPT`].
+const ASSISTANT_M14_PRE_NO_ACCEPT_DIGEST: &str =
+    "e09ba05be35f9d80cab699db227376a6e1e8de77f3ce553cd954cfb0b20e6f0f";
+
+/// The coordinator wording that called a reviewed task ready for the person to
+/// Accept.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_READY_ACCEPT: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-ready-accept.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_READY_ACCEPT`].
+const ASSISTANT_M14_PRE_READY_ACCEPT_DIGEST: &str =
+    "3aea7a176f29d0ea30e5a2b615b953a43ecb8d44930f89b16ef8e298567e20f8";
+
+/// The coordinator wording that left a worker's question as a card for the
+/// person, before the coordinator answered it first.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_COORDINATOR_ASKS: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-coordinator-asks.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_COORDINATOR_ASKS`].
+const ASSISTANT_M14_PRE_COORDINATOR_ASKS_DIGEST: &str =
+    "16c1384a14955586a9373322743cabac0ac580b795a3bf0b2887d391a798441f";
+
+/// The coordinator wording that did not map each `needs_person.<code>` refusal
+/// to the board button, nor say how a landing wait reads.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_NEEDS_PERSON: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-needs-person.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_NEEDS_PERSON`].
+const ASSISTANT_M14_PRE_NEEDS_PERSON_DIGEST: &str =
+    "b3cbe795c65e9b991c7efa164c287610926368307d1d6a5b7099b7e86a012507";
+
+/// The coordinator wording that sent `needs_person.approve` to "approve the
+/// run's pull request on the board" without the button's label.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_APPROVE_MERGE: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-approve-merge.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_APPROVE_MERGE`].
+const ASSISTANT_M14_PRE_APPROVE_MERGE_DIGEST: &str =
+    "35c2df7e2a1cc66dcf84dc037d64ead21da8ecae07c96ae1dd0bd51d61d06046";
+
 /// The coordinator's retired defaults.
 #[cfg(test)]
 const ASSISTANT_OLD: &[&str] = &[
@@ -527,6 +610,12 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_AUTO_SYNC_DIGEST,
     ASSISTANT_M14_PRE_ACCEPT_ANYWAY_DIGEST,
     ASSISTANT_M14_PRE_STALL_GUARD_DIGEST,
+    ASSISTANT_M14_PRE_NO_COMMANDS_DIGEST,
+    ASSISTANT_M14_PRE_NO_ACCEPT_DIGEST,
+    ASSISTANT_M14_PRE_COORDINATOR_ASKS_DIGEST,
+    ASSISTANT_M14_PRE_READY_ACCEPT_DIGEST,
+    ASSISTANT_M14_PRE_NEEDS_PERSON_DIGEST,
+    ASSISTANT_M14_PRE_APPROVE_MERGE_DIGEST,
 ];
 
 /// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
@@ -542,6 +631,12 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_AUTO_SYNC_DIGEST,
     ASSISTANT_M14_PRE_ACCEPT_ANYWAY_DIGEST,
     ASSISTANT_M14_PRE_STALL_GUARD_DIGEST,
+    ASSISTANT_M14_PRE_NO_COMMANDS_DIGEST,
+    ASSISTANT_M14_PRE_NO_ACCEPT_DIGEST,
+    ASSISTANT_M14_PRE_COORDINATOR_ASKS_DIGEST,
+    ASSISTANT_M14_PRE_READY_ACCEPT_DIGEST,
+    ASSISTANT_M14_PRE_NEEDS_PERSON_DIGEST,
+    ASSISTANT_M14_PRE_APPROVE_MERGE_DIGEST,
 ];
 
 /// The reviewer wording M9.6 shipped, which did not name the asks the packet

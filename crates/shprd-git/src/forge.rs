@@ -71,11 +71,25 @@ pub struct ChecksDetail {
     /// The checks that have not finished: running, queued, or cancelled with
     /// no other run to decide them. Sorted and de-duplicated.
     pub unfinished: Vec<String>,
+    /// The checks whose only runs were cancelled, with none running or
+    /// finished beside them: a job that never got a runner. A subset of
+    /// `unfinished`; the engine reruns these itself.
+    pub cancelled: Vec<String>,
     /// The forge says the pull request conflicts with its base (`CONFLICTING`,
     /// or a `DIRTY` merge state). A forge runs no pull request workflow for such
     /// a pull request, so it has no checks: the cause is the clash, not the CI.
     /// `UNKNOWN` (not computed yet) is `false`: the wait goes on.
     pub conflicting: bool,
+}
+
+/// What asking the forge to record an approving review came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Approval {
+    /// The forge recorded the approving review.
+    Approved,
+    /// The forge refused because the signed-in account opened the pull request:
+    /// nobody can approve their own pull request, so no review was recorded.
+    OwnPullRequest,
 }
 
 /// The head commits of merged pull requests, by head branch name. A branch can
@@ -140,6 +154,16 @@ pub trait Forge {
     ///
     /// Fails when the forge cannot be asked.
     fn newest(&self, _head: &str) -> Result<Option<PrLook>, ForgeError> {
+        Ok(None)
+    }
+
+    /// The newest merged pull request whose head is `head`, or `None` when
+    /// none merged (or the forge cannot say).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked.
+    fn find_merged(&self, _head: &str) -> Result<Option<Pr>, ForgeError> {
         Ok(None)
     }
 
@@ -221,6 +245,38 @@ pub trait Forge {
     /// Fails when the forge refuses to merge it.
     fn merge(&self, number: u64, head_sha: &str) -> Result<(), ForgeError>;
 
+    /// Squash-merges pull request `number` at `head_sha` overriding the base
+    /// branch's protection, as the signed-in account (an admin merge). Only the
+    /// person's own approve and merge uses it, after a plain merge is refused.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge refuses, or cannot merge as admin.
+    fn merge_admin(&self, number: u64, head_sha: &str) -> Result<(), ForgeError> {
+        let _ = head_sha;
+        Err(ForgeError::Failed {
+            args: vec!["pr".to_string(), "merge".to_string(), number.to_string()],
+            code: None,
+            stderr: String::from("this forge cannot merge as admin"),
+        })
+    }
+
+    /// Posts an approving review on pull request `number` as the signed-in
+    /// account. A pull request that account opened cannot be approved by it:
+    /// that is [`Approval::OwnPullRequest`], not an error, so a caller can go on
+    /// to merge without a review.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge refuses for any other reason, or cannot approve.
+    fn approve(&self, number: u64) -> Result<Approval, ForgeError> {
+        Err(ForgeError::Failed {
+            args: vec!["pr".to_string(), "review".to_string(), number.to_string()],
+            code: None,
+            stderr: String::from("this forge cannot approve a pull request"),
+        })
+    }
+
     /// Whether pull request `number` merges cleanly into its base right now:
     /// `Some(false)` when the forge says it conflicts, `None` when it cannot
     /// say yet (a forge computes this lazily) or does not report it.
@@ -264,6 +320,19 @@ pub trait Forge {
     fn failure_link(&self, number: u64, check: &str) -> Result<Option<String>, ForgeError> {
         let _ = (number, check);
         Ok(None)
+    }
+
+    /// Reruns the runs of pull request `number` whose checks were only ever
+    /// cancelled (a job no runner picked up), and returns the names of the
+    /// checks it asked the forge to rerun. A forge that cannot rerun does
+    /// nothing and returns none.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the forge cannot be asked or refuses the rerun.
+    fn rerun_cancelled(&self, number: u64) -> Result<Vec<String>, ForgeError> {
+        let _ = number;
+        Ok(Vec::new())
     }
 
     /// Closes pull request `number` unmerged, leaving `comment` on it.
@@ -464,6 +533,7 @@ impl GhForge {
                 let detail = ChecksDetail {
                     none_reported: rows.is_empty(),
                     unfinished,
+                    cancelled: Self::rollup_cancelled(rows),
                     conflicting,
                 };
                 (verdict, detail)
@@ -579,6 +649,31 @@ impl GhForge {
         (verdict, names, unfinished)
     }
 
+    /// The names of the checks in a rollup whose every run was cancelled (or
+    /// stale), with no run in flight and none finished: a job no runner picked
+    /// up. Sorted and de-duplicated.
+    fn rollup_cancelled(rows: &[Value]) -> Vec<String> {
+        // Per check: (saw a cancelled run, saw any other run).
+        let mut seen: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+        for row in rows {
+            let text = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
+            if !text("state").is_empty() {
+                continue;
+            }
+            let entry = seen.entry(text("name").to_string()).or_default();
+            let cancelled = text("status") == "COMPLETED" && text("conclusion") == "CANCELLED";
+            if cancelled {
+                entry.0 = true;
+            } else {
+                entry.1 = true;
+            }
+        }
+        seen.into_iter()
+            .filter(|(name, (cancelled, other))| *cancelled && !*other && !name.is_empty())
+            .map(|(name, _)| name)
+            .collect()
+    }
+
     /// `gh pr checks <n>`, read as a verdict plus the names of failed checks.
     ///
     /// `gh` exits nonzero when checks are pending (8) or failing (1), but
@@ -622,9 +717,22 @@ impl GhForge {
         );
         unfinished.sort();
         unfinished.dedup();
+        // Cancelled with nothing else of that name running or finished: a rerun
+        // already in flight (a pending or queued row) is not a runner shortage.
+        let mut cancelled: Vec<String> = Self::rows_in_state(&stdout, &["cancel", "cancelled"])
+            .filter(|name| unfinished.iter().any(|other| other == name))
+            .filter(|name| {
+                !Self::rows_in_state(&stdout, &["pending", "queued", "in_progress", "waiting"])
+                    .any(|other| other == *name)
+            })
+            .map(str::to_string)
+            .collect();
+        cancelled.sort();
+        cancelled.dedup();
         let detail = ChecksDetail {
             none_reported,
             unfinished,
+            cancelled,
             conflicting: false,
         };
         let verdict = match output.status.code() {
@@ -745,6 +853,38 @@ impl GhForge {
         })
     }
 
+    /// The newest pull request in `state` whose head is `head`.
+    fn first_pr(&self, head: &str, state: &str) -> Result<Option<Pr>, ForgeError> {
+        let mut args = vec![
+            "pr".to_string(),
+            "list".to_string(),
+            "--head".to_string(),
+            head.to_string(),
+            "--state".to_string(),
+            state.to_string(),
+        ];
+        if state != "open" {
+            args.extend(["--limit".to_string(), "1".to_string()]);
+        }
+        args.extend(["--json".to_string(), "number,url".to_string()]);
+        let text = self.run(&args)?;
+        let value = self.parse(&text, "pr list")?;
+        let found = match value.as_array().and_then(|rows| rows.first()) {
+            Some(row) => row.clone(),
+            None => return Ok(None),
+        };
+        let number = found.get("number").and_then(Value::as_u64);
+        let number = number.ok_or_else(|| ForgeError::Parse {
+            what: String::from("field number"),
+            detail: found.to_string(),
+        })?;
+        Ok(Some(Pr {
+            number,
+            url: self.text(&found, "url")?,
+            head: head.to_string(),
+        }))
+    }
+
     /// One string field of a JSON object.
     fn text(&self, value: &Value, key: &str) -> Result<String, ForgeError> {
         match value.get(key).and_then(Value::as_str) {
@@ -839,32 +979,11 @@ impl Forge for GhForge {
     }
 
     fn find_open(&self, head: &str) -> Result<Option<Pr>, ForgeError> {
-        let args = vec![
-            "pr".to_string(),
-            "list".to_string(),
-            "--head".to_string(),
-            head.to_string(),
-            "--state".to_string(),
-            "open".to_string(),
-            "--json".to_string(),
-            "number,url".to_string(),
-        ];
-        let text = self.run(&args)?;
-        let value = self.parse(&text, "pr list")?;
-        let found = match value.as_array().and_then(|rows| rows.first()) {
-            Some(row) => row.clone(),
-            None => return Ok(None),
-        };
-        let number = found.get("number").and_then(Value::as_u64);
-        let number = number.ok_or_else(|| ForgeError::Parse {
-            what: String::from("field number"),
-            detail: found.to_string(),
-        })?;
-        Ok(Some(Pr {
-            number,
-            url: self.text(&found, "url")?,
-            head: head.to_string(),
-        }))
+        self.first_pr(head, "open")
+    }
+
+    fn find_merged(&self, head: &str) -> Result<Option<Pr>, ForgeError> {
+        self.first_pr(head, "merged")
     }
 
     fn create(
@@ -934,6 +1053,37 @@ impl Forge for GhForge {
             head_sha.to_string(),
         ];
         self.run(&args).map(|_| ())
+    }
+
+    fn merge_admin(&self, number: u64, head_sha: &str) -> Result<(), ForgeError> {
+        let args = vec![
+            "pr".to_string(),
+            "merge".to_string(),
+            number.to_string(),
+            "--squash".to_string(),
+            "--admin".to_string(),
+            "--match-head-commit".to_string(),
+            head_sha.to_string(),
+        ];
+        self.run(&args).map(|_| ())
+    }
+
+    fn approve(&self, number: u64) -> Result<Approval, ForgeError> {
+        let args = vec![
+            "pr".to_string(),
+            "review".to_string(),
+            number.to_string(),
+            "--approve".to_string(),
+        ];
+        match self.run(&args) {
+            Ok(_) => Ok(Approval::Approved),
+            Err(ForgeError::Failed { stderr, .. })
+                if stderr.to_lowercase().contains("own pull request") =>
+            {
+                Ok(Approval::OwnPullRequest)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn mergeable(&self, number: u64) -> Result<Option<bool>, ForgeError> {
@@ -1009,6 +1159,66 @@ impl Forge for GhForge {
         self.check_link(number, check)
     }
 
+    fn rerun_cancelled(&self, number: u64) -> Result<Vec<String>, ForgeError> {
+        let args = vec![
+            "pr".to_string(),
+            "checks".to_string(),
+            number.to_string(),
+            "--json".to_string(),
+            "name,state,link".to_string(),
+        ];
+        let text = self.run(&args)?;
+        let value: Value = self.parse(&text, "pr checks")?;
+        let rows = value.as_array().cloned().unwrap_or_default();
+        let state = |row: &Value| {
+            row.get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        };
+        let name = |row: &Value| {
+            row.get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        // Only a check with no other run beside the cancelled one: a cancel
+        // that a newer run replaced is the forge's own supersede, not a stall.
+        let mut names: Vec<(String, String)> = Vec::new();
+        for row in &rows {
+            if !state(row).starts_with("cancel") {
+                continue;
+            }
+            let check = name(row);
+            if rows
+                .iter()
+                .any(|other| name(other) == check && !state(other).starts_with("cancel"))
+            {
+                continue;
+            }
+            if let Some(run) = row
+                .get("link")
+                .and_then(Value::as_str)
+                .and_then(Self::run_id_from_link)
+            {
+                names.push((run, check));
+            }
+        }
+        names.sort();
+        names.dedup();
+        let mut reran: Vec<String> = Vec::new();
+        let mut done: BTreeSet<String> = BTreeSet::new();
+        for (run, check) in names {
+            if done.insert(run.clone()) {
+                self.run(&["run".to_string(), "rerun".to_string(), run])?;
+            }
+            reran.push(check);
+        }
+        reran.sort();
+        reran.dedup();
+        Ok(reran)
+    }
+
     fn close(&self, number: u64, comment: &str) -> Result<(), ForgeError> {
         let args = vec![
             "pr".to_string(),
@@ -1057,6 +1267,8 @@ pub struct FakeForge {
 struct FakeState {
     /// The pull requests `find_open` may answer with.
     open: Vec<Pr>,
+    /// The merged pull requests `find_merged` may answer with.
+    merged_prs: Vec<Pr>,
     /// The base branch `open_base` answers with, per head branch.
     bases: BTreeMap<String, String>,
     /// The status `status` answers with, per number.
@@ -1069,6 +1281,8 @@ struct FakeState {
     create_url: Option<String>,
     /// True when `merge` must fail, standing in for a forge that refuses.
     merge_fails: bool,
+    plain_merge_fails: bool,
+    admin_merge_fails: bool,
     /// True when `merge` leaves the pull request unmerged, standing in for a
     /// forge that accepted the call without merging anything.
     merge_silent: bool,
@@ -1089,6 +1303,8 @@ struct FakeState {
     merged: MergedHeads,
     /// True when `merged_heads` must fail, standing in for a forge that is down.
     merged_fails: bool,
+    /// What `approve` answers with: `None` means the forge refuses.
+    approval: Option<Approval>,
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -1096,12 +1312,15 @@ impl Default for FakeState {
     fn default() -> Self {
         Self {
             open: Vec::new(),
+            merged_prs: Vec::new(),
             bases: BTreeMap::new(),
             statuses: BTreeMap::new(),
             calls: Vec::new(),
             next_number: 1,
             create_url: None,
             merge_fails: false,
+            plain_merge_fails: false,
+            admin_merge_fails: false,
             merge_silent: false,
             conflicting: BTreeSet::new(),
             failing: BTreeMap::new(),
@@ -1110,6 +1329,7 @@ impl Default for FakeState {
             invalidated: Vec::new(),
             merged: MergedHeads::new(),
             merged_fails: false,
+            approval: Some(Approval::Approved),
         }
     }
 }
@@ -1122,6 +1342,19 @@ impl FakeForge {
             state: RefCell::new(FakeState::default()),
             journal: None,
         }
+    }
+
+    /// Scripts a plain merge to be refused (as branch protection does) while an
+    /// admin merge still goes through, unless `admin_too` refuses that as well.
+    pub fn refuse_plain_merge(&self, admin_too: bool) {
+        let mut state = self.state.borrow_mut();
+        state.plain_merge_fails = true;
+        state.admin_merge_fails = admin_too;
+    }
+
+    /// Scripts what `approve` answers with; `None` makes the forge refuse.
+    pub fn set_approval(&self, approval: Option<Approval>) {
+        self.state.borrow_mut().approval = approval;
     }
 
     /// A forge scripted by the JSON file at `path`, journalling beside it.
@@ -1150,6 +1383,11 @@ impl FakeForge {
         if let Some(rows) = value.get("open").and_then(Value::as_array) {
             for row in rows {
                 state.open.push(Self::pr_from(row)?);
+            }
+        }
+        if let Some(rows) = value.get("merged_prs").and_then(Value::as_array) {
+            for row in rows {
+                state.merged_prs.push(Self::pr_from(row)?);
             }
         }
         if let Some(rows) = value.get("status").and_then(Value::as_array) {
@@ -1342,6 +1580,18 @@ impl Forge for FakeForge {
         Ok(self.state.borrow().bases.get(head).cloned())
     }
 
+    fn find_merged(&self, head: &str) -> Result<Option<Pr>, ForgeError> {
+        self.record(format!("find_merged {head}"));
+        let found = self
+            .state
+            .borrow()
+            .merged_prs
+            .iter()
+            .find(|pr| pr.head == head)
+            .cloned();
+        Ok(found)
+    }
+
     fn find_open(&self, head: &str) -> Result<Option<Pr>, ForgeError> {
         self.record(format!("find_open {head}"));
         let found = self
@@ -1450,6 +1700,17 @@ impl Forge for FakeForge {
             .unwrap_or_default())
     }
 
+    fn rerun_cancelled(&self, number: u64) -> Result<Vec<String>, ForgeError> {
+        self.record(format!("rerun_cancelled {number}"));
+        Ok(self
+            .state
+            .borrow()
+            .statuses
+            .get(&number)
+            .map(|status| status.checks_detail.cancelled.clone())
+            .unwrap_or_default())
+    }
+
     fn failure_link(&self, number: u64, check: &str) -> Result<Option<String>, ForgeError> {
         self.record(format!("failure_link {number} {check}"));
         // The fake's run link is derived from the pull request and the check.
@@ -1469,10 +1730,33 @@ impl Forge for FakeForge {
         Ok(())
     }
 
+    fn merge_admin(&self, number: u64, head_sha: &str) -> Result<(), ForgeError> {
+        self.record(format!("merge-admin {number} {head_sha}"));
+        if self.state.borrow().admin_merge_fails {
+            return Err(ForgeError::Failed {
+                args: vec!["pr".to_string(), "merge".to_string(), number.to_string()],
+                code: Some(1),
+                stderr: "the forge refused the admin merge".to_string(),
+            });
+        }
+        self.state.borrow_mut().plain_merge_fails = false;
+        self.merge(number, head_sha)
+    }
+
+    fn approve(&self, number: u64) -> Result<Approval, ForgeError> {
+        self.record(format!("approve {number}"));
+        let approval = self.state.borrow().approval;
+        approval.ok_or_else(|| ForgeError::Failed {
+            args: vec!["pr".to_string(), "review".to_string(), number.to_string()],
+            code: Some(1),
+            stderr: "the forge refused the review".to_string(),
+        })
+    }
+
     fn merge(&self, number: u64, head_sha: &str) -> Result<(), ForgeError> {
         self.record(format!("merge {number} {head_sha}"));
         let mut state = self.state.borrow_mut();
-        if state.merge_fails {
+        if state.merge_fails || state.plain_merge_fails {
             return Err(ForgeError::Failed {
                 args: vec![
                     "pr".to_string(),
@@ -1547,6 +1831,7 @@ mod tests {
                   create) echo 'https://example.invalid/pull/8' ;;\n\
                   view) cat \"$dir/view.json\" ;;\n\
                   checks) cat \"$dir/checks.txt\" 2>/dev/null; cat \"$dir/checks_err\" >&2 2>/dev/null; exit \"$(cat \"$dir/checks_exit\")\" ;;\n\
+                  review) if [ -f \"$dir/own\" ]; then echo 'GraphQL: Can not approve your own pull request' >&2; exit 1; fi; if [ -f \"$dir/deny\" ]; then echo 'HTTP 403: Resource not accessible' >&2; exit 1; fi; exit 0 ;;\n\
                   edit|merge) exit 0 ;;\n\
                   *) echo 'unknown verb' >&2; exit 3 ;;\n\
                 esac\n";
@@ -1769,6 +2054,40 @@ mod tests {
         let (verdict, _, unfinished) = GhForge::rollup_full(&[]);
         assert_eq!(verdict, None);
         assert!(unfinished.is_empty());
+    }
+
+    #[test]
+    fn only_a_check_with_nothing_but_cancelled_runs_counts_as_cancelled() {
+        let run = |name: &str, status: &str, conclusion: &str| {
+            serde_json::json!({
+                "workflowName": "ci", "name": name, "status": status,
+                "conclusion": conclusion, "completedAt": "2099-01-01T00:00:00Z",
+            })
+        };
+        let cancelled = GhForge::rollup_cancelled(&[
+            run("lint", "COMPLETED", "CANCELLED"),
+            // Superseded by a passing run: not a stall.
+            run("test", "COMPLETED", "CANCELLED"),
+            run("test", "COMPLETED", "SUCCESS"),
+            // A rerun already in flight.
+            run("build", "COMPLETED", "CANCELLED"),
+            run("build", "QUEUED", ""),
+            // A real failure is not a cancel.
+            run("fmt", "COMPLETED", "FAILURE"),
+        ]);
+        assert_eq!(cancelled, ["lint"]);
+        // STALE is the forge's own supersede, not a runner shortage.
+        assert!(GhForge::rollup_cancelled(&[run("lint", "COMPLETED", "STALE")]).is_empty());
+    }
+
+    #[test]
+    fn checks_text_with_a_rerun_in_flight_is_not_cancelled() {
+        let script = Script::new("1");
+        script.write(
+            "checks.txt",
+            "test\tcancel\t1m\thttps://x/1\ntest\tpending\t0\thttps://x/2\n",
+        );
+        assert!(status_of(&script).checks_detail.cancelled.is_empty());
     }
 
     #[test]
@@ -2031,6 +2350,27 @@ mod tests {
             calls.contains("pr merge 7 --squash --match-head-commit abc1234"),
             "{calls}"
         );
+    }
+
+    #[test]
+    fn approve_posts_a_review_and_reads_an_own_pull_request_as_such() {
+        let script = Script::new("0");
+        let forge = match script.forge() {
+            Ok(forge) => forge,
+            Err(err) => panic!("forge: {err}"),
+        };
+        assert!(matches!(forge.approve(7), Ok(Approval::Approved)));
+        assert!(script.calls().contains("pr review 7 --approve"));
+        script.write("own", "");
+        assert!(
+            matches!(forge.approve(7), Ok(Approval::OwnPullRequest)),
+            "an own pull request is not an error"
+        );
+        if let Err(err) = std::fs::remove_file(script.dir.join("own")) {
+            panic!("rm: {err}");
+        }
+        script.write("deny", "");
+        assert!(forge.approve(7).is_err(), "any other refusal is an error");
     }
 
     #[test]

@@ -6,8 +6,8 @@
  */
 export type TunnelStartRequest = { 
 /**
- * The provider's word (`tailscale`, `cloudflared`, `cloudflared-named`,
- * `ngrok`, `tunnl`).
+ * The provider's word (`local`, `cloudflared`, `ngrok`, `tailscale`,
+ * `tunnl`).
  */
 provider?: string, 
 /**

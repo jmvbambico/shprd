@@ -126,6 +126,33 @@ function Heading({ id, title }: { id: string; title: string }) {
   );
 }
 
+/** The words the Provider list shows for each provider's id. */
+const PROVIDER_LABELS: Record<string, string> = {
+  local: "Default (local)",
+  cloudflared: "Cloudflared",
+  ngrok: "Ngrok",
+  tailscale: "Tailscale",
+  tunnl: "Tunnl",
+};
+
+/** A provider's name as the list shows it. */
+export function providerLabel(id: string): string {
+  return PROVIDER_LABELS[id] ?? id;
+}
+
+/** What the page says about the provider picked, in plain words. */
+export function providerNote(id: string, passwordSet: boolean, needsPassword: boolean): string {
+  if (needsPassword && !passwordSet) {
+    return id === "local"
+      ? "Default (local) opens the web app on this computer’s local network address, so a phone on the same network can use it. It needs a login password first: set one on the desktop, under Login password."
+      : `${providerLabel(id)} needs a login password first: set one on the desktop, under Login password.`;
+  }
+  if (id === "local") {
+    return "Anyone on the same network can reach the login page at this computer’s local address; they still need the login password.";
+  }
+  return "";
+}
+
 /** "cloudflared 2026.12.0": the program name once, the build stamp dropped. */
 export function versionLine(provider: string, version?: string): string {
   const first = (version ?? "").split("\n")[0] ?? "";
@@ -315,7 +342,6 @@ function TunnelBody({
 }) {
   const starting = status.starting || busy === "start";
   const chosen = status.providers.find((entry) => entry.id === provider);
-  const needsPassword = chosen?.public_internet === true && !status.password_set;
   const showLink = status.on && Boolean(status.link);
   const failed = !status.on && !starting && Boolean(status.why);
   const state = stale !== null ? "stale" : status.on ? "on" : starting ? "starting" : failed ? "failed" : "off";
@@ -440,7 +466,7 @@ function TunnelBody({
                 disabled={starting}
                 options={status.providers.map((entry) => ({
                   id: entry.id,
-                  label: entry.public_internet ? `${entry.id} (public internet)` : entry.id,
+                  label: providerLabel(entry.id),
                 }))}
                 onPick={onProvider}
               />
@@ -448,9 +474,9 @@ function TunnelBody({
           </div>
         </div>
       ) : null}
-      {!status.on && needsPassword ? (
-        <p className="snote">
-          A public tunnel needs a login password first: set one on the desktop, under Login password.
+      {!status.on && providerNote(provider, status.password_set, chosen?.needs_password === true) ? (
+        <p className="snote" data-line="provider-note">
+          {providerNote(provider, status.password_set, chosen?.needs_password === true)}
         </p>
       ) : null}
       {refusal !== null ? <Refusal text={refusal} /> : null}

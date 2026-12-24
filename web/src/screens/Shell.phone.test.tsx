@@ -42,6 +42,7 @@ const board = {
   needs: [],
   asks: [],
   finished: false,
+  paused: false,
   spaces: [{ id: "sp-x", name: "x", folder: "/r/a", branch: "integration/m13.7" }],
   live_agents: [],
   role_titles: {},
@@ -238,6 +239,6 @@ describe("the phone: needs-you strip and Review", () => {
     const dialog = await screen.findByRole("dialog", { name: /SHP-2/ });
     expect(dialog.className).toContain("sheet");
     expect((await screen.findByTestId("accept-space")).textContent).toContain("shprd");
-    expect(screen.getByRole("button", { name: "Accept" })).toBeDefined();
+    expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
   });
 });

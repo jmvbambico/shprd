@@ -522,6 +522,7 @@ fn event_label(kind: &EventKind) -> &'static str {
         EventKind::ChecksFailed { .. } => "checks_failed",
         EventKind::AskRaised { .. } => "ask_raised",
         EventKind::AskAnswered { .. } => "ask_answered",
+        EventKind::AskEscalated { .. } => "ask_escalated",
         EventKind::GatePassed { .. } => "gate_passed",
         EventKind::GateFailed { .. } => "gate_failed",
         EventKind::Integrated { .. } => "integrated",
@@ -560,6 +561,8 @@ fn event_label(kind: &EventKind) -> &'static str {
         EventKind::Backup { .. } => "backup",
         EventKind::ProviderGaveUp { .. } => "provider_gave_up",
         EventKind::RunFinished { .. } => "run_finished",
+        EventKind::RunPaused => "run_paused",
+        EventKind::RunResumed => "run_resumed",
         // A newer build's event: its own kind is not a static name here.
         EventKind::Unknown { .. } => "unknown",
     }
@@ -574,6 +577,7 @@ fn event_task(kind: &EventKind) -> Option<&str> {
         | EventKind::TaskStatus { task, .. }
         | EventKind::AskRaised { task, .. }
         | EventKind::AskAnswered { task, .. }
+        | EventKind::AskEscalated { task, .. }
         | EventKind::ScopeWidened { task, .. }
         | EventKind::GatePassed { task, .. }
         | EventKind::GateFailed { task, .. }

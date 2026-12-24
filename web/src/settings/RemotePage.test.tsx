@@ -56,13 +56,29 @@ describe("RemotePage: the tunnel", () => {
     });
     expect(await screen.findByText("Off")).toBeDefined();
     const select = screen.getByRole("button", { name: "Provider" });
-    expect(select.textContent).toContain("tailscale");
+    expect(select.textContent).toContain("Default (local)");
     fireEvent.click(select);
-    expect(screen.getByRole("option", { name: /cloudflared \(public internet\)/ })).toBeDefined();
-    fireEvent.click(screen.getByRole("option", { name: /cloudflared/ }));
+    expect(screen.getAllByRole("option").map((option) => option.textContent?.replace("✓", "").trim())).toEqual([
+      "Default (local)",
+      "Cloudflared",
+      "Ngrok",
+      "Tailscale",
+      "Tunnl",
+    ]);
+    fireEvent.click(screen.getByRole("option", { name: "Cloudflared" }));
     fireEvent.click(screen.getByRole("button", { name: "Start tunnel" }));
     expect(await screen.findByText(/^On · cloudflared/)).toBeDefined();
     expect(calls.find((c) => c.url === "/api/tunnels/start")?.body).toEqual({ provider: "cloudflared" });
+  });
+
+  it("says in plain words that the default needs a login password, and what it opens", async () => {
+    open({
+      "GET /api/tunnels": json(200, tunnelOff({ password_set: false })),
+      "GET /api/sessions": json(200, { sessions: [] }),
+    });
+    await screen.findByText("Off");
+    expect(screen.getByText(/local network address, so a phone on the same network can use it/)).toBeDefined();
+    expect(screen.getByText(/It needs a login password first/)).toBeDefined();
   });
 
   it("shows the server's refusal when a public tunnel has no password", async () => {
@@ -74,8 +90,8 @@ describe("RemotePage: the tunnel", () => {
     });
     await screen.findByText("Off");
     fireEvent.click(screen.getByRole("button", { name: "Provider" }));
-    fireEvent.click(screen.getByRole("option", { name: /cloudflared/ }));
-    expect(screen.getByText(/needs a login password first/)).toBeDefined();
+    fireEvent.click(screen.getByRole("option", { name: "Cloudflared" }));
+    expect(screen.getByText(/Cloudflared needs a login password first/)).toBeDefined();
     fireEvent.click(screen.getByRole("button", { name: "Start tunnel" }));
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain(words);

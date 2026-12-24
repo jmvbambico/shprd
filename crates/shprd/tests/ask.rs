@@ -604,6 +604,19 @@ fn a_raise_waits_for_an_answer_a_card_posts_and_prints_it() {
         Err(err) => panic!("waiting for the raise failed: {err}"),
     }
 
+    // A question goes to the coordinator first; this one is the person's to
+    // decide, so the coordinator passes it on and only then is there a card.
+    let passed = ok_env(
+        repo.path(),
+        &["agent", "answer", "--task", "T1", "--escalate"],
+        &[("SHPRD_ACTOR", "agent:claude")],
+    );
+    assert!(
+        passed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&passed.stderr)
+    );
+
     // The card is the worker's, with the choices the verb was given.
     let raised = events(repo.path())
         .into_iter()
@@ -656,6 +669,200 @@ fn a_raise_waits_for_an_answer_a_card_posts_and_prints_it() {
     let listed: Value = serde_json::from_str(&body).expect("asks are JSON");
     assert_eq!(listed["asks"].as_array().map(Vec::len), Some(0), "{body}");
 
+    service.stop();
+}
+
+/// A worker's question goes to the coordinator, not to the person: no card shows,
+/// the coordinator's `agent answer` reaches the waiting worker and is logged as
+/// the coordinator's own, and the board shows it on the task.
+#[test]
+fn a_question_is_answered_by_the_coordinator_and_no_card_shows() {
+    let (repo, state, home) = repo_with_a_task();
+    let service = Service::start(repo.path(), state.path(), home.path());
+    let record: Value = serde_json::from_str(
+        &fs::read_to_string(record_path(state.path())).expect("the record is there"),
+    )
+    .expect("the record is JSON");
+    let port = record["port"].as_u64().expect("a port");
+    let base = format!("http://127.0.0.1:{port}");
+    let token = read_token(state.path());
+    let wait = hook_timeout_secs().to_string();
+    let child = spawn_env(
+        repo.path(),
+        &[
+            "ask",
+            "raise",
+            "--kind",
+            "question",
+            "--text",
+            "Should add_ints stay two-argument?",
+            "--id",
+            "coord-1",
+            "--timeout-secs",
+            &wait,
+        ],
+        &[("SHPRD_TASK", "T1"), ("SHPRD_ACTOR", "agent:pi")],
+    );
+    wait_until("the raise reaches the ledger", || {
+        raised(repo.path(), "coord-1")
+    });
+
+    // No needs-you card: the board's ask list and the task's own word say so.
+    let (status, body) = get(&format!("{base}/api/asks"), Some(&token)).expect("asks answer");
+    assert_eq!(status, 200);
+    let listed: Value = serde_json::from_str(&body).expect("asks are JSON");
+    assert_eq!(listed["asks"].as_array().map(Vec::len), Some(0), "{body}");
+    let (_, body) = get(&format!("{base}/api/state"), Some(&token)).expect("state answers");
+    let waiting = task_of(&body, "T1");
+    assert_ne!(waiting["derived"]["for_you"], true, "{waiting}");
+    assert_eq!(waiting["coordinator_ask"]["id"], "coord-1");
+    assert!(waiting["coordinator_ask"]["answer"].is_null(), "{waiting}");
+
+    // The coordinator is an agent with no task: it answers with its own verb.
+    let output = ok_env(
+        repo.path(),
+        &["agent", "answer", "--task", "T1", "Keep two arguments"],
+        &[("SHPRD_ACTOR", "agent:claude")],
+    );
+    assert!(
+        output.status.success(),
+        "the answer failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // It reaches the worker, and the log records it as the coordinator's.
+    let printed = wait_for_child(child);
+    assert!(printed.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&printed.stdout).trim(),
+        "Keep two arguments"
+    );
+    let answered = events(repo.path())
+        .into_iter()
+        .find(|event| event["kind"] == "ask_answered")
+        .expect("the ledger holds the answer");
+    assert_eq!(answered["actor"]["type"], "orchestrator");
+    assert_eq!(answered["answer"], "Keep two arguments");
+
+    // The board shows the coordinator's answer on the task, and never a card.
+    let (_, body) = get(&format!("{base}/api/state"), Some(&token)).expect("state answers");
+    let done = task_of(&body, "T1");
+    assert_eq!(done["coordinator_ask"]["answer"], "Keep two arguments");
+    assert_eq!(
+        done["coordinator_ask"]["question"],
+        "Should add_ints stay two-argument?"
+    );
+    let (_, body) = get(&format!("{base}/api/asks"), Some(&token)).expect("asks answer");
+    let listed: Value = serde_json::from_str(&body).expect("asks are JSON");
+    assert_eq!(listed["asks"].as_array().map(Vec::len), Some(0), "{body}");
+    // A worker cannot answer its own question.
+    let refused = ok_env(
+        repo.path(),
+        &["agent", "answer", "--task", "T1", "--ask", "coord-1", "yes"],
+        &[("SHPRD_ACTOR", "agent:pi"), ("SHPRD_TASK", "T1")],
+    );
+    assert!(!refused.status.success());
+    service.stop();
+}
+
+/// A question the coordinator judges to be the person's decision is passed on:
+/// only then does a card appear, and the person's answer reaches the worker.
+#[test]
+fn an_escalated_question_becomes_a_card_and_the_persons_answer_reaches_the_worker() {
+    let (repo, state, home) = repo_with_a_task();
+    let service = Service::start(repo.path(), state.path(), home.path());
+    let record: Value = serde_json::from_str(
+        &fs::read_to_string(record_path(state.path())).expect("the record is there"),
+    )
+    .expect("the record is JSON");
+    let port = record["port"].as_u64().expect("a port");
+    let base = format!("http://127.0.0.1:{port}");
+    let token = read_token(state.path());
+    let wait = hook_timeout_secs().to_string();
+    let child = spawn_env(
+        repo.path(),
+        &[
+            "ask",
+            "raise",
+            "--kind",
+            "question",
+            "--text",
+            "Which payment provider do we use?",
+            "--option",
+            "Provider A",
+            "--option",
+            "Provider B",
+            "--id",
+            "money-1",
+            "--timeout-secs",
+            &wait,
+        ],
+        &[("SHPRD_TASK", "T1"), ("SHPRD_ACTOR", "agent:pi")],
+    );
+    wait_until("the raise reaches the ledger", || {
+        raised(repo.path(), "money-1")
+    });
+    let (_, body) = get(&format!("{base}/api/asks"), Some(&token)).expect("asks answer");
+    let listed: Value = serde_json::from_str(&body).expect("asks are JSON");
+    assert_eq!(
+        listed["asks"].as_array().map(Vec::len),
+        Some(0),
+        "no card yet"
+    );
+
+    let output = ok_env(
+        repo.path(),
+        &["agent", "answer", "--task", "T1", "--escalate"],
+        &[("SHPRD_ACTOR", "agent:claude")],
+    );
+    assert!(
+        output.status.success(),
+        "the escalation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (_, body) = get(&format!("{base}/api/asks"), Some(&token)).expect("asks answer");
+    let listed: Value = serde_json::from_str(&body).expect("asks are JSON");
+    assert_eq!(listed["asks"][0]["id"], "money-1", "{body}");
+    assert_eq!(listed["asks"][0]["options"][1], "Provider B");
+
+    // The coordinator may not take it back: it names the button the person presses.
+    let refused = ok_env(
+        repo.path(),
+        &[
+            "agent",
+            "answer",
+            "--task",
+            "T1",
+            "--ask",
+            "money-1",
+            "Provider A",
+        ],
+        &[("SHPRD_ACTOR", "agent:claude")],
+    );
+    assert!(
+        !refused.status.success(),
+        "an escalated ask is the person's"
+    );
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        said.contains("`Provider A`") && said.contains("presses"),
+        "{said}"
+    );
+
+    let answer = serde_json::json!({"task": "T1", "ask": "money-1", "answer": "Provider A"});
+    let (status, body) = post_answer(&format!("{base}/api/asks/answer"), &token, &answer);
+    assert_eq!(status, 200, "{body}");
+    let printed = wait_for_child(child);
+    assert!(printed.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&printed.stdout).trim(),
+        "Provider A"
+    );
+    let answered = events(repo.path())
+        .into_iter()
+        .find(|event| event["kind"] == "ask_answered")
+        .expect("the ledger holds the answer");
+    assert_eq!(answered["actor"]["type"], "human");
     service.stop();
 }
 

@@ -56,6 +56,7 @@ describe("requests", () => {
         needs: [],
         asks: [],
         finished: false,
+        paused: false,
         spaces: [],
         live_agents: [],
         role_titles: {},
@@ -95,7 +96,7 @@ describe("requests", () => {
     ]);
     const client = new ApiClient({ fetch });
 
-    await client.putSetting({ key: "tasks.merge", value: "auto" });
+    await client.putSetting({ key: "tasks.must_fix", value: "minor" });
 
     expect(calls[0]?.init?.method).toBe("PUT");
     expect(headersOf(calls[0]!)["x-shprd"]).toBe("1");

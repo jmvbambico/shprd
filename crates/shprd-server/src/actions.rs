@@ -166,6 +166,12 @@ pub(crate) fn run(ctx: &Context<'_>, action: Action) -> Result<ActionReply, ApiR
             let kind = EventKind::Available { agent, reason };
             commit(ctx, kind)
         }
+        Action::RunStart { run_id } => start_run(ctx, run_id),
+        Action::RunClose {} => close_run(ctx),
+        Action::RunEnd { tasks } => end_run(ctx, tasks),
+        Action::RunApprovePr { head } => approve_pr(ctx, &head),
+        Action::RunPause {} => commit(ctx, EventKind::RunPaused),
+        Action::RunResume {} => commit(ctx, EventKind::RunResumed),
         Action::RunSync {} => {
             run_a_verb(ctx, "sync")?;
             // The verb wrote its own event from its own process.
@@ -180,6 +186,202 @@ pub(crate) fn run(ctx: &Context<'_>, action: Action) -> Result<ActionReply, ApiR
             })
         }
     }
+}
+
+/// What a run-ending verb answers with: the log's tip after it ran.
+fn ended_reply(ctx: &Context<'_>) -> Result<ActionReply, ApiReject> {
+    let (state, _) = ledger::load(ctx.repo).map_err(read_error)?;
+    ctx.hub.publish(state.last_seq);
+    Ok(ActionReply {
+        ok: true,
+        seq: state.last_seq,
+        task: None,
+        dropped: Vec::new(),
+        skipped: Vec::new(),
+    })
+}
+
+/// Closes the run from the board, as the person's `shprd run close`.
+///
+/// The verb is the binary's own, so the board and the terminal share one check:
+/// a run with unfinished work, or landed work no pull request carries, is
+/// refused with the tasks named, and the click ends nothing.
+fn close_run(ctx: &Context<'_>) -> Result<ActionReply, ApiReject> {
+    let (state, _) = ledger::load(ctx.repo).map_err(read_error)?;
+    if state.run.is_none() {
+        return Err(ApiReject::refused("there is no open run to close"));
+    }
+    run_a_verb(ctx, "run close")?;
+    ended_reply(ctx)
+}
+
+/// Approves and merges the run's integration pull request, as the person.
+///
+/// It is the person's alone: the action is destructive (a session needs a fresh
+/// password) and over the bearer token carries the person's proof, there is no
+/// verb for it, and the forge call runs as the person's own sign-in. What the
+/// forge allows decides the rest, see [`crate::approve`].
+fn approve_pr(ctx: &Context<'_>, head: &str) -> Result<ActionReply, ApiReject> {
+    let (state, _) = ledger::load(ctx.repo).map_err(read_error)?;
+    let pr = snapshot::integration_pr(&state)
+        .ok_or_else(|| ApiReject::refused("the run has no integration pull request to approve"))?;
+    let release = crate::release::settings(ctx.home, ctx.repo);
+    let base = if release.target.is_empty() {
+        pr.base
+    } else {
+        release.target.clone()
+    };
+    let gh_user = ctx
+        .home
+        .and_then(|home| shprd_core::settings::Loaded::read(home, Some(ctx.repo)).ok())
+        .map(|loaded| loaded.resolve(None).tasks().gh_user)
+        .unwrap_or_default();
+    let forge = shprd_git::forge_cache::CachingForge::new(
+        shprd_git::forge::GhForge::new(ctx.repo).with_user(&gh_user),
+        shprd_git::forge_cache::shared_cache(ctx.repo),
+    );
+    crate::approve::approve_and_merge(&forge, &base, &pr.branch, head, &release)
+        .map_err(ApiReject::refused)?;
+    ended_reply(ctx)
+}
+
+/// Ends the run keeping its branches, on the person's confirm on the board.
+///
+/// The confirm names the tasks the run leaves; if the run's unfinished work is
+/// no longer exactly those, nothing is ended and the person sees the new list
+/// first. What runs is the person's `shprd run end --confirmed`, which still
+/// refuses an agent's actor, so an agent cannot end a run by itself.
+fn end_run(ctx: &Context<'_>, confirmed: Vec<String>) -> Result<ActionReply, ApiReject> {
+    let (state, _) = ledger::load(ctx.repo).map_err(read_error)?;
+    if state.run.is_none() {
+        return Err(ApiReject::refused("there is no open run to end"));
+    }
+    let now: std::collections::BTreeSet<String> = shprd_core::rules::abandonable_tasks(&state)
+        .into_iter()
+        .collect();
+    let named: std::collections::BTreeSet<String> = confirmed.into_iter().collect();
+    if now != named {
+        let list = |set: &std::collections::BTreeSet<String>| {
+            set.iter().cloned().collect::<Vec<_>>().join(", ")
+        };
+        return Err(ApiReject::refused(format!(
+            "the run's unfinished work changed since you confirmed ({}; now {}): look again \
+             and confirm the new list",
+            list(&named),
+            list(&now)
+        )));
+    }
+    run_a_verb(ctx, "run end --confirmed")?;
+    ended_reply(ctx)
+}
+
+/// Starts a run from the board: the person's confirm, as a terminal's `shprd run start`.
+///
+/// The integration branch `integration/<run>` is cut from `tasks.release_target`
+/// (the checked-out branch when none is set) and pushed by the binary's own
+/// `run start --from`, which also records `run_started` as the person's: the
+/// run's base and integration are both that new branch, as a run started by
+/// hand is. A refused start leaves nothing behind.
+fn start_run(ctx: &Context<'_>, run_id: Option<String>) -> Result<ActionReply, ApiReject> {
+    let (folded, _) = ledger::load(ctx.repo).map_err(read_error)?;
+    if let Some(run) = &folded.run {
+        return Err(ApiReject::refused(format!(
+            "run {} is already open in this repository; close it before starting another",
+            run.run_id
+        )));
+    }
+    let run_id = run_id
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| format!("r{}", SystemClock.now_ms() / 1000));
+    // The verb is run as one command line, so a name with a space or a leading
+    // dash is refused before it can be read as another argument.
+    let plain = !run_id.starts_with(['-', '.'])
+        && run_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !plain {
+        return Err(ApiReject::bad_request(format!(
+            "{run_id:?} is not a run id: use letters, digits, '-', '_' or '.'"
+        )));
+    }
+    let target = ctx
+        .home
+        .and_then(|home| shprd_core::settings::Loaded::read(home, Some(ctx.repo)).ok())
+        .map(|loaded| loaded.resolve(None).tasks().release.target)
+        .unwrap_or_default();
+    let from = if target.trim().is_empty() {
+        Git::new(ctx.repo)
+            .current_branch()
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                ApiReject::refused(
+                    "no run can start yet: set a release target in Settings, or check out the \
+                     branch the work is based on",
+                )
+            })?
+    } else {
+        let target = target.trim();
+        // The release target comes from Settings and is put in the verb line like
+        // the run id, so it is checked first: git's own ref-name rules.
+        if let Some(why) = release_target_problem(target) {
+            return Err(ApiReject::refused(format!(
+                "the release target {target:?} cannot be used: {why}. Fix it in Settings."
+            )));
+        }
+        target.to_string()
+    };
+    let integration = format!("integration/{run_id}");
+    run_a_verb(
+        ctx,
+        &format!(
+            "run start --run-id {run_id} --base {integration} --integration {integration} --from {from}"
+        ),
+    )?;
+    let (state, _) = ledger::load(ctx.repo).map_err(read_error)?;
+    ctx.hub.publish(state.last_seq);
+    Ok(ActionReply {
+        ok: true,
+        seq: state.last_seq,
+        task: None,
+        dropped: Vec::new(),
+        skipped: Vec::new(),
+    })
+}
+
+/// Why `name` cannot be a release target branch, or `None` when it can.
+///
+/// Checked: a leading `-` or `.` (read as an option, or hidden), any whitespace
+/// or control character, and what `git check-ref-format` rejects in a branch
+/// name: `~ ^ : ? * [ \\`, `..`, `@{`, `//`, a trailing `/`, `.` or `.lock`, a
+/// path part starting with `.`, and the name `@`. The binary checks nothing more
+/// than git does, so a name that passes here and still fails is git's to refuse.
+fn release_target_problem(name: &str) -> Option<&'static str> {
+    if name.starts_with(['-', '.']) {
+        return Some("it must not start with '-' or '.'");
+    }
+    if name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Some("it must not contain spaces or control characters");
+    }
+    if name
+        .chars()
+        .any(|c| matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\'))
+    {
+        return Some("it must not contain any of ~ ^ : ? * [ \\");
+    }
+    if name == "@"
+        || name.contains("..")
+        || name.contains("@{")
+        || name.contains("//")
+        || name.ends_with(['/', '.'])
+        || name
+            .split('/')
+            .any(|part| part.starts_with('.') || part.ends_with(".lock"))
+    {
+        return Some("git does not accept that as a branch name");
+    }
+    None
 }
 
 /// Drops every task in `tasks` with one reason, skipping the ones the rules
@@ -244,17 +446,75 @@ fn drop_many(
     })
 }
 
-/// Starts a run when the log has none, so the first task in a fresh repository
-/// can be added without a CLI step.
-fn ensure_run(ctx: &Context<'_>) -> Result<(), ApiReject> {
+/// Opens a run when the log has none, so the first task or the first chat
+/// message in a fresh space needs no Start run press.
+///
+/// With a host it is the board's own Start run (`start_run`): the same base and
+/// release target. Without one it writes the events [`default_run`] gives. A
+/// repository that cannot hold a run (no commit, no branch) is refused in plain
+/// words, with no command in them.
+pub(crate) fn ensure_run(ctx: &Context<'_>) -> Result<(), ApiReject> {
     let (folded, _) = ledger::load(ctx.repo).map_err(read_error)?;
     if folded.run.is_some() {
         return Ok(());
+    }
+    if ctx.engine.is_some() {
+        if let Some(why) = base_problem(ctx.repo) {
+            return Err(ApiReject::refused(why));
+        }
+        return start_run(ctx, None).map(|_| ());
     }
     for event in default_run(ctx.repo).map_err(ApiReject::refused)? {
         commit(ctx, event)?;
     }
     Ok(())
+}
+
+/// Opens the space's run for the first chat message to its coordinator, when
+/// none is open.
+///
+/// A refusal is also put on the board as a notice, so the person reads why no
+/// run opened where they look next, not only in the chat.
+pub(crate) fn open_run_for_chat(state: &crate::api::AppState) -> Result<(), ApiReject> {
+    let ctx = Context {
+        repo: &state.repo,
+        actor: &state.actor,
+        hub: &state.hub,
+        after_write: state.after_write.as_ref(),
+        engine: state.engine.as_ref(),
+        merge: None,
+        id_prefix: String::new(),
+        home: state.home.as_deref(),
+    };
+    let result = ensure_run(&ctx);
+    if let Err(err) = &result {
+        let kind = EventKind::Escalated {
+            task: None,
+            body: err.body.message.clone(),
+            default_action: "none".to_string(),
+        };
+        if let Ok(event) = ledger::commit(ctx.repo, ctx.actor, kind) {
+            ctx.hub.publish(event.seq);
+        }
+    }
+    result
+}
+
+/// Why a repository cannot hold a run (it has no checked-out branch with a
+/// commit), or `None` when it can or is not a git repository at all.
+fn base_problem(repo: &Path) -> Option<String> {
+    let git = Git::new(repo);
+    if git.run(&["rev-parse", "--git-dir"]).is_err() {
+        return None;
+    }
+    match git.current_branch() {
+        Ok(Some(branch)) if git.rev_parse(&branch).is_ok() => None,
+        _ => Some(
+            "no run can start yet: the repository has no checked-out branch \
+             with a commit to base the work on"
+                .to_string(),
+        ),
+    }
 }
 
 /// The events that start a run with the defaults a person would type: the base
@@ -522,13 +782,13 @@ fn refuse_engine_lands(
     policy: shprd_core::config::MergePolicy,
     overrode: bool,
 ) -> Result<ActionReply, ApiReject> {
-    let word = shprd_core::settings::merge_name(policy);
+    let _ = policy;
     if overrode {
         // The override is recorded; the engine lands the task itself.
         return folded_task(ctx.repo, task, folded.last_seq);
     }
     Err(ApiReject::refused(format!(
-        "nothing waits for an acceptance: tasks.merge is {word:?}, so {task} lands on its own"
+        "nothing waits for an acceptance: {task} lands on its own once its checks pass; the run's pull request is the one thing you approve"
     )))
 }
 
@@ -1215,6 +1475,12 @@ pub(crate) fn commit_new_task(
     let event =
         ledger::commit_task_added(ctx.repo, ctx.actor, task, &ctx.id_prefix, kind, hold, mode)
             .map_err(commit_error)?;
+    // A task that is not held starts on the next pass: ask for it now, the way
+    // the coordinator's own `task add` does, so the board's dialog and the
+    // coordinator start a task the same way.
+    if !hold {
+        crate::tick::request_tick(ctx.repo);
+    }
     published(ctx, &event)
 }
 
@@ -1811,14 +2077,15 @@ mod tests {
                 expires_at_ms: Some(SystemClock.now_ms() + 600_000),
             },
         ] {
-            ledger::commit(
-                repo,
-                &Actor::Agent {
+            // A run start is the person's; the rest is the worker's.
+            let actor = if matches!(kind, EventKind::RunStarted { .. }) {
+                Actor::Human
+            } else {
+                Actor::Agent {
                     id: "claude".into(),
-                },
-                kind,
-            )
-            .unwrap();
+                }
+            };
+            ledger::commit(repo, &actor, kind).unwrap();
         }
         let queue = shprd_core::ask::AskQueue::for_repo(repo);
         queue
