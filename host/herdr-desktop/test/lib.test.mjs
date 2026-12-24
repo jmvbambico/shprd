@@ -921,6 +921,21 @@ test("the login password rows ask for what each change needs, and the user key i
   assert.ok(!settingNeedsUserKey("web.tunnel") && !settingNeedsUserKey("roles.worker.title") && !settingNeedsUserKey(undefined));
 });
 
+test("Accept and Override carry the desktop key, which needs no login password", async () => {
+  const { userKeyFile, desktopKeyFile, acceptHeaders } = await import("../mods/lib/userkey.js");
+  herdr.setHome("/private/tmp/shprd-test-2099-home");
+  assert.equal(desktopKeyFile(), "/private/tmp/shprd-test-2099-home/.config/shprd/desktop.key");
+  herdr.putFile(userKeyFile(), () => {
+    throw new Error("no user key");
+  });
+  herdr.putFile(desktopKeyFile(), "");
+  assert.equal(await acceptHeaders(), null, "no key at all sends nothing");
+  herdr.putFile(desktopKeyFile(), "dk2099\n");
+  assert.deepEqual(await acceptHeaders(), { "x-shprd-desktop-key": "dk2099" }, "no password set: the desktop key alone");
+  herdr.putFile(userKeyFile(), "uk2099\n");
+  assert.deepEqual(await acceptHeaders(), { "x-shprd-user-key": "uk2099", "x-shprd-desktop-key": "dk2099" });
+});
+
 test("putSetting with no user key says where to set the password, not 'enter it again'", async () => {
   const doFetch = oneService({
     "/api/settings": (_url, init) =>

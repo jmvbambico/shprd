@@ -332,7 +332,12 @@ impl Shared {
             // binary and carried in ([`crate::service::Config`]); a service
             // prepared by hand reads nothing of the process's environment.
             remote: Arc::new(gateway),
-            home: paths.home,
+            home: {
+                if let Some(home) = &paths.home {
+                    crate::remote::ensure_desktop_key(home);
+                }
+                paths.home
+            },
             state_dir: state_dir.to_path_buf(),
             data: paths.data,
             engine: None,
@@ -485,6 +490,7 @@ impl App {
     /// A test that drives the settings routes passes its own home, so it can
     /// never read or write the developer's own settings file.
     pub fn with_home(mut self, home: PathBuf) -> Self {
+        crate::remote::ensure_desktop_key(&home);
         self.state.home = Some(home);
         self.router = router(self.state.clone());
         self
@@ -1622,16 +1628,18 @@ async fn action(
     // the login password in the desktop's Settings (`X-Shprd-User-Key`), or the
     // password itself (`X-Shprd-Password`). With no password set both are refused.
     // Sessions already proved it through the fresh rule.
-    if matches!(
-        action,
-        Action::TaskAccept { .. }
-            | Action::TaskOverride { .. }
-            | Action::RunStart { .. }
-            | Action::RunClose { .. }
-            | Action::RunEnd { .. }
-    ) && matches!(door, shprd_remote::Door::Token)
-    {
-        login::require_person(&state, &headers).await?;
+    // Accept and override also take the desktop key, written for the person's own
+    // Herdr window, so a click there needs no web login password.
+    if matches!(door, shprd_remote::Door::Token) {
+        match action {
+            Action::TaskAccept { .. } | Action::TaskOverride { .. } => {
+                login::require_person_or_desktop(&state, &headers).await?;
+            }
+            Action::RunStart { .. } | Action::RunClose { .. } | Action::RunEnd { .. } => {
+                login::require_person(&state, &headers).await?;
+            }
+            _ => {}
+        }
     }
 
     // The context borrows the service, and the work runs on a blocking thread,

@@ -2434,6 +2434,50 @@ async fn the_user_key_lands_a_task_and_without_it_the_token_never_does() {
     assert_eq!(none.status, StatusCode::UNAUTHORIZED);
 }
 
+#[tokio::test]
+async fn the_desktop_key_accepts_and_overrides_with_no_password_but_nothing_else() {
+    let fixture = Fixture::new();
+    // No login password at all: the desktop window still works, the web does not.
+    shprd_remote::PasswordStore::new(fixture._state.path())
+        .clear()
+        .expect("clears");
+    let key = fs::read_to_string(shprd_remote::desktop_key_file(fixture.home.path()))
+        .expect("the service wrote the desktop key")
+        .trim()
+        .to_string();
+    for body in [
+        json!({"kind": "task.accept", "task": "T9"}),
+        json!({"kind": "task.override", "task": "T9", "reason": "r"}),
+    ] {
+        // The bearer token alone, or a made-up desktop key, is still refused.
+        for given in ["", "made up"] {
+            let refused = fixture
+                .act_with(body.clone(), &[("x-shprd-desktop-key", given.to_string())])
+                .await;
+            assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{body} {given:?}");
+            assert_eq!(refused.json()["code"], "reauth");
+        }
+        // The desktop key passes the second factor (the engine then says T9 is unknown).
+        let reply = fixture
+            .act_with(body.clone(), &[("x-shprd-desktop-key", key.clone())])
+            .await;
+        assert_ne!(
+            reply.status,
+            StatusCode::UNAUTHORIZED,
+            "{body}: {:?}",
+            reply.body
+        );
+    }
+    // It stands for Accept and Override only: starting a run still needs the password.
+    let run = fixture
+        .act_with(
+            json!({"kind": "run.start", "run_id": "r1"}),
+            &[("x-shprd-desktop-key", key)],
+        )
+        .await;
+    assert_eq!(run.status, StatusCode::UNAUTHORIZED, "{:?}", run.body);
+}
+
 /// Fails task `T1`'s review at its branch's tip with a round left for nobody:
 /// the spent-rounds card (`review-out-1`) is open, as the engine raises it.
 fn review_spent(fixture: Fixture) -> Fixture {
