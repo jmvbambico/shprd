@@ -648,3 +648,62 @@ fn open_run_integration_reattaches_a_detached_head_the_branch_has_moved_past() {
         Some("integration/m9")
     );
 }
+
+/// The run r1797911138 state: the branch was deleted after a merge but the
+/// clean, detached worktree stayed. Opening makes both again.
+#[test]
+fn open_integration_repairs_a_clean_worktree_whose_branch_is_gone() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let int = open(&repo, &layout);
+    git_in(&int.path, &["switch", "--detach"]);
+    repo.git(&["branch", "-D", "shprd/r1/int"]);
+    let again = open(&repo, &layout);
+    assert!(again.created);
+    assert_eq!(again.path, int.path);
+    assert_eq!(
+        shprd_git::git::Git::new(&again.path).current_branch().ok(),
+        Some(Some(int.branch.clone()))
+    );
+    assert_eq!(head_in(&again.path), repo.head_sha());
+}
+
+/// A worktree with uncommitted work is never removed: it is refused and kept.
+#[test]
+fn open_integration_keeps_a_dirty_worktree_whose_branch_is_gone() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let int = open(&repo, &layout);
+    git_in(&int.path, &["switch", "--detach"]);
+    repo.git(&["branch", "-D", "shprd/r1/int"]);
+    if let Err(err) = std::fs::write(int.path.join("wip.txt"), "wip\n") {
+        panic!("write: {err}");
+    }
+    match open_integration(&repo.path, &layout, "repo", "r1", "main") {
+        Ok(got) => panic!("must be refused, got {got:?}"),
+        Err(IntegrateError::BadState { detail, .. }) => {
+            assert!(detail.contains("uncommitted changes"), "{detail}");
+        }
+        Err(other) => panic!("expected BadState, got {other:?}"),
+    }
+    assert!(int.path.join("wip.txt").exists());
+}
+
+/// Commits no ref holds are not thrown away with the worktree.
+#[test]
+fn open_integration_keeps_unreferenced_commits_whose_branch_is_gone() {
+    let repo = Repo::new();
+    let layout = repo.layout();
+    let int = open(&repo, &layout);
+    git_in(&int.path, &["switch", "--detach"]);
+    commit_in(&int.path, "stray.txt", "x\n", "stray");
+    repo.git(&["branch", "-D", "shprd/r1/int"]);
+    match open_integration(&repo.path, &layout, "repo", "r1", "main") {
+        Ok(got) => panic!("must be refused, got {got:?}"),
+        Err(IntegrateError::BadState { detail, .. }) => {
+            assert!(detail.contains("no branch holds"), "{detail}");
+        }
+        Err(other) => panic!("expected BadState, got {other:?}"),
+    }
+    assert!(int.path.join("stray.txt").exists());
+}
