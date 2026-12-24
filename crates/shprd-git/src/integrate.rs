@@ -182,7 +182,7 @@ fn reattach_detached(
 /// `<root>/<repo_name>/<run>/_int` are created together, so a second call finds
 /// both and reports `created: false`. A half-made integration worktree is dealt
 /// with rather than refused: a path whose branch is missing is removed and made
-/// again when it holds nothing (see [`clear_branchless_worktree`]), and a clean
+/// again when it holds nothing, and a clean
 /// worktree detached at the branch's own tip is re-attached. A worktree holding
 /// uncommitted work, commits no branch holds, or another branch, and a path that
 /// is not a worktree of this repository, is reported and left untouched, because
