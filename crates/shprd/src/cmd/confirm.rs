@@ -95,7 +95,7 @@ impl NeedsPerson {
     /// The board action that does it.
     pub fn button(self) -> &'static str {
         match self {
-            Self::Approve => "Approve on the run's pull request",
+            Self::Approve => "Approve & merge on the run's pull request",
             Self::Drop => "Drop on the task's row",
             Self::Override => "Override on the task's row",
             Self::Readmit => "Readmit on the agent's row",
@@ -212,6 +212,26 @@ mod tests {
                 assert!(!text.contains(banned), "{banned:?} in {text}");
             }
         }
+    }
+
+    /// The approve refusal names the label the desktop and web boards show on
+    /// the run's pull request button.
+    #[test]
+    fn the_approve_refusal_names_the_board_button_label() {
+        let label = "Approve & merge";
+        let text = NeedsPerson::Approve
+            .refusal("approves a pull request")
+            .to_string();
+        assert!(text.contains(&format!("press {label} on")), "{text}");
+        let desktop = include_str!("../../../../host/herdr-desktop/mods/shprd-tasks/main.js");
+        let web = include_str!("../../../../web/src/tasks/TasksScreen.tsx");
+        assert!(
+            desktop.contains(&format!("\"{label}\"")),
+            "desktop label moved"
+        );
+        assert!(web.contains(&format!("\"{label}\"")), "web label moved");
+        let prompt = include_str!("../../../../data/templates/assistant.md");
+        assert!(prompt.contains(&format!("`needs_person.approve`: press {label}")));
     }
 
     /// The coordinator prompt maps every code a refusal can carry to a line.
