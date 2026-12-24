@@ -1243,6 +1243,8 @@ async fn build_snapshot(state: &AppState) -> Result<SnapshotDto, ApiReject> {
     })
     .await?;
     crate::live::decorate(&mut snapshot, &state.repo, rows, host_space, branch);
+    // A coordinator's proposal is the person's on a task in any state.
+    crate::snapshot::apply_proposals(&mut snapshot);
     // Last: the review button's word reads the status the passes above settled.
     crate::snapshot::apply_row_action(&mut snapshot);
     crate::snapshot::apply_needs_you(&mut snapshot);

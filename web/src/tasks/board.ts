@@ -14,7 +14,8 @@
 // - License: MIT — Copyright (c) 2026 Elias Stravik
 
 import { STATUS_TABLE, type StatusGlyph, type StatusTone } from "../gen/statusTable";
-import type { AttemptDto, DerivedStatusDto, IntegrationPrDto, NeedKindDto, NeedsYouDto, ReviewDto, SnapshotDto, TaskDto, TaskModeDto } from "../gen";
+import { PROPOSE_PREFIX, proposalLabel } from "./asks";
+import type { AskDto, AttemptDto, DerivedStatusDto, IntegrationPrDto, NeedKindDto, NeedsYouDto, ReviewDto, SnapshotDto, TaskDto, TaskModeDto } from "../gen";
 
 /** The tone a status is drawn in. */
 export type Tone = StatusTone | "red";
@@ -477,9 +478,22 @@ export function review(task: TaskDto | null | undefined): ReviewDto | null {
 
 /** The one act a row offers. `action` is null for Review, which opens the Accept card. */
 export interface RowAct {
-  id: "review" | "start" | "retry" | "stop" | "drop" | "accept_anyway" | "reopen";
+  id: "review" | "start" | "retry" | "stop" | "drop" | "accept_anyway" | "reopen" | "answer";
   label: string;
   action: "task.start" | "task.retry" | "task.reopen" | "task.stop" | "task.accept" | null;
+  /** For `answer`: the proposal ask it answers, and the choice it sends. */
+  ask?: string;
+  answer?: string;
+}
+
+/**
+ * The open coordinator proposal (`shprd agent propose`) on a task, or null. A proposal is a
+ * decision whatever state its task is in (queued, waiting, stuck), so a row reads it first.
+ */
+export function openProposal(asks: readonly AskDto[] | null | undefined, task: Pick<TaskDto, "id">): AskDto | null {
+  return (
+    (asks ?? []).find((ask) => ask.task === task.id && ask.id.startsWith(PROPOSE_PREFIX) && ask.options.length > 0) ?? null
+  );
 }
 
 /** The word on a review button, on a row and in the thread head alike (the desktop's `rowVerb`). */
@@ -498,9 +512,21 @@ export function rowVerb(task: TaskDto): "Accept" | "Review" | "Reopen" | "Overri
  * The one act a row offers — or nothing. A verb is offered only where the
  * engine's rules would accept it.
  */
-export function rowActions(task: TaskDto | null | undefined): RowAct[] {
+export function rowActions(task: TaskDto | null | undefined, asks?: readonly AskDto[] | null): RowAct[] {
   if (!task || !isLive(task)) {
     return [];
+  }
+  // A coordinator's proposal on the task, in any state: its Confirm and Decline are the
+  // row's acts, so the person decides it where they read it.
+  const proposal = openProposal(asks, task);
+  if (proposal) {
+    return proposal.options.map((option) => ({
+      id: "answer",
+      label: proposalLabel(proposal, option),
+      action: null,
+      ask: proposal.id,
+      answer: option,
+    }));
   }
   const word = task.derived.status;
   const status = task.status;

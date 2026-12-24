@@ -387,6 +387,9 @@ pub(crate) struct LandWaits {
     /// ([`shprd_core::tick::approval_matches`]): what the task card's
     /// `approved` flag says.
     pub approved: std::collections::BTreeSet<String>,
+    /// Tasks whose Accept is already recorded for the commit their review saw: the
+    /// person has nothing left to accept, so no board offers an Accept step again.
+    pub accepted: std::collections::BTreeSet<String>,
     /// What an engine-landed task is waiting for, when it waits on its pull
     /// request's checks: the words its Merging row shows in place of "Landing".
     pub reasons: BTreeMap<String, String>,
@@ -494,6 +497,12 @@ pub(crate) fn land_waits(
         if shprd_core::tick::approval_matches(task, facts.tip(&task.id)) {
             waits.approved.insert(task.id.clone());
         }
+        if state.accepted_at.contains_key(&task.id)
+            && shprd_core::rules::reviewed_head(task)
+                .is_some_and(|head| shprd_core::rules::approved_at(task, head))
+        {
+            waits.accepted.insert(task.id.clone());
+        }
         // A task whose tip is past its review never lands by itself: the planner
         // holds it and raises its card, so it is the person's, never Landing,
         // and the reason is what its Accept would be refused with.
@@ -568,6 +577,19 @@ pub(crate) fn apply_landing(snapshot: &mut SnapshotDto, waits: &LandWaits) {
             task.derived.for_you = true;
             task.awaits_accept = false;
             task.derived.reason = Some(reason);
+            continue;
+        }
+        // A recorded Accept is a person's answer given: whatever else the land step
+        // is doing, the person is never asked to accept it again.
+        if waits.accepted.contains(&task.id)
+            && !waits.engine.contains(&task.id)
+            && !waits.held.contains_key(&task.id)
+        {
+            task.derived.status = DerivedStatusDto::Merging;
+            task.derived.need = None;
+            task.derived.reason = Some(ACCEPTED_WAITING.to_string());
+            task.derived.for_you = false;
+            task.awaits_accept = false;
             continue;
         }
         if waits.engine.contains(&task.id) {
@@ -734,6 +756,50 @@ pub(crate) fn row_action_of(task: &TaskDto) -> RowActionDto {
         RowActionDto::Accept
     } else {
         RowActionDto::Review
+    }
+}
+
+/// What a Ready task says once its Accept is recorded and the land step has not
+/// taken it up yet.
+pub const ACCEPTED_WAITING: &str = "Accepted: waiting to land";
+
+/// Reads each task with an open coordinator proposal (`propose-<verb>-<n>`) as
+/// the person's, whatever state it is in: a queued task, one waiting on another,
+/// a stuck one. The proposal is a decision only the person can make, so the
+/// row reads Needs you · asks and is For you, and its boards draw the card's
+/// Confirm and Decline buttons on it. A landed or dropped task is history.
+///
+/// Run after the passes that rewrite the words (landing, the start queue,
+/// going back), which would otherwise hide it, and before [`apply_row_action`].
+pub(crate) fn apply_proposals(snapshot: &mut SnapshotDto) {
+    let proposals: std::collections::BTreeMap<&str, &AskDto> = snapshot
+        .asks
+        .iter()
+        .filter(|ask| ask.id.starts_with("propose-"))
+        .map(|ask| (ask.task.as_str(), ask))
+        .collect();
+    for task in &mut snapshot.tasks {
+        let Some(ask) = proposals.get(task.id.as_str()) else {
+            continue;
+        };
+        if matches!(
+            task.status,
+            crate::dto::TaskStatusDto::Integrated | crate::dto::TaskStatusDto::Dropped
+        ) {
+            continue;
+        }
+        task.derived.status = DerivedStatusDto::NeedsYou;
+        task.derived.need = Some(crate::dto::NeedKindDto::Asks);
+        task.derived.reason = ask
+            .text
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .or(task.derived.reason.take());
+        task.derived.for_you = true;
+        task.awaits_accept = false;
     }
 }
 
@@ -1813,6 +1879,75 @@ mod tests {
             Some("Going back: waiting for a free slot")
         );
         assert!(!derived.for_you && derived.need.is_none());
+    }
+
+    /// SHP-30's case: a queued task with an open `propose drop` card.
+    fn queued_with_a_drop_proposal() -> RunState {
+        with(vec![EventKind::AskRaised {
+            task: "T1".to_string(),
+            ask: "propose-drop-1".to_string(),
+            ask_kind: shprd_core::ask::AskKind::Question,
+            text: "T1: run `drop`?\nreason: stuck".to_string(),
+            options: vec!["confirm drop".to_string(), "leave it".to_string()],
+            created_at_ms: NOW,
+            expires_at_ms: None,
+        }])
+    }
+
+    #[test]
+    fn a_proposal_on_a_queued_task_is_for_you_even_when_the_start_queue_holds_it() {
+        let state = queued_with_a_drop_proposal();
+        assert_eq!(
+            state.tasks["T1"].status,
+            shprd_core::state::TaskStatus::Queued
+        );
+        let mut snap = snapshot(&state, NOW);
+        // The start queue and the going-back pass read a task Queued, hiding the card.
+        snap.tasks[0].derived.status = DerivedStatusDto::Queued;
+        snap.tasks[0].derived.need = None;
+        snap.tasks[0].derived.for_you = false;
+        crate::snapshot::apply_proposals(&mut snap);
+        let derived = &snap.tasks[0].derived;
+        assert_eq!(derived.status, DerivedStatusDto::NeedsYou);
+        assert!(derived.for_you);
+        assert_eq!(derived.reason.as_deref(), Some("T1: run `drop`?"));
+        crate::snapshot::apply_row_action(&mut snap);
+        crate::snapshot::apply_needs_you(&mut snap);
+        let list = snap.needs_you.expect("a list");
+        assert_eq!(list.count, 1);
+        assert_eq!(list.items[0].task.as_deref(), Some("T1"));
+    }
+
+    #[test]
+    fn a_proposal_on_a_landed_or_dropped_task_changes_nothing() {
+        let mut snap = snapshot(&queued_with_a_drop_proposal(), NOW);
+        snap.tasks[0].status = crate::dto::TaskStatusDto::Dropped;
+        snap.tasks[0].derived.status = DerivedStatusDto::Done;
+        snap.tasks[0].derived.for_you = false;
+        crate::snapshot::apply_proposals(&mut snap);
+        assert_eq!(snap.tasks[0].derived.status, DerivedStatusDto::Done);
+    }
+
+    #[test]
+    fn a_ready_task_whose_accept_is_recorded_is_never_asked_to_accept_again() {
+        let mut snap = snapshot(&run_with_a_task(), NOW);
+        snap.tasks[0].derived.status = DerivedStatusDto::Ready;
+        snap.tasks[0].accept_blocked = None;
+        let mut waits = LandWaits::default();
+        // The land step still reads the person's (a tip it could not match), but
+        // the Accept is on the log.
+        waits.person.insert("T1".to_string());
+        waits.accepted.insert("T1".to_string());
+        crate::snapshot::apply_landing(&mut snap, &waits);
+        let task = &snap.tasks[0];
+        assert_eq!(task.derived.status, DerivedStatusDto::Merging);
+        assert_eq!(
+            task.derived.reason.as_deref(),
+            Some(super::ACCEPTED_WAITING)
+        );
+        assert!(!task.derived.for_you && !task.awaits_accept);
+        crate::snapshot::apply_row_action(&mut snap);
+        assert_eq!(snap.tasks[0].row_action, crate::dto::RowActionDto::Review);
     }
 
     #[test]

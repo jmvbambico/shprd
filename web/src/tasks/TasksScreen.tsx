@@ -16,7 +16,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 
 import { ApiError, type ApiClient } from "../api/client";
-import type { NewTaskDto, TaskDto, TaskModeDto } from "../gen";
+import type { AskDto, NewTaskDto, TaskDto, TaskModeDto } from "../gen";
 import { counts, filterChips, isLive, listView, look, modeLabel, newTask, progressOf, ref, rowActions, secondLine, STATUS } from "./board";
 import { InlinePassword } from "../screens/InlinePassword";
 import { Glyph } from "./Glyph";
@@ -115,6 +115,8 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
   // The verb the service refused for a stale password: sent again once the person
   // has entered it, so the tap they made is not lost.
   const refused = useRef<{ task: TaskDto; action: "task.start" | "task.retry" | "task.reopen" | "task.stop" | "task.accept" } | null>(null);
+  // A proposal's answer the service refused for a stale password, sent again likewise.
+  const refusedAnswer = useRef<{ task: TaskDto; ask: string; answer: string } | null>(null);
   const seen = useRef(reauthed);
   useEffect(() => {
     if (reauthed === seen.current) {
@@ -126,6 +128,11 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
     if (again) {
       void verb(again.task, again.action);
     }
+    const answerAgain = refusedAnswer.current;
+    refusedAnswer.current = null;
+    if (answerAgain) {
+      void answerProposal(answerAgain.task, answerAgain.ask, answerAgain.answer);
+    }
     // `verb` closes over the board only through `reload`; the count is the trigger.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reauthed]);
@@ -136,8 +143,34 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
     if (reauthCancelled !== cancelledSeen.current) {
       cancelledSeen.current = reauthCancelled;
       refused.current = null;
+      refusedAnswer.current = null;
     }
   }, [reauthCancelled]);
+
+  /** Answers a coordinator's proposal from its row: Confirm runs the verb, Decline leaves it. */
+  async function answerProposal(task: TaskDto, ask: string, answer: string) {
+    if (sending.current.has(task.id)) {
+      return;
+    }
+    sending.current.add(task.id);
+    setActionError(null);
+    try {
+      await client.answerAsk({ task: task.id, ask, answer });
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.code === "reauth") {
+        refusedAnswer.current = { task, ask, answer };
+      }
+      setActionError(`${task.id}: ${reason(failure)}`);
+    } finally {
+      sending.current.delete(task.id);
+    }
+    // A refused answer (already answered, expired) leaves a dead card: read the board again either way.
+    try {
+      await board.reload();
+    } catch {
+      // The refusal stays on the screen.
+    }
+  }
 
   async function verb(task: TaskDto, action: "task.start" | "task.retry" | "task.reopen" | "task.stop" | "task.accept") {
     if (sending.current.has(task.id)) {
@@ -333,7 +366,7 @@ export function TasksScreen({ client, board, onOpen, onCoordinator, onReview, on
                   {group.shut ? null : (
                     <ul className="tasks-rows">
                       {group.tasks.map((task) => (
-                        <TaskRow key={task.id} task={task} onOpen={onOpen} onReview={onReview} onDrop={onDrop} onVerb={verb} />
+                        <TaskRow key={task.id} task={task} asks={state?.asks ?? null} onOpen={onOpen} onReview={onReview} onDrop={onDrop} onVerb={verb} onAnswer={answerProposal} />
                       ))}
                       {(group.runWide ?? []).map((need) => (
                         <li key={`run-wide:${need.key}`} className="task-row" data-status="needs_you" data-row="run-wide">
@@ -452,19 +485,23 @@ function Chip({
 /** One task: a two-line row, its glyph at the left, the act at the end. */
 function TaskRow({
   task,
+  asks,
   onOpen,
   onReview,
   onDrop,
   onVerb,
+  onAnswer,
 }: {
   task: TaskDto;
+  asks: readonly AskDto[] | null;
+  onAnswer: (task: TaskDto, ask: string, answer: string) => void;
   onOpen: (id: string) => void;
   onReview: (id: string) => void;
   onDrop?: (id: string) => void;
   onVerb: (task: TaskDto, action: "task.start" | "task.retry" | "task.reopen" | "task.stop" | "task.accept") => void;
 }) {
   const shape = look(task);
-  const acts = rowActions(task);
+  const acts = rowActions(task, asks);
   const mains = acts.filter((a) => a.id !== "drop");
   const drop = acts.find((a) => a.id === "drop");
   return (
@@ -497,13 +534,15 @@ function TaskRow({
       </button>
       {mains.map((act) => (
         <button
-          key={act.id}
+          key={`${act.id}:${act.label}`}
           type="button"
           className="pill"
           data-act={act.id}
           aria-label={`${act.label} ${task.id}`}
           onClick={() => {
-            if (act.action === null) {
+            if (act.id === "answer" && act.ask !== undefined && act.answer !== undefined) {
+              onAnswer(task, act.ask, act.answer);
+            } else if (act.action === null) {
               onReview(task.id);
             } else {
               onVerb(task, act.action);
