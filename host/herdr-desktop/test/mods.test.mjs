@@ -80,6 +80,7 @@ import {
   newTask,
   progressOf,
   actionBody,
+  extraActions,
   rowActions,
   runLabel,
   runShort,
@@ -2163,4 +2164,45 @@ test("a task that spent its review rounds offers no Accept anyway on its row: th
   };
   assert.ok(!rowActions(spent).some((act) => act.id === "accept_anyway" || act.action === "task.accept"));
   assert.ok(!rowActions(spent).some((act) => /accept/i.test(act.label)));
+});
+
+test("a coordinator proposal on a task in any state is Confirm and Decline on its row (SHP-30's card, SHP-37)", () => {
+  const proposal = {
+    id: "propose-drop-1",
+    task: "Q",
+    kind: "question",
+    text: "Q: run `drop`?\nreason: stuck",
+    options: ["confirm drop", "leave it"],
+  };
+  const state = { asks: [proposal] };
+  for (const [status, word] of [
+    ["queued", "to_do"],
+    ["queued", "queued"],
+    ["queued", "scheduled"],
+    ["queued", "needs_you"],
+    ["working", "working"],
+    ["failed", "needs_you"],
+    ["passed", "ready"],
+  ]) {
+    const task = { id: "Q", status, derived: { status: word, for_you: true } };
+    const acts = rowActions(task, state);
+    assert.deepEqual(
+      acts.map((act) => act.label),
+      ["Confirm", "Decline"],
+      `${status}/${word}`,
+    );
+    assert.deepEqual(
+      acts.map((act) => [act.kind, ...[act.ask, act.answer]]),
+      [
+        ["answer", "propose-drop-1", "confirm drop"],
+        ["answer", "propose-drop-1", "leave it"],
+      ],
+    );
+    // Nothing else is offered beside the decision.
+    assert.deepEqual(extraActions({ ...task, status: "reported" }, state), []);
+  }
+  // Another task's proposal, or an ask that is no proposal, leaves the row as it was.
+  const queued = { id: "Q", status: "queued", derived: { status: "to_do" } };
+  assert.deepEqual(rowActions(queued, { asks: [{ ...proposal, task: "Z" }] }).map((act) => act.id), ["start"]);
+  assert.deepEqual(rowActions(queued, { asks: [{ ...proposal, id: "q-1" }] }).map((act) => act.id), ["start"]);
 });

@@ -21,7 +21,7 @@ import {
   isMine,
   rowVerb,
 } from "./board";
-import { attemptWithReport, snapshot, task } from "./fixtures";
+import { attemptWithReport, proposeDrop, snapshot, task } from "./fixtures";
 
 const mixed = snapshot([
   task("T1", "needs_you", { derived: { status: "needs_you", need: "asks", for_you: true } }),
@@ -339,4 +339,24 @@ describe("one isMine and rowVerb, shared with the desktop", () => {
       expect(rowVerb(row.task)).toBe(row.verb);
     });
   }
+});
+
+describe("rowActions with a coordinator proposal", () => {
+  const asks = [proposeDrop("T1")];
+  it.each(["to_do", "queued", "scheduled", "needs_you", "working", "ready"] as const)(
+    "a task reading %s offers Confirm and Decline, answering the card's own choices",
+    (word) => {
+      const acts = rowActions(task("T1", word), asks);
+      expect(acts.map((a) => a.label)).toEqual(["Confirm", "Decline"]);
+      expect(acts.map((a) => [a.ask, a.answer])).toEqual([
+        ["propose-drop-1", "confirm drop"],
+        ["propose-drop-1", "leave it"],
+      ]);
+    },
+  );
+  it("another task, or an ask that is no proposal, changes nothing", () => {
+    expect(rowActions(task("T2", "to_do"), asks).map((a) => a.id)).toEqual(["start"]);
+    const plain = [{ ...proposeDrop("T1"), id: "q-1", options: ["a", "b"] }];
+    expect(rowActions(task("T1", "to_do"), plain).map((a) => a.id)).toEqual(["start"]);
+  });
 });
