@@ -353,6 +353,23 @@ export function reportLine(task: TaskDto | null): string | null {
   return typeof done === "number" ? `${said} · ${done}%` : said;
 }
 
+/**
+ * The worker's question to the coordinator, under the status line: still waiting
+ * on it, or with the coordinator's own answer. Null when the worker asked none
+ * (or the coordinator passed it on: that one is a card).
+ */
+export function coordinatorLine(task: TaskDto | null): string | null {
+  const ask = task?.coordinator_ask;
+  const question = String(ask?.question ?? "").trim().replace(/\s+/g, " ");
+  if (!ask || question === "") {
+    return null;
+  }
+  const answer = String(ask.answer ?? "").trim().replace(/\s+/g, " ");
+  return answer === ""
+    ? `Asked the coordinator: ${question}`
+    : `Coordinator answered: ${answer} (asked: ${question})`;
+}
+
 /** Whether the head offers Review: the same rule as the Ready row's pill. */
 export function canReview(task: TaskDto | null): boolean {
   return rowActions(task).some((act) => act.id === "review");

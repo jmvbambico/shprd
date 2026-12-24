@@ -47,6 +47,17 @@ pub struct RunState {
     /// the derived status read, so an answer recorded here is the one every
     /// view sees.
     pub asks: Arc<BTreeMap<(TaskId, AskId), AskRecord>>,
+    /// The open asks a worker raised that wait on the coordinator, not the
+    /// person: a question or a plan, until the coordinator answers or escalates
+    /// it. A permission always goes to the person, and so does anything in a
+    /// chat task, whose worker talks with the person.
+    ///
+    /// Read it through [`RunState::awaits_coordinator`]; every board's card
+    /// list leaves these asks out.
+    pub coordinator_asks: Arc<std::collections::BTreeSet<(TaskId, AskId)>>,
+    /// The asks the coordinator answered itself, so a board can show its answer
+    /// on the task.
+    pub coordinator_answered: Arc<std::collections::BTreeSet<(TaskId, AskId)>>,
     /// Rule overrides that name no task, so they apply to the whole run.
     ///
     /// Per-task overrides live on [`Task::overrides`]; these have no task to
@@ -352,6 +363,22 @@ impl RunState {
                 });
             }
         }
+    }
+}
+
+impl RunState {
+    /// Whether the open ask waits on the coordinator rather than the person: a
+    /// worker's question or plan the coordinator has neither answered nor
+    /// escalated. No board draws a card for it.
+    pub fn awaits_coordinator(&self, task: &str, ask: &str) -> bool {
+        self.coordinator_asks
+            .contains(&(task.to_string(), ask.to_string()))
+    }
+
+    /// Whether the coordinator answered the ask itself.
+    pub fn answered_by_coordinator(&self, task: &str, ask: &str) -> bool {
+        self.coordinator_answered
+            .contains(&(task.to_string(), ask.to_string()))
     }
 }
 
@@ -1024,9 +1051,35 @@ impl RunState {
                         answer: None,
                     },
                 );
+                // A worker's question or plan goes to the coordinator first. A
+                // permission is the person's, and so is a chat task's whole
+                // conversation; so is everything the engine or coordinator raise.
+                let chat = self
+                    .tasks
+                    .get(task)
+                    .is_some_and(|found| found.mode == crate::event::TaskMode::Chat);
+                if matches!(event.actor, Actor::Agent { .. })
+                    && *ask_kind != AskKind::Permission
+                    && !chat
+                    && !crate::ask::is_engine_card(ask)
+                {
+                    Arc::make_mut(&mut self.coordinator_asks).insert((task.clone(), ask.clone()));
+                }
+            }
+            EventKind::AskEscalated { task, ask } => {
+                let key = (task.clone(), ask.clone());
+                if self.coordinator_asks.contains(&key) {
+                    Arc::make_mut(&mut self.coordinator_asks).remove(&key);
+                }
             }
             EventKind::AskAnswered { task, ask, answer } => {
                 let key = (task.clone(), ask.clone());
+                if self.coordinator_asks.contains(&key) {
+                    Arc::make_mut(&mut self.coordinator_asks).remove(&key);
+                    if matches!(event.actor, Actor::Orchestrator) {
+                        Arc::make_mut(&mut self.coordinator_answered).insert(key.clone());
+                    }
+                }
                 // Only an open ask is written, so only then is the shared map copied.
                 if self.asks.get(&key).is_some_and(|r| r.answer.is_none())
                     && let Some(record) = Arc::make_mut(&mut self.asks).get_mut(&key)
@@ -2466,6 +2519,128 @@ mod tests {
                 expires_at_ms: None,
             },
         )
+    }
+
+    /// A raise of `kind` by `actor`.
+    fn raise_as(seq: u64, id: &str, actor: Actor, kind: crate::ask::AskKind) -> Event {
+        let mut event = raise(seq, id);
+        event.actor = actor;
+        if let EventKind::AskRaised { ask_kind, .. } = &mut event.kind {
+            *ask_kind = kind;
+        }
+        event
+    }
+
+    fn worker() -> Actor {
+        Actor::Agent {
+            id: "claude".to_string(),
+        }
+    }
+
+    fn escalated(seq: u64, id: &str, actor: Actor) -> Event {
+        let mut event = ev(
+            seq,
+            EventKind::AskEscalated {
+                task: "a".to_string(),
+                ask: id.to_string(),
+            },
+        );
+        event.actor = actor;
+        event
+    }
+
+    fn answered(seq: u64, id: &str, actor: Actor) -> Event {
+        let mut event = ev(
+            seq,
+            EventKind::AskAnswered {
+                task: "a".to_string(),
+                ask: id.to_string(),
+                answer: "go on".to_string(),
+            },
+        );
+        event.actor = actor;
+        event
+    }
+
+    /// A worker's question or plan waits on the coordinator; a permission, and
+    /// anything the engine or a person raised, is the person's.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_workers_question_waits_on_the_coordinator_and_a_permission_on_the_person() {
+        use crate::ask::AskKind;
+        let state = fold_extra(vec![
+            raise_as(3, "q", worker(), AskKind::Question),
+            raise_as(4, "p", worker(), AskKind::Plan),
+            raise_as(5, "x", worker(), AskKind::Permission),
+            raise_as(6, "e", Actor::Engine, AskKind::Question),
+        ])
+        .expect("folds");
+        assert!(state.awaits_coordinator("a", "q"));
+        assert!(state.awaits_coordinator("a", "p"));
+        assert!(
+            !state.awaits_coordinator("a", "x"),
+            "a permission is the person's"
+        );
+        assert!(
+            !state.awaits_coordinator("a", "e"),
+            "an engine card is the person's"
+        );
+    }
+
+    /// The coordinator's answer closes the ask and is remembered as its own;
+    /// an escalation hands the ask to the person, whose answer is theirs.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn the_coordinator_answers_or_escalates_a_workers_question() {
+        use crate::ask::AskKind;
+        let state = fold_extra(vec![
+            raise_as(3, "q", worker(), AskKind::Question),
+            answered(4, "q", Actor::Orchestrator),
+            raise_as(5, "r", worker(), AskKind::Question),
+            escalated(6, "r", Actor::Orchestrator),
+            answered(7, "r", Actor::Human),
+        ])
+        .expect("folds");
+        assert_eq!(answer_of(&state, "q").as_deref(), Some("go on"));
+        assert!(state.answered_by_coordinator("a", "q"));
+        assert!(!state.awaits_coordinator("a", "q"));
+        assert!(
+            !state.awaits_coordinator("a", "r"),
+            "escalated to the person"
+        );
+        assert!(
+            !state.answered_by_coordinator("a", "r"),
+            "the person answered it"
+        );
+        assert_eq!(answer_of(&state, "r").as_deref(), Some("go on"));
+    }
+
+    /// Only the coordinator passes a question on, and only while it waits there.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn only_the_coordinator_escalates_and_only_a_waiting_question() {
+        use crate::ask::AskKind;
+        let base = vec![raise_as(3, "q", worker(), AskKind::Question)];
+        let mut by_worker = base.clone();
+        by_worker.push(escalated(4, "q", worker()));
+        assert!(matches!(
+            fold_extra(by_worker),
+            Err(RuleError::ActorNotAllowed { .. })
+        ));
+        let mut twice = base.clone();
+        twice.push(escalated(4, "q", Actor::Orchestrator));
+        twice.push(escalated(5, "q", Actor::Orchestrator));
+        assert!(matches!(
+            fold_extra(twice),
+            Err(RuleError::NotWithCoordinator { .. })
+        ));
+        let mut after_answer = base;
+        after_answer.push(answered(4, "q", Actor::Orchestrator));
+        after_answer.push(escalated(5, "q", Actor::Orchestrator));
+        assert!(matches!(
+            fold_extra(after_answer),
+            Err(RuleError::AskAlreadyAnswered { .. })
+        ));
     }
 
     fn escalate(seq: u64) -> Event {
