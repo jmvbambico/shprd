@@ -136,3 +136,15 @@ export function ask(task_: string, id: string, extra: Partial<AskDto> = {}): Ask
     ...extra,
   };
 }
+
+/** An open coordinator proposal (`shprd agent propose drop`) on `taskId`: SHP-30's card. */
+export function proposeDrop(taskId: string, id = "propose-drop-1"): AskDto {
+  return {
+    id,
+    task: taskId,
+    kind: "question",
+    text: `${taskId}: run \`drop\`?\nreason: stuck`,
+    options: ["confirm drop", "leave it"],
+    created_at_ms: 1,
+  };
+}
