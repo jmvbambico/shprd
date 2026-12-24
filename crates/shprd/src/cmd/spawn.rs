@@ -265,6 +265,19 @@ pub fn spawn(
     spawn_locked(mux, env, req, &_lock)
 }
 
+/// The free-space reader a start uses: the host's `df`. A unit test must not
+/// depend on the machine's real disk, so under test it reads plenty.
+fn host_free_space() -> shprd_server::disk::FreeSpace {
+    #[cfg(test)]
+    {
+        std::sync::Arc::new(|_| Some(1 << 40))
+    }
+    #[cfg(not(test))]
+    {
+        shprd_server::disk::df_free_space()
+    }
+}
+
 /// The disk floor (`tasks.min_free_gb`) for a start: see
 /// [`shprd_server::disk::guard`]. What it freed is printed as one line; a start
 /// that stays under the floor is refused.
@@ -329,7 +342,7 @@ pub(crate) fn spawn_locked(
     // Every start honours the disk floor, not only the tick's: below it shprd
     // frees its own build cache first, and a start still under the floor is
     // refused with the free space and the floor.
-    guard_disk(env, &state, &shprd_server::disk::df_free_space())?;
+    guard_disk(env, &state, &host_free_space())?;
     // The slot and the task are held until the attempt is recorded, though the
     // start lock is let go across the readiness wait (NS30): another start
     // sees this one counted, and a second start of the same task is refused.
@@ -4027,7 +4040,7 @@ pub(crate) fn ensure_coordinator(
         tidy_window_tabs(mux, env, space, None);
         return Ok(CoordinatorStart::Running(found.pane));
     }
-    guard_disk(env, &env.ctx.state()?, &shprd_server::disk::df_free_space())?;
+    guard_disk(env, &env.ctx.state()?, &host_free_space())?;
     end_other_coordinators(mux, &env.ctx.root, space, None);
     // No coordinator is running, so a tab of ours that still holds a finished
     // one is cleared: the new agent takes the tab's place, not a second pane.

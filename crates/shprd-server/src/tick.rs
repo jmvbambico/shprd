@@ -1489,7 +1489,7 @@ impl Worker {
     /// The environment that points a build of `task` in `worktree` at that
     /// task's own build folder (`tasks.build_cache`); empty when nothing is
     /// shared. No two worktrees build into one folder.
-    pub(crate) fn build_cache_env(
+    pub fn build_cache_env(
         &self,
         run: &str,
         worktree: &std::path::Path,
