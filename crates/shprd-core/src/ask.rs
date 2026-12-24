@@ -620,6 +620,17 @@ pub fn is_scope_card(ask: &str) -> bool {
         || ask.starts_with(crate::gate::HAND_IN_REFUSED_ASK_PREFIX)
 }
 
+/// Whether an ask id is one shprd itself raises (an engine card, a scope or
+/// hand-in card, a proposal): never a worker's question, so it is never routed
+/// to the coordinator.
+pub fn is_engine_card(ask: &str) -> bool {
+    is_scope_card(ask)
+        || ask.starts_with("propose-")
+        || crate::gate::ENGINE_ASK_PREFIXES
+            .iter()
+            .any(|prefix| ask.starts_with(prefix))
+}
+
 /// What every close proposal card's id begins with: `shprd agent propose close`
 /// raises `propose-close-<n>`.
 pub const CLOSE_PROPOSAL_ASK_PREFIX: &str = "propose-close-";

@@ -504,6 +504,15 @@ pub enum RuleError {
         /// The ask.
         ask: crate::ask::AskId,
     },
+    /// The ask is not waiting on the coordinator, so there is nothing to
+    /// escalate: it is the person's already, or it was answered.
+    #[error("ask {ask:?} of task {task:?} is not waiting on the coordinator")]
+    NotWithCoordinator {
+        /// The task.
+        task: TaskId,
+        /// The ask.
+        ask: crate::ask::AskId,
+    },
     /// The ask timed out before anyone answered it.
     #[error("ask {ask:?} of task {task:?} expired at {expires_at_ms}")]
     AskExpired {
@@ -1050,6 +1059,7 @@ fn check_with(
         EventKind::AskAnswered {
             task, ask, answer, ..
         } => check_ask_answered(state, actor, task, ask, answer, now_ms, provenance),
+        EventKind::AskEscalated { task, ask } => check_ask_escalated(state, actor, task, ask),
         EventKind::TaskDropped { task, reason } => {
             check_task_dropped(state, actor, task, reason, provenance)
         }
@@ -2039,6 +2049,43 @@ fn check_ask_raised(
         .contains_key(&(task.to_string(), ask.to_string()))
     {
         return Err(RuleError::AskAlreadyRaised {
+            task: task.to_string(),
+            ask: ask.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Rules for passing a worker's question to the person: only the coordinator
+/// (or the person) does it, the ask is the coordinator's to answer and still
+/// open.
+fn check_ask_escalated(
+    state: &RunState,
+    actor: &Actor,
+    task: &str,
+    ask: &str,
+) -> Result<(), RuleError> {
+    if !matches!(actor, Actor::Orchestrator | Actor::Human) {
+        return Err(RuleError::ActorNotAllowed {
+            actor: actor.clone(),
+            kind: "an escalation of a worker's question",
+        });
+    }
+    task_in(state, task)?;
+    let Some(record) = state.asks.get(&(task.to_string(), ask.to_string())) else {
+        return Err(RuleError::UnknownAsk {
+            task: task.to_string(),
+            ask: ask.to_string(),
+        });
+    };
+    if record.answer.is_some() {
+        return Err(RuleError::AskAlreadyAnswered {
+            task: task.to_string(),
+            ask: ask.to_string(),
+        });
+    }
+    if !state.awaits_coordinator(task, ask) {
+        return Err(RuleError::NotWithCoordinator {
             task: task.to_string(),
             ask: ask.to_string(),
         });

@@ -389,3 +389,27 @@ fn a_full_disk_in_a_command_output_is_told_apart_and_waiting_for_space_polls() {
         &|_| {},
     ));
 }
+
+/// The environment the engine gives the up-to-date check's commands (and the
+/// integration gate) turns incremental builds off, as a worker's own is.
+#[test]
+fn the_up_to_date_checks_environment_turns_cargo_incremental_off() {
+    let fixture = Fixture::new();
+    let dir = fixture.home.join(".config").join("shprd");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(
+        dir.join("settings.toml"),
+        "[tasks]\nbuild_cache = \"CARGO_TARGET_DIR\"\n",
+    )
+    .expect("write");
+    let worker = fixture.worker(fixture.plain());
+    let pairs = worker.build_cache_env("r1", &fixture.repo, "A");
+    assert!(
+        pairs.contains(&("CARGO_INCREMENTAL".to_string(), Some("0".to_string()))),
+        "{pairs:?}"
+    );
+    assert!(
+        pairs.iter().any(|(name, _)| name == "CARGO_TARGET_DIR"),
+        "{pairs:?}"
+    );
+}

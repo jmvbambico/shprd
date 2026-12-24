@@ -529,6 +529,21 @@ export function reportLine(task) {
 }
 
 /**
+ * The worker's question to the coordinator, under the status line: still waiting
+ * on it, or with the coordinator's own answer. Null when the worker asked none
+ * (or the coordinator passed it on: that one is a card).
+ */
+export function coordinatorLine(task) {
+  const ask = task?.coordinator_ask;
+  const question = String(ask?.question ?? "").trim().replace(/\s+/g, " ");
+  if (!ask || question === "") return null;
+  const answer = String(ask.answer ?? "").trim().replace(/\s+/g, " ");
+  return answer === ""
+    ? `Asked the coordinator: ${question}`
+    : `Coordinator answered: ${answer} (asked: ${question})`;
+}
+
+/**
  * Whether the task head offers Review: the same rule as the Ready row's pill
  * (`rowActions`), so the two never disagree.
  */
