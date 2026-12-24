@@ -404,6 +404,29 @@ pub fn make_copy(repo: &Path, packet: &Path, head: &str) -> Result<PathBuf, CliE
     Ok(copy)
 }
 
+/// Starts the review copy's build from the task's own build folder, so the
+/// reviewer's `cargo build` reuses the dependencies and rebuilds only the
+/// task's crates (see [`shprd_git::build_cache::seed_review_copy`]). The output
+/// lives in the copy, so [`discard_copy`] removes it with the copy. Nothing
+/// to seed from, or no clone support, leaves the build empty.
+fn seed_copy_build(env: &ReviewEnv<'_>, task: &Task, copy: &Path) {
+    let setting = env.spawn.settings.resolve(None).tasks().build_cache;
+    let cargo = shprd_git::build_cache::variables(&setting, copy)
+        .iter()
+        .any(|var| var == "CARGO_TARGET_DIR");
+    if !cargo {
+        return;
+    }
+    let source = shprd_git::build_cache::task_build_dir(
+        &env.spawn.layout,
+        &env.spawn.repo_name,
+        &env.spawn.run,
+        &task.id,
+        "cargo_target_dir",
+    );
+    shprd_git::build_cache::seed_review_copy(&source, copy);
+}
+
 /// Throws the disposable copy of a packet away, and everything the reviewer did
 /// in it. Nothing to throw away is fine.
 pub fn discard_copy(repo: &Path, packet: &Path) {
@@ -2240,7 +2263,10 @@ pub fn review(
     // The reviewer gets a disposable copy of the code to build and run. A copy
     // that cannot be made is a warning, not a refusal: the diff is still there.
     let copy = match make_copy(&env.spawn.ctx.root, &dir, &head) {
-        Ok(_) => true,
+        Ok(path) => {
+            seed_copy_build(env, task, &path);
+            true
+        }
         Err(err) => {
             eprintln!("warning: no review copy: {err}");
             false
