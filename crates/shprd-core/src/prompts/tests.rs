@@ -1578,6 +1578,20 @@ fn the_coordinator_prompt_maps_each_needs_person_code_to_a_button() {
             .text
             .contains("waiting for GitHub checks, it lands by itself")
     );
+    assert_eq!(
+        digest(ASSISTANT_M14_PRE_APPROVE_MERGE.as_bytes()),
+        ASSISTANT_M14_PRE_APPROVE_MERGE_DIGEST
+    );
+    assert!(
+        shipped
+            .old
+            .contains(&ASSISTANT_M14_PRE_APPROVE_MERGE_DIGEST)
+    );
+    assert!(
+        shipped
+            .text
+            .contains("press Approve & merge on the run's pull request row")
+    );
     let temp = dir();
     std::fs::create_dir_all(temp.path()).expect("dir");
     std::fs::write(
