@@ -2995,20 +2995,21 @@ fn restart_failed(
     }
 }
 
-/// The step for a review whose reviewer hit a spent account or limit: the
-/// same reviewer once (one attempt, no wait), then the next program, with the
-/// spent program among those skipped.
+/// The step for a review whose reviewer hit a spent account or limit: always
+/// the next program, never the same one again, with the spent program among
+/// those skipped (and any this review's earlier recovery already tried).
 fn quota_recovery(
     reviews: &[shprd_core::state::ReviewRequest],
     program: &str,
 ) -> shprd_core::review::Recovery {
-    let mut step = shprd_core::review::next_recovery(reviews);
-    if let shprd_core::review::Recovery::Failover { tried } = &mut step
-        && !tried.iter().any(|name| name == program)
-    {
+    let mut tried = match shprd_core::review::next_recovery(reviews) {
+        shprd_core::review::Recovery::Failover { tried } => tried,
+        shprd_core::review::Recovery::Retry => Vec::new(),
+    };
+    if !tried.iter().any(|name| name == program) {
         tried.push(program.to_owned());
     }
-    step
+    shprd_core::review::Recovery::Failover { tried }
 }
 
 /// Closes the reviewer tab of `task` attempt `attempt` and drops its record.
@@ -3193,9 +3194,9 @@ fn switch_exhausted_in(
             }
             continue;
         };
-        // A spent account or limit is a failed run like any other: the same
-        // reviewer once more, then the next program. Only the failover marks
-        // the account dry, so the retry reaches the same reviewer.
+        // A spent account or limit moves the review to the next program at
+        // once: a retry on the same one would hit the same limit. The program
+        // is marked dry so no later choice lands on it before it resets.
         let program_name = reviewer.split('/').next().unwrap_or(&reviewer).to_owned();
         let step = quota_recovery(
             state
@@ -5992,9 +5993,10 @@ project_dirs = []
         assert!(choose_reviewer(&role, "claude", None, &programs, false).is_err());
     }
 
-    /// A spent account or limit retries the same reviewer once, then fails over.
+    /// A spent account or limit never retries the same reviewer: it fails over
+    /// to the next program at once, skipping every program already tried.
     #[test]
-    fn a_spent_reviewer_is_retried_once_before_it_fails_over() {
+    fn a_spent_reviewer_fails_over_at_once() {
         use shprd_core::review::Recovery;
         let request = |note: Option<&str>| shprd_core::state::ReviewRequest {
             reviewer: "codex".to_owned(),
@@ -6005,16 +6007,26 @@ project_dirs = []
             at_ms: 0,
         };
         let mut reviews = vec![request(None)];
-        assert_eq!(quota_recovery(&reviews, "codex"), Recovery::Retry);
-        reviews.push(request(Some(
-            "review retried on codex because codex is out of quota",
-        )));
         assert_eq!(
             quota_recovery(&reviews, "codex"),
             Recovery::Failover {
                 tried: vec!["codex".to_owned()]
             }
         );
+        // The next program is spent too: both are skipped, never codex again.
+        reviews.push(request(Some(
+            "review moved to GLM (pi) because codex is out of quota",
+        )));
+        reviews.push(shprd_core::state::ReviewRequest {
+            reviewer: "pi".to_owned(),
+            ..request(Some(
+                "review moved to GLM (pi) because codex is out of quota",
+            ))
+        });
+        let Recovery::Failover { tried } = quota_recovery(&reviews, "pi") else {
+            panic!("a spent reviewer never retries");
+        };
+        assert!(tried.contains(&"codex".to_owned()) && tried.contains(&"pi".to_owned()));
     }
 
     /// A review that failed to run is retried on the same reviewer once, then
@@ -6259,6 +6271,33 @@ project_dirs = []
         .unwrap_or_default();
         assert!(
             err.contains(NO_REVIEWER_LEFT) && err.contains("codex is out of quota until Dec 18"),
+            "{err}"
+        );
+    }
+
+    /// Every entry of `roles.reviewer.agents` out of quota: no program is
+    /// started, and the one refusal names each limit and when it resets.
+    #[test]
+    fn every_reviewer_out_of_quota_names_each_limit_and_its_reset() {
+        let mut role = settings_reviewer(
+            "[roles.reviewer]\nagents = [\"codex|gpt-6-luna||\", \"pi|Command Code/z-ai/glm-5.3-flash||\"]\n",
+        );
+        let reset = shprd_agents::exhausted::reset_at_ms(CODEX_PANE).expect("a reset time");
+        role.dry = ["codex", "pi"]
+            .map(|agent| DryProgram {
+                agent: agent.into(),
+                reason: "out of quota: usage limit".into(),
+                until_ms: Some(reset),
+            })
+            .to_vec();
+        let err = choose_reviewer(&role, "claude", Some("sonnet"), &family_programs(), false)
+            .err()
+            .map(|err| err.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains(NO_REVIEWER_LEFT)
+                && err.contains("codex is out of quota until Dec 18")
+                && err.contains("pi is out of quota until Dec 18"),
             "{err}"
         );
     }
