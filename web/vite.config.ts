@@ -17,6 +17,8 @@ export default defineConfig({
     emptyOutDir: true,
   },
   server: {
+    // The program logos are the repo's shared `data/program-icons/`, outside `web/`.
+    fs: { allow: [".."] },
     proxy: {
       "/api": "http://127.0.0.1:7787",
     },

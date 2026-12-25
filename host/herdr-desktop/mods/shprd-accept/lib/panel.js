@@ -907,13 +907,17 @@ export const ICONS = "mods/shprd-tabs/icons";
 export const iconFile = (name) => `${ICONS}/${name}.svg`;
 
 /**
- * Harness icons shprd ships because Herdr's own list of agents (`knownAgents()`)
- * has none for them, by harness id. Herdr's icons are never copied or changed; an
+ * Harness icons shprd ships (from the shared `data/program-icons/`) for when Herdr's
+ * own list of agents (`knownAgents()`) has none for them, by harness id. Herdr's icons are never copied or changed; an
  * icon Herdr does give always wins.
  */
 export const OWN_HARNESS_ICONS = {
-  antigravity: { icon: iconFile("antigravity"), tint: true },
-  kilo: { icon: iconFile("kilo"), tint: true },
+  antigravity: { icon: `${ICONS}/program/antigravity.svg`, tint: true },
+  claude: { icon: `${ICONS}/program/claude.svg`, tint: false },
+  codex: { icon: `${ICONS}/program/codex.svg`, tint: false },
+  kilo: { icon: `${ICONS}/program/kilo.svg`, tint: true },
+  opencode: { icon: `${ICONS}/program/opencode.svg`, tint: true },
+  pi: { icon: `${ICONS}/program/pi.svg`, tint: true },
 };
 
 /**

@@ -1,15 +1,15 @@
 // The program's icon beside a tab or an agent row, as on the desktop's tab
 // pills: one small picture per program, a neutral dot for one this app has none
-// for. The files are in `assets/` (kilo's is the desktop's own, MIT; the others
-// are shprd's plain marks); they draw in the current colour.
+// for. The files are the repo's shared `data/program-icons/`, the same logos the
+// desktop draws (see its README); `pi` and `opencode` draw in the current colour.
 
 import type { ReactNode } from "react";
-import antigravity from "./assets/antigravity.svg?raw";
-import claude from "./assets/claude.svg?raw";
-import codex from "./assets/codex.svg?raw";
-import kilo from "./assets/kilo.svg?raw";
-import opencode from "./assets/opencode.svg?raw";
-import pi from "./assets/pi.svg?raw";
+import antigravity from "../../data/program-icons/antigravity.svg?raw";
+import claude from "../../data/program-icons/claude.svg?raw";
+import codex from "../../data/program-icons/codex.svg?raw";
+import kilo from "../../data/program-icons/kilo.svg?raw";
+import opencode from "../../data/program-icons/opencode.svg?raw";
+import pi from "../../data/program-icons/pi.svg?raw";
 
 const FILES: Record<string, string> = { antigravity, claude, codex, kilo, opencode, pi };
 
