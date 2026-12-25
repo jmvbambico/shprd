@@ -30,7 +30,6 @@ import type {
   LiveAgentsDto,
   LoginReply,
   LoginRequest,
-  GraphDto,
   NewTaskDto,
   PromptDto,
   PromptListDto,
@@ -406,22 +405,6 @@ export class ApiClient {
   /** `GET /api/asks`: every ask still waiting for the person. */
   asks(): Promise<AskListDto> {
     return this.#get<AskListDto>("/api/asks");
-  }
-
-  /** `GET /api/graph`: where dagr is and the command that draws the run. */
-  graph(): Promise<GraphDto> {
-    return this.#get<GraphDto>("/api/graph");
-  }
-
-  /**
-   * `GET /api/graph/run`: the run document dagr draws, verbatim.
-   *
-   * It is the same `<repo>/.dagr/run.json` the Herdr window's graph block hands
-   * to `dagr view`, not one of the service's DTOs, so the answer is read with
-   * `parseRunDocument` (`./rundoc`) rather than trusted to be one shape.
-   */
-  graphRun(): Promise<unknown> {
-    return this.#get<unknown>("/api/graph/run");
   }
 
   /** `GET /api/settings`: every setting, its value and where it came from. */
