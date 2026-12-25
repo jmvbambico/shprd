@@ -1162,6 +1162,12 @@ export const WORKFLOW = [
     kind: "switch",
   },
   {
+    key: "tasks.clear_history",
+    title: "Delete agent history of finished tasks",
+    about: "Once a task has landed or been dropped, shprd deletes the conversation history Claude, pi, Codex and the other agent programs kept for that task's worktree and review folders; your own projects are never touched.",
+    kind: "switch",
+  },
+  {
     key: "tasks.min_free_gb",
     title: "Keep free on disk",
     about: "No new worker starts while the disk has less free space than this; Off never holds.",

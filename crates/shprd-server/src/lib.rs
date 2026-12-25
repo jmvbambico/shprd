@@ -73,6 +73,7 @@ pub mod engine;
 pub mod error;
 pub mod flow;
 pub mod graph;
+pub mod history;
 pub mod layout_update;
 pub mod pass;
 pub mod release;

@@ -543,6 +543,8 @@ pub enum TaskKey {
     AutoClean,
     /// Whether a task's build output (a `target/` folder cargo tagged) is deleted from its worktree once its review passes.
     FreeBuild,
+    /// Whether the session history the agent programs kept for a landed or dropped task's folders is deleted with them.
+    ClearHistory,
     /// Free gigabytes the worktree root's disk must keep before a worker starts; `0` never holds.
     MinFreeGb,
     /// Minutes one landing check (a command run after bringing a task up to date) may run before it is stopped; `0` never stops it.
@@ -567,7 +569,7 @@ pub const DEFAULT_MIN_FREE_GB: u32 = 15;
 pub const DEFAULT_CHECK_TIMEOUT_MINS: u32 = 60;
 
 /// Every `tasks.*` key, in the order a settings UI lists them.
-pub const TASK_KEYS: [TaskKey; 26] = [
+pub const TASK_KEYS: [TaskKey; 27] = [
     TaskKey::ReviewRounds,
     TaskKey::MustFix,
     TaskKey::Proof,
@@ -589,6 +591,7 @@ pub const TASK_KEYS: [TaskKey; 26] = [
     TaskKey::ReleaseChecks,
     TaskKey::AutoClean,
     TaskKey::FreeBuild,
+    TaskKey::ClearHistory,
     TaskKey::MinFreeGb,
     TaskKey::CheckTimeoutMins,
     TaskKey::GhUser,
@@ -621,6 +624,7 @@ impl TaskKey {
             Self::ReleaseChecks => "release_checks",
             Self::AutoClean => "auto_clean",
             Self::FreeBuild => "free_build",
+            Self::ClearHistory => "clear_history",
             Self::MinFreeGb => "min_free_gb",
             Self::CheckTimeoutMins => "check_timeout_mins",
             Self::GhUser => "gh_user",
@@ -813,9 +817,11 @@ impl Key {
                 _ => Kind::Text,
             },
             Self::Task(key) => match key {
-                TaskKey::Proof | TaskKey::Worktrees | TaskKey::AutoClean | TaskKey::FreeBuild => {
-                    Kind::Switch
-                }
+                TaskKey::Proof
+                | TaskKey::Worktrees
+                | TaskKey::AutoClean
+                | TaskKey::FreeBuild
+                | TaskKey::ClearHistory => Kind::Switch,
                 TaskKey::ReleaseChecks => Kind::List,
                 TaskKey::MustFix | TaskKey::ReleaseSync => match key.words() {
                     Some(words) => Kind::OneOf(words),
@@ -1712,6 +1718,7 @@ pub fn builtin() -> Layer {
     layer.set(Key::Task(TaskKey::Worktrees), Value::Switch(true));
     layer.set(Key::Task(TaskKey::AutoClean), Value::Switch(true));
     layer.set(Key::Task(TaskKey::FreeBuild), Value::Switch(true));
+    layer.set(Key::Task(TaskKey::ClearHistory), Value::Switch(true));
     layer.set(
         Key::Task(TaskKey::MinFreeGb),
         Value::Number(i64::from(DEFAULT_MIN_FREE_GB)),
@@ -2265,6 +2272,8 @@ pub struct Tasks {
     pub auto_clean: bool,
     /// Whether a task's build output is deleted from its worktree once its review passes.
     pub free_build: bool,
+    /// Whether the agent programs' session history of a landed or dropped task's folders is deleted.
+    pub clear_history: bool,
     /// Free gigabytes the worktree root's disk must keep before a worker starts; `0` never holds.
     pub min_free_gb: u32,
     /// Minutes one landing check may run before it is stopped; `0` never stops it.
@@ -2509,6 +2518,7 @@ impl Resolved {
             worktrees: self.on(TaskKey::Worktrees, true),
             auto_clean: self.on(TaskKey::AutoClean, true),
             free_build: self.on(TaskKey::FreeBuild, true),
+            clear_history: self.on(TaskKey::ClearHistory, true),
             min_free_gb: self.count(TaskKey::MinFreeGb, DEFAULT_MIN_FREE_GB),
             check_timeout_mins: self.count(TaskKey::CheckTimeoutMins, DEFAULT_CHECK_TIMEOUT_MINS),
             base: self.text(TaskKey::Base).unwrap_or_default().to_owned(),

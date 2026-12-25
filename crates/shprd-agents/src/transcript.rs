@@ -2290,7 +2290,7 @@ fn codex_belongs(path: &Path, here: &Here) -> bool {
 }
 
 /// The directory a codex rollout's first line names, as written and as resolved.
-fn rollout_dir(path: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+pub(crate) fn rollout_dir(path: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
     let file = std::fs::File::open(path).ok()?;
     let mut line = String::new();
     std::io::BufRead::read_line(&mut std::io::BufReader::new(file), &mut line).ok()?;
@@ -2780,7 +2780,7 @@ impl Roots {
 /// `{cwd_slug}` becomes this format's name for `cwd`, and every other
 /// placeholder stays `*`: a chat looks for a session it was never told the id
 /// of.
-fn pattern_parts(
+pub(crate) fn pattern_parts(
     location: &str,
     roots: &Roots,
     cwd: &Path,
@@ -2814,7 +2814,7 @@ fn pattern_parts(
 
 /// A location with no wildcards as a path, for a store or a database whose file
 /// is named outright.
-fn expand_path(location: &str, roots: &Roots) -> Option<PathBuf> {
+pub(crate) fn expand_path(location: &str, roots: &Roots) -> Option<PathBuf> {
     if let Some(rest) = location.strip_prefix("{data_home}/") {
         return Some(roots.data_home.join(rest));
     }
@@ -2825,7 +2825,7 @@ fn expand_path(location: &str, roots: &Roots) -> Option<PathBuf> {
 }
 
 /// Resolves the longest existing prefix of `path`, then re-appends the rest.
-fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
+pub(crate) fn canonicalize_existing_prefix(path: &Path) -> Option<PathBuf> {
     if let Ok(resolved) = path.canonicalize() {
         return Some(resolved);
     }
@@ -2946,7 +2946,7 @@ fn base36_hash(path: &str) -> String {
 /// A component holding `*` matches each entry of the directory above it, which
 /// is how a session with no id is found; anything else is one path step, and a
 /// step that is not there simply ends that branch of the search.
-fn walk(root: &Path, components: &[String], at: usize, visit: &mut impl FnMut(&Path)) {
+pub(crate) fn walk(root: &Path, components: &[String], at: usize, visit: &mut impl FnMut(&Path)) {
     let Some(head) = components.get(at) else {
         return;
     };
