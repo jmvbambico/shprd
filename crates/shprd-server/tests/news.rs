@@ -157,6 +157,7 @@ impl Fixture {
             hub: Hub::new(),
             news,
             free_space: None,
+            history: None,
         }
     }
 

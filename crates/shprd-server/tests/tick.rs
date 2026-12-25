@@ -127,6 +127,7 @@ impl Fixture {
             hub: Hub::new(),
             news: None,
             free_space: None,
+            history: None,
         }
     }
 }
@@ -852,6 +853,7 @@ fn a_pass_publishes_its_writes_on_the_service_hub() {
         hub: hub.clone(),
         news: None,
         free_space: None,
+        history: None,
     };
     let report = worker.tick().expect("the pass ran");
     let seq = report.last_seq().expect("the pass wrote something");
@@ -1209,6 +1211,7 @@ fn a_hand_in_starts_the_engine_reviewer() {
         hub: Hub::new(),
         news: None,
         free_space: None,
+        history: None,
     };
 
     let report = worker.tick().expect("the pass ran");
@@ -1251,6 +1254,7 @@ fn a_pass_without_a_reviewer_passes_the_hand_in_on_its_checks() {
         hub: Hub::new(),
         news: None,
         free_space: None,
+        history: None,
     };
 
     let report = worker.tick().expect("the pass ran");
@@ -1285,6 +1289,7 @@ fn reviewing(fixture: &Fixture, review: shprd_server::Reviewer) -> Worker {
         hub: Hub::new(),
         news: None,
         free_space: None,
+        history: None,
     }
 }
 

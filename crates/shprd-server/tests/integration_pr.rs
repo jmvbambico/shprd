@@ -285,6 +285,7 @@ impl World {
                 clock: Arc::new(SystemClock) as Arc<dyn Clock + Send + Sync>,
             }),
             free_space: None,
+            history: None,
         };
         worker.tick().expect("the pass ran");
     }

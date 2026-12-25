@@ -66,9 +66,22 @@ pub struct Found {
     pub target: Target,
     /// Its size in bytes, as far as it is known.
     pub bytes: u64,
+    /// When it was last written, when that is known.
+    pub touched: Option<SystemTime>,
 }
 
 impl Found {
+    /// Whether nothing has written to it for `quiet`: a session whose window
+    /// closed a moment ago may still be writing its last lines, and is left for
+    /// a later look. A record whose time is unknown counts as settled.
+    pub fn settled(&self, quiet: Duration) -> bool {
+        self.touched.is_none_or(|at| {
+            SystemTime::now()
+                .duration_since(at)
+                .is_ok_and(|age| age >= quiet)
+        })
+    }
+
     /// A one-line name for the ledger and for logs: `<program>: <what>`.
     pub fn describe(&self) -> String {
         let what = match &self.target {
@@ -105,10 +118,11 @@ impl Found {
 
 /// Finds the history `specs` keep for exactly the folders in `dirs`.
 ///
-/// A record touched within `quiet` is a session that may still be open and is
-/// left for a later look. `roots` say where the programs wrote (their home and
+/// Every piece found says when it was last written ([`Found::touched`]), so a
+/// caller can leave a session that may still be open for a later look
+/// ([`Found::settled`]). `roots` say where the programs wrote (their home and
 /// data home, never the engine's own).
-pub fn find(specs: &[HarnessSpec], roots: &Roots, dirs: &[PathBuf], quiet: Duration) -> Vec<Found> {
+pub fn find(specs: &[HarnessSpec], roots: &Roots, dirs: &[PathBuf]) -> Vec<Found> {
     let mut wanted: HashMap<PathBuf, PathBuf> = HashMap::new();
     for dir in dirs {
         wanted.insert(norm(dir), dir.clone());
@@ -123,19 +137,19 @@ pub fn find(specs: &[HarnessSpec], roots: &Roots, dirs: &[PathBuf], quiet: Durat
         let program = spec.id.as_str();
         match format {
             TranscriptFormat::ClaudeJsonl | TranscriptFormat::PiJsonl => {
-                folders(program, format, location, roots, dirs, quiet, &mut out);
+                folders(program, format, location, roots, dirs, &mut out);
             }
             TranscriptFormat::CodexJsonl => {
-                rollouts(program, location, roots, &wanted, quiet, &mut out);
+                rollouts(program, location, roots, &wanted, &mut out);
             }
             TranscriptFormat::OpencodeSqlite => {
                 if let Some(db) = expand_path(location, roots) {
-                    databases(program, &db, &wanted, quiet, &mut out);
+                    databases(program, &db, &wanted, &mut out);
                 }
             }
             TranscriptFormat::AntigravityJsonl => {
                 if let Some(root) = expand_path(location, roots) {
-                    conversations(program, &root, &wanted, quiet, &mut out);
+                    conversations(program, &root, &wanted, &mut out);
                 }
             }
             // OpenCode's old folder store: no definition ships it any more, and
@@ -153,14 +167,6 @@ fn norm(path: &Path) -> PathBuf {
     canonicalize_existing_prefix(path).unwrap_or_else(|| path.to_path_buf())
 }
 
-/// Whether `modified` is too recent to be a finished session.
-fn recent(modified: SystemTime, quiet: Duration) -> bool {
-    !quiet.is_zero()
-        && SystemTime::now()
-            .duration_since(modified)
-            .is_ok_and(|age| age < quiet)
-}
-
 /// Claude's and pi's history: one folder named for the working directory.
 ///
 /// The folder is the pattern's directory up to its `{cwd_slug}` component, and
@@ -174,7 +180,6 @@ fn folders(
     location: &str,
     roots: &Roots,
     dirs: &[PathBuf],
-    quiet: Duration,
     out: &mut Vec<Found>,
 ) {
     for dir in dirs {
@@ -202,7 +207,7 @@ fn folders(
         let Some((newest, bytes, other)) = survey(&folder, dir) else {
             continue;
         };
-        if other || newest.is_some_and(|at| recent(at, quiet)) {
+        if other {
             continue;
         }
         out.push(Found {
@@ -210,6 +215,7 @@ fn folders(
             dir: dir.clone(),
             target: Target::Folder(folder),
             bytes,
+            touched: newest,
         });
     }
 }
@@ -306,7 +312,6 @@ fn rollouts(
     location: &str,
     roots: &Roots,
     wanted: &HashMap<PathBuf, PathBuf>,
-    quiet: Duration,
     out: &mut Vec<Found>,
 ) {
     let (location, roots) = relocate(TranscriptFormat::CodexJsonl, location, roots);
@@ -328,27 +333,19 @@ fn rollouts(
         let Ok(meta) = std::fs::metadata(path) else {
             return;
         };
-        if meta.modified().is_ok_and(|at| recent(at, quiet)) {
-            return;
-        }
         out.push(Found {
             program: program.to_owned(),
             dir: dir.clone(),
             target: Target::File(path.to_path_buf()),
             bytes: meta.len(),
+            touched: meta.modified().ok(),
         });
     });
 }
 
 /// OpenCode's and Kilo's database: the `session` rows whose `directory` is one
 /// of the folders.
-fn databases(
-    program: &str,
-    db: &Path,
-    wanted: &HashMap<PathBuf, PathBuf>,
-    quiet: Duration,
-    out: &mut Vec<Found>,
-) {
+fn databases(program: &str, db: &Path, wanted: &HashMap<PathBuf, PathBuf>, out: &mut Vec<Found>) {
     if !db.is_file() {
         return;
     }
@@ -372,9 +369,9 @@ fn databases(
     }) else {
         return;
     };
-    // Per folder: its session ids, and whether any of them was touched too
-    // recently. One live session keeps all of the folder's rows, which go together.
-    let mut by_dir: HashMap<PathBuf, (Vec<String>, bool)> = HashMap::new();
+    // Per folder: its session ids and the newest write among them; a folder's
+    // sessions go together.
+    let mut by_dir: HashMap<PathBuf, (Vec<String>, Option<SystemTime>)> = HashMap::new();
     for (id, directory, updated) in rows.flatten() {
         let Some(directory) = directory.filter(|directory| !directory.is_empty()) else {
             continue;
@@ -388,12 +385,12 @@ fn databases(
             .map(|ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms));
         let entry = by_dir.entry(key).or_default();
         entry.0.push(id);
-        entry.1 |= touched.is_some_and(|at| recent(at, quiet));
+        entry.1 = match (entry.1, touched) {
+            (Some(left), Some(right)) => Some(left.max(right)),
+            (left, right) => left.or(right),
+        };
     }
-    for (key, (ids, live)) in by_dir {
-        if live {
-            continue;
-        }
+    for (key, (ids, touched)) in by_dir {
         if let Some(dir) = wanted.get(&key) {
             out.push(Found {
                 program: program.to_owned(),
@@ -403,6 +400,7 @@ fn databases(
                     ids,
                 },
                 bytes: 0,
+                touched,
             });
         }
     }
@@ -414,7 +412,6 @@ fn conversations(
     program: &str,
     root: &Path,
     wanted: &HashMap<PathBuf, PathBuf>,
-    quiet: Duration,
     out: &mut Vec<Found>,
 ) {
     let Ok(bytes) = std::fs::read(root.join("cache/last_conversations.json")) else {
@@ -432,9 +429,6 @@ fn conversations(
         };
         let folder = root.join("brain").join(id);
         let (newest, bytes, _) = survey(&folder, dir).unwrap_or((None, 0, false));
-        if newest.is_some_and(|at| recent(at, quiet)) {
-            continue;
-        }
         out.push(Found {
             program: program.to_owned(),
             dir: dir.clone(),
@@ -444,6 +438,7 @@ fn conversations(
                 key,
             },
             bytes,
+            touched: newest,
         });
     }
 }
@@ -550,7 +545,7 @@ mod tests {
     }
 
     fn find_now(m: &Machine, dirs: &[PathBuf]) -> Vec<Found> {
-        find(&specs(), &m.roots, dirs, Duration::ZERO)
+        find(&specs(), &m.roots, dirs)
     }
 
     #[test]
@@ -744,8 +739,9 @@ mod tests {
                 .join("a.jsonl"),
             "{}\n",
         );
-        let quiet = Duration::from_secs(3600);
-        assert!(find(&specs(), &m.roots, std::slice::from_ref(&m.task), quiet).is_empty());
-        assert_eq!(find_now(&m, std::slice::from_ref(&m.task)).len(), 1);
+        let found = find_now(&m, std::slice::from_ref(&m.task));
+        assert_eq!(found.len(), 1);
+        assert!(!found[0].settled(Duration::from_secs(3600)));
+        assert!(found[0].settled(Duration::ZERO));
     }
 }

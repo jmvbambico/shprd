@@ -994,6 +994,12 @@ pub struct Worker {
     /// `None` when the caller has no disk to guard (a test, a record-only
     /// pass): no start is then held.
     pub free_space: Option<crate::disk::FreeSpace>,
+    /// Where the agent programs keep their session history, so a finished
+    /// task's can be deleted with its folders (`tasks.clear_history`).
+    ///
+    /// `None` when the caller has no programs to ask (a test, a record-only
+    /// pass): no history is then looked for.
+    pub history: Option<crate::history::HarnessHistory>,
 }
 
 /// How long an idle repository waits between two network realigns.
@@ -1732,6 +1738,11 @@ impl Worker {
         {
             tracing::warn!(%err, "could not write the cleanup failure record");
         }
+        if tasks.clear_history
+            && let Some(name) = repo_name.as_deref()
+        {
+            self.clear_finished_history(&state, &ready, &layout, name, report);
+        }
         let keep: BTreeSet<String> = if state.finished {
             BTreeSet::new()
         } else {
@@ -1753,6 +1764,126 @@ impl Worker {
         // read for as long as it works on the message, so the sweep is a day.
         for dir in crate::attachments::sweep(&self.repo, std::time::SystemTime::now()) {
             tracing::info!(dir = %dir.display(), "removed an old chat attachment folder");
+        }
+    }
+
+    /// Deletes the session history the agent programs kept for the folders of the
+    /// tasks in `ready` (landed or dropped, nothing running), and, once, for every
+    /// earlier task that landed or was dropped.
+    ///
+    /// Each deletion is one resource event, like a worktree removal. A folder is
+    /// remembered once none of its history is left, so a later pass does not look
+    /// again; a record written a moment ago, or one that would not delete, is looked
+    /// at again on the next pass.
+    fn clear_finished_history(
+        &self,
+        state: &RunState,
+        ready: &BTreeSet<String>,
+        layout: &Layout,
+        repo_name: &str,
+        report: &mut TickReport,
+    ) {
+        let Some(history) = &self.history else {
+            return;
+        };
+        let mut done = crate::history::Done::read(&self.state_dir, &self.repo);
+        let before = done.clone();
+        let mut folders: Vec<(Option<String>, PathBuf)> = Vec::new();
+        let mut taken: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut add = |task: Option<String>, folder: PathBuf, done: &crate::history::Done| {
+            if !done.folders.contains(&folder.display().to_string()) && taken.insert(folder.clone())
+            {
+                folders.push((task, folder));
+            }
+        };
+        if done.swept {
+            for folder in shprd_git::history::task_folders(layout, repo_name, state, ready) {
+                let owner = shprd_git::history::owner_of(&folder, ready);
+                add(owner, folder, &done);
+            }
+        } else {
+            for (task, folder) in
+                crate::history::sweep_folders(layout, &self.repo, repo_name, state, ready)
+            {
+                add(task, folder, &done);
+            }
+        }
+        if folders.is_empty() && done.swept {
+            return;
+        }
+        let pass = history.clear(layout, repo_name, &folders);
+        for cleared in &pass.cleared {
+            let task = cleared.task.clone().unwrap_or_default();
+            match &cleared.result {
+                Ok(()) => {
+                    if let Some(event) = cleared.event() {
+                        self.record_cleanup(vec![event], &task);
+                    }
+                    report.steps.push(StepReport::ok(
+                        "clean",
+                        &task,
+                        format!("deleted {}", cleared.found.describe()),
+                        self.last_seq(),
+                    ));
+                }
+                Err(error) => {
+                    tracing::warn!(%task, history = %cleared.found.describe(), %error, "agent history could not be deleted; it is tried again");
+                }
+            }
+        }
+        for (_, folder) in &folders {
+            if !pass.waiting.contains(folder) {
+                done.folders.insert(folder.display().to_string());
+            }
+        }
+        done.swept = true;
+        if done != before
+            && let Err(err) = done.write(&self.state_dir)
+        {
+            tracing::warn!(%err, "could not write the agent history record");
+        }
+    }
+
+    /// Deletes the session history of a reviewer's folders once its verdict is
+    /// recorded and its tab is closed: the reviewer is done, and nothing reads that
+    /// conversation again. A record written a moment ago is left for the sweep that
+    /// follows the task's landing, which covers every attempt's reviewer folders.
+    fn clear_review_history(&self, state: &RunState, task: &str, attempt: u32) {
+        use shprd_core::settings::Loaded;
+
+        let Some(history) = &self.history else {
+            return;
+        };
+        let Some(run) = state.run.as_ref() else {
+            return;
+        };
+        let Some(repo_name) = self
+            .repo
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            return;
+        };
+        let on = Loaded::read(&self.home, Some(&self.repo))
+            .map(|loaded| loaded.resolve(None).tasks().clear_history)
+            .unwrap_or(true);
+        if !on {
+            return;
+        }
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let folders: Vec<(Option<String>, PathBuf)> =
+            shprd_git::history::review_folders(&layout, &repo_name, &run.run_id, task, attempt)
+                .into_iter()
+                .map(|folder| (Some(task.to_string()), folder))
+                .collect();
+        for cleared in history.clear(&layout, &repo_name, &folders).cleared {
+            match (&cleared.result, cleared.event()) {
+                (Ok(()), Some(event)) => self.record_cleanup(vec![event], task),
+                (Err(error), _) => {
+                    tracing::warn!(task, history = %cleared.found.describe(), %error, "a reviewer's history could not be deleted")
+                }
+                _ => {}
+            }
         }
     }
 
@@ -4140,7 +4271,9 @@ impl Worker {
             // nothing is written; closing the tab is still right, and the run
             // is in the state this step wanted.
             Ok(None) => {
-                self.close_reviewer_task(task, attempt);
+                if self.close_reviewer_task(task, attempt) {
+                    self.clear_review_history(state, task, attempt);
+                }
                 return Ok(StepReport::done(
                     &step,
                     format!("{task}'s review was already decided"),
@@ -4149,7 +4282,9 @@ impl Worker {
             }
             Err(reason) => return Err(reason),
         };
-        self.close_reviewer_task(task, attempt);
+        if self.close_reviewer_task(task, attempt) {
+            self.clear_review_history(state, task, attempt);
+        }
         let detail = if decided.passed {
             format!("{task}'s review passed")
         } else {
