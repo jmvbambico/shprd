@@ -40,10 +40,7 @@ fn names(rest: &Path) -> Option<Vec<&str>> {
 pub fn is_task_folder(layout: &Layout, repo_name: &str, path: &Path) -> bool {
     let resolved = worktree::resolve(path);
     let worktrees = worktree::resolve(&layout.root.join(repo_name));
-    if let Some(parts) = resolved
-        .strip_prefix(&worktrees)
-        .ok()
-        .and_then(names)
+    if let Some(parts) = resolved.strip_prefix(&worktrees).ok().and_then(names)
         && let [run, task] = parts.as_slice()
     {
         return worktree::valid_id(repo_name)
@@ -51,11 +48,7 @@ pub fn is_task_folder(layout: &Layout, repo_name: &str, path: &Path) -> bool {
             && worktree::valid_id(task);
     }
     let reviews = worktree::resolve(&layout.reviews_root());
-    let Some(parts) = resolved
-        .strip_prefix(&reviews)
-        .ok()
-        .and_then(names)
-    else {
+    let Some(parts) = resolved.strip_prefix(&reviews).ok().and_then(names) else {
         return false;
     };
     match parts.as_slice() {
