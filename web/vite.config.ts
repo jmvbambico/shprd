@@ -17,6 +17,8 @@ export default defineConfig({
     emptyOutDir: true,
   },
   server: {
+    // The Graph imports the desktop's `mods/lib/tree.js`, which sits outside `web/`.
+    fs: { allow: [".."] },
     proxy: {
       "/api": "http://127.0.0.1:7787",
     },
