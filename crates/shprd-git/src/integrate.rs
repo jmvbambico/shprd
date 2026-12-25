@@ -179,12 +179,15 @@ fn reattach_detached(
 /// Opens, and on first use creates, the integration worktree of `run`.
 ///
 /// Both the branch `<namespace><run>/int` and the path
-/// `<root>/<repo_name>/<run>/_int` are created together or not at all, so a
-/// second call finds both and reports `created: false`. Anything in between —
-/// a branch with no worktree, a path with no branch, or a worktree sitting on
-/// another branch — is refused rather than repaired (a clean worktree detached
-/// at the branch's own tip is re-attached): shprd cannot tell whether
-/// a human is behind it.
+/// `<root>/<repo_name>/<run>/_int` are created together, so a second call finds
+/// both and reports `created: false`. A half-made integration worktree is dealt
+/// with rather than refused: a path whose branch is missing is removed and made
+/// again when it holds nothing, and a clean
+/// worktree detached at the branch's own tip is re-attached. A worktree holding
+/// uncommitted work, commits no branch holds, or another branch, and a path that
+/// is not a worktree of this repository, is reported and left untouched, because
+/// shprd cannot tell whether a human is behind it. A branch with no worktree is
+/// also reported, not repaired.
 pub fn open_integration(
     repo: &Path,
     layout: &Layout,
@@ -333,14 +336,17 @@ fn is_worktree_of(git: &Git, path: &Path) -> Result<bool, IntegrateError> {
 ///
 /// Unlike [`open_integration`], the branch is named by the run rather than made
 /// up here, and it may already exist: `integration/m9` is a branch a human can
-/// have made before the run started. Both the branch and the worktree are
-/// created together or not at all, and the worktree is at
-/// `<root>/<repo_name>/<run>/_int`, never in the user's checkout.
+/// have made before the run started. The worktree is at
+/// `<root>/<repo_name>/<run>/_int`, never in the user's checkout. An existing
+/// branch with no worktree gets one, and a path whose branch is missing is
+/// removed and made again when it holds nothing, as [`open_integration`] does.
 ///
 /// # Errors
 ///
 /// Fails when git cannot be driven, when the path is occupied by a worktree on
-/// another branch, or when the branch is missing but its path is not.
+/// another branch, or when the branch is missing and its path holds uncommitted
+/// work, commits no ref holds, or is not a worktree of this repository: that is
+/// reported and left untouched.
 pub fn open_integration_branch(
     repo: &Path,
     layout: &Layout,
