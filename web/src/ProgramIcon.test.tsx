@@ -44,6 +44,20 @@ describe("ProgramIcon", () => {
     expect(icon.querySelector("svg")).not.toBeNull();
   });
 
+  it("draws the desktop's logos: claude's mascot, pi's mark, codex, opencode and kilo", () => {
+    const { container } = render(
+      <>
+        {["claude", "pi", "codex", "opencode", "kilo"].map((p) => (
+          <ProgramIcon key={p} program={p} />
+        ))}
+      </>,
+    );
+    const svgs = [...container.querySelectorAll(".program-icon svg")];
+    expect(svgs).toHaveLength(5);
+    expect(svgs[0]?.innerHTML).toContain("#D97757"); // the Claude mascot's orange, not a grey asterisk
+    expect(svgs[1]?.querySelector("path[fill='currentColor']")).not.toBeNull(); // pi's own mark, tinted
+  });
+
   it("draws a neutral dot for an unknown program, never an image", () => {
     const { container } = render(<ProgramIcon program="mystery" />);
     expect(container.querySelector(".program-dot")).not.toBeNull();

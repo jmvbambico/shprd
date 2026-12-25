@@ -5102,3 +5102,14 @@ textarea.input {
   justify-content: flex-end;
   gap: 8px;
 }
+
+/* The trigger's label with the chosen program's logo before it; a long label is still cut. */
+.pop-shown {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
