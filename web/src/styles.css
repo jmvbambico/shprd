@@ -4151,10 +4151,17 @@ textarea.input {
 }
 
 .side-foot {
-  display: flex;
-  justify-content: space-between;
-  padding-top: 8px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin: 4px 4px 0;
+  padding-top: 10px;
   border-top: 1px solid var(--h-border);
+}
+
+.side-foot .quiet,
+.rail-foot .quiet {
+  margin-left: 0;
 }
 
 .rail-narrow {
@@ -4211,7 +4218,17 @@ textarea.input {
 .rail-foot {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--h-border);
+}
+
+.rail-foot .quiet {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  font-size: 15px;
+  line-height: 1;
 }
 
 /* the work area: tabs, the rounded sheet, the status row */
@@ -4662,6 +4679,9 @@ textarea.input {
 
 .phone-more {
   display: flex;
+  flex: 1;
+  min-width: 0;
+  align-self: flex-start;
   flex-direction: column;
   gap: 8px;
   padding: 12px;
@@ -4669,6 +4689,8 @@ textarea.input {
 
 .phone-more button {
   min-height: 48px;
+  margin-left: 0;
+  padding: 0 14px;
   text-align: left;
 }
 
