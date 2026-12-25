@@ -119,8 +119,22 @@ impl HarnessHistory {
     }
 }
 
+/// One folder to look at, with where it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Swept {
+    /// The task, when the open ledger knows it (a closed run's tasks are not
+    /// known to it).
+    pub task: Option<TaskId>,
+    /// The folder.
+    pub folder: PathBuf,
+    /// The closed run's ledger file name it came from; `None` for the open run.
+    pub ledger: Option<String>,
+}
+
 /// The folders of every task that landed or was dropped: `open_tasks` of the open
-/// run (the ones with nothing running) and every task of every closed run whose ledger is kept under `<repo>/.shprd/runs`.
+/// run (the ones with nothing running) and every task of every closed run whose
+/// ledger is kept under `<repo>/.shprd/runs`, except the ledgers named in `skip`
+/// (the ones already swept clean).
 ///
 /// A task of the open run carries its id (its removal is recorded against it);
 /// one of a closed run has none, because the open ledger does not know it. Only
@@ -131,10 +145,11 @@ pub fn sweep_folders(
     repo_name: &str,
     open: &RunState,
     open_tasks: &BTreeSet<String>,
-) -> Vec<(Option<TaskId>, PathBuf)> {
-    let mut out: Vec<(Option<TaskId>, PathBuf)> = Vec::new();
+    skip: &BTreeSet<String>,
+) -> Vec<Swept> {
+    let mut out: Vec<Swept> = Vec::new();
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut take = |state: &RunState, own: bool, tasks: BTreeSet<String>| {
+    let mut take = |state: &RunState, own: bool, tasks: BTreeSet<String>, ledger: Option<&str>| {
         for folder in shprd_git::history::task_folders(layout, repo_name, state, &tasks) {
             if !seen.insert(folder.clone()) {
                 continue;
@@ -142,10 +157,14 @@ pub fn sweep_folders(
             let task = own
                 .then(|| shprd_git::history::owner_of(&folder, &tasks))
                 .flatten();
-            out.push((task, folder));
+            out.push(Swept {
+                task,
+                folder,
+                ledger: ledger.map(str::to_owned),
+            });
         }
     };
-    take(open, true, open_tasks.clone());
+    take(open, true, open_tasks.clone(), None);
     let runs = repo.join(".shprd").join("runs");
     let mut files: Vec<PathBuf> = std::fs::read_dir(&runs)
         .into_iter()
@@ -156,24 +175,36 @@ pub fn sweep_folders(
         .collect();
     files.sort();
     for path in files {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if skip.contains(&name) {
+            continue;
+        }
         if let Ok(snapshot) = shprd_core::log::EventLog::load(&path)
             && let Ok(state) = snapshot.state()
         {
-            take(state, false, shprd_git::history::spent_tasks(state));
+            take(
+                state,
+                false,
+                shprd_git::history::spent_tasks(state),
+                Some(&name),
+            );
         }
     }
     out
 }
 
-/// Which folders' history has been looked at and found gone, and whether the
-/// one-time sweep of earlier tasks has run, kept between passes in the state
-/// directory.
+/// Which folders' history has been looked at and found gone, and which closed
+/// runs' ledgers are entirely swept, kept between passes in the state directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Done {
     /// The repository these belong to.
     pub repo: String,
-    /// Whether the one-time sweep ran.
-    pub swept: bool,
+    /// Closed runs' ledger file names with no history left for any task.
+    pub runs: BTreeSet<String>,
     /// Folders with no history left.
     pub folders: BTreeSet<String>,
 }

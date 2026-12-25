@@ -31,6 +31,12 @@ fn names(rest: &Path) -> Option<Vec<&str>> {
         .collect()
 }
 
+/// Whether `name` is one plain path component: a repository's folder name may
+/// hold spaces or any other character, but never a separator or a `..`.
+fn plain_name(name: &str) -> bool {
+    matches!(names(Path::new(name)).as_deref(), Some([only]) if *only == name)
+}
+
 /// Whether `path` is exactly a task's own folder: a task worktree of
 /// `repo_name`, a reviewer's packet folder, or its disposable copy.
 ///
@@ -43,9 +49,7 @@ pub fn is_task_folder(layout: &Layout, repo_name: &str, path: &Path) -> bool {
     if let Some(parts) = resolved.strip_prefix(&worktrees).ok().and_then(names)
         && let [run, task] = parts.as_slice()
     {
-        return worktree::valid_id(repo_name)
-            && worktree::valid_id(run)
-            && worktree::valid_id(task);
+        return plain_name(repo_name) && worktree::valid_id(run) && worktree::valid_id(task);
     }
     let reviews = worktree::resolve(&layout.reviews_root());
     let Some(parts) = resolved.strip_prefix(&reviews).ok().and_then(names) else {
@@ -172,6 +176,16 @@ mod tests {
         let (_home, layout) = layout();
         let wt = layout.root.join("repo");
         assert!(is_task_folder(&layout, "repo", &wt.join("r1/SHP-7")));
+        // A repository folder named with a space or a plus sign is still one.
+        for name in ["My Project", "foo+bar", "répo"] {
+            let own = layout.root.join(name).join("r1/SHP-7");
+            assert!(is_task_folder(&layout, name, &own), "{name}");
+        }
+        assert!(!is_task_folder(
+            &layout,
+            "..",
+            &layout.root.join("../r1/SHP-7")
+        ));
         let reviews = layout.reviews_root();
         assert!(is_task_folder(
             &layout,

@@ -196,6 +196,50 @@ fn close_reviewer(mux: &dyn Host, ctx: &Ctx, home: &Path, task: &str, attempt: u
         &ctx.root,
         &review::packet_dir(&reviews, &run, task, attempt),
     );
+    clear_reviewer_history(ctx, home, &run, task, attempt);
+}
+
+/// Deletes the session history the agent programs kept for one reviewer
+/// attempt's folders, when `tasks.clear_history` is on.
+///
+/// A record written a moment ago is left (the reviewer may still be writing its
+/// last lines); the service's next pass deletes it once it is quiet. Failures are
+/// warned about, never fatal: the verdict is already recorded.
+fn clear_reviewer_history(ctx: &Ctx, home: &Path, run: &str, task: &str, attempt: u32) {
+    let on = shprd_core::settings::Loaded::read(home, Some(&ctx.root))
+        .map(|loaded| loaded.resolve(None).tasks().clear_history)
+        .unwrap_or(true);
+    if !on {
+        return;
+    }
+    let Some(history) = crate::cmd::tick::harness_history(home) else {
+        return;
+    };
+    let Ok(layout) = crate::ctx::resolve_layout(Some(home), &ctx.root) else {
+        return;
+    };
+    let Ok(repo_name) = crate::cmd::land::repo_name(ctx) else {
+        return;
+    };
+    let folders: Vec<(Option<String>, PathBuf)> =
+        shprd_git::history::review_folders(&layout, &repo_name, run, task, attempt)
+            .into_iter()
+            .map(|folder| (Some(task.to_string()), folder))
+            .collect();
+    for cleared in history.clear(&layout, &repo_name, &folders).cleared {
+        match (&cleared.result, cleared.event()) {
+            (Ok(()), Some(event)) => {
+                if let Err(err) = ctx.commit_batch(vec![event]) {
+                    eprintln!("warning: recording a history deletion failed: {err}");
+                }
+            }
+            (Err(err), _) => eprintln!(
+                "warning: {}: could not delete: {err}",
+                cleared.found.describe()
+            ),
+            _ => {}
+        }
+    }
 }
 
 /// The run in flight's id, whether or not it has finished: a verdict for a

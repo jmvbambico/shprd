@@ -80,7 +80,7 @@ pub(crate) fn agent_roots(engine_home: &Path) -> shprd_agents::transcript::Roots
 /// Where the agent programs keep their history, read from the harness
 /// definitions the binary resolved; `None` for a record-only pass or when the
 /// definitions cannot be read.
-fn harness_history(home: &Path) -> Option<shprd_server::history::HarnessHistory> {
+pub(crate) fn harness_history(home: &Path) -> Option<shprd_server::history::HarnessHistory> {
     if record_only() {
         return None;
     }

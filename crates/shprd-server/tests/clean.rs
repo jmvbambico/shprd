@@ -719,6 +719,144 @@ fn with_clear_history_off_agent_history_stays() {
 }
 
 #[test]
+fn clear_history_does_not_wait_for_auto_clean() {
+    let fixture = Fixture::new();
+    fixture.settings("version = 1\n[tasks]\nauto_clean = false\nclear_history = true\n");
+    let (path, _) = fixture.task("T1");
+    fixture.land("T1");
+    let history = fixture.claude_history(&path);
+    fixture.passes_until("the history is gone", |_| {
+        fixture.pass_with_history();
+        !history.exists()
+    });
+    assert!(path.exists(), "the worktree stays: auto_clean is off");
+}
+
+#[test]
+fn a_decided_reviews_history_goes_on_a_pass_whichever_verb_recorded_it() {
+    let fixture = Fixture::new();
+    let (_path, _) = fixture.task("T1");
+    let layout = Layout::from_settings(&fixture.home, &fixture.repo);
+    let packet = layout.reviews_root().join("r1").join("T1-a1");
+    std::fs::create_dir_all(&packet).expect("mkdir");
+    let mine = fixture.claude_history(&packet);
+    fixture.append(
+        Actor::Agent {
+            id: "claude".into(),
+        },
+        EventKind::Reported {
+            task: "T1".into(),
+            attempt: 1,
+            status: shprd_core::event::ReportStatus::Completed,
+            summary: "done".into(),
+            tests: vec![],
+            checks: vec![],
+            changed_paths: vec![],
+            commit: None,
+            skills_used: vec![],
+            proofs: vec![],
+        },
+    );
+    fixture.append(
+        Actor::Engine,
+        EventKind::ReviewRequested {
+            task: "T1".into(),
+            attempt: 1,
+            reviewer: "codex".into(),
+            degraded: false,
+            note: None,
+            head: None,
+        },
+    );
+    for _ in 0..2 {
+        fixture.pass_with_history();
+    }
+    assert!(mine.exists(), "an undecided review's history stays");
+    fixture.append(
+        Actor::Engine,
+        EventKind::GatePassed {
+            task: "T1".into(),
+            attempt: 1,
+            gate: "review".into(),
+            findings: vec![],
+            source: None,
+        },
+    );
+    fixture.passes_until("the reviewer's history is gone", |_| {
+        fixture.pass_with_history();
+        !mine.exists()
+    });
+}
+
+#[test]
+fn a_closed_runs_history_waiting_at_first_is_swept_later_and_a_later_archive_is_found() {
+    let fixture = Fixture::new();
+    let (landed, _) = fixture.task("T1");
+    fixture.land("T1");
+    let old = fixture.claude_history(&landed);
+    std::fs::create_dir_all(fixture.repo.join(".shprd/runs")).expect("mkdir");
+    std::fs::copy(
+        fixture.log_path(),
+        fixture.repo.join(".shprd/runs/r1.jsonl"),
+    )
+    .expect("copy the ledger");
+    std::fs::remove_file(fixture.log_path()).expect("rm");
+    fixture.append(
+        Actor::Engine,
+        EventKind::RunStarted {
+            run_id: "r2".into(),
+            repo: fixture.repo.display().to_string(),
+            base_branch: "main".into(),
+            integration_branch: "integration/m2".into(),
+        },
+    );
+    // The first pass finds it too fresh: it is not marked swept.
+    let mut waiting = fixture.history();
+    waiting.quiet = std::time::Duration::from_secs(3600);
+    fixture
+        .worker_with(Some(waiting))
+        .tick()
+        .expect("the pass runs");
+    assert!(old.exists());
+    let state_dir = shprd_server::state_dir(&shprd_server::state_home(&fixture.home, None));
+    let done = shprd_server::history::Done::read(&state_dir, &fixture.repo);
+    assert!(
+        done.runs.is_empty(),
+        "a waiting folder keeps the ledger open"
+    );
+    // Quiet now: a later pass deletes it.
+    fixture.passes_until("the history is gone", |_| {
+        fixture.pass_with_history();
+        !old.exists()
+    });
+    let done = shprd_server::history::Done::read(&state_dir, &fixture.repo);
+    assert!(done.runs.contains("r1.jsonl"));
+    // A ledger archived after that pass is found by a later one.
+    let (second, _) = fixture.task("T9");
+    fixture.land("T9");
+    let late = fixture.claude_history(&second);
+    std::fs::copy(
+        fixture.log_path(),
+        fixture.repo.join(".shprd/runs/r2.jsonl"),
+    )
+    .expect("copy the ledger");
+    std::fs::remove_file(fixture.log_path()).expect("rm");
+    fixture.append(
+        Actor::Engine,
+        EventKind::RunStarted {
+            run_id: "r3".into(),
+            repo: fixture.repo.display().to_string(),
+            base_branch: "main".into(),
+            integration_branch: "integration/m3".into(),
+        },
+    );
+    fixture.passes_until("the later run's history is gone", |_| {
+        fixture.pass_with_history();
+        !late.exists()
+    });
+}
+
+#[test]
 fn the_sweep_clears_history_left_by_tasks_of_closed_runs_and_only_theirs() {
     let fixture = Fixture::new();
     let (landed, _) = fixture.task("T1");
@@ -751,10 +889,11 @@ fn the_sweep_clears_history_left_by_tasks_of_closed_runs_and_only_theirs() {
         "repo",
         &fixture.state(),
         &BTreeSet::new(),
+        &BTreeSet::new(),
     );
-    assert!(folders.iter().all(|(task, _)| task.is_none()));
-    assert!(folders.iter().any(|(_, dir)| *dir == landed));
-    assert!(!folders.iter().any(|(_, dir)| *dir == working));
+    assert!(folders.iter().all(|swept| swept.task.is_none()));
+    assert!(folders.iter().any(|swept| swept.folder == landed));
+    assert!(!folders.iter().any(|swept| swept.folder == working));
 
     // One pass does the sweep, once; a second finds it done.
     fixture.pass_with_history();
@@ -767,7 +906,7 @@ fn the_sweep_clears_history_left_by_tasks_of_closed_runs_and_only_theirs() {
         &shprd_server::state_dir(&shprd_server::state_home(&fixture.home, None)),
         &fixture.repo,
     );
-    assert!(done.swept);
+    assert!(!done.runs.is_empty(), "the swept ledger is remembered");
 }
 
 #[test]

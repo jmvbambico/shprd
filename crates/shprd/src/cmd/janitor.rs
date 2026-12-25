@@ -159,8 +159,17 @@ fn history_verb(
     let (state, _) = ctx.load()?;
     let repo_name = crate::cmd::land::repo_name(ctx)?;
     let open = shprd_git::history::spent_tasks(&state);
-    let folders =
-        shprd_server::history::sweep_folders(layout, &ctx.root, &repo_name, &state, &open);
+    let folders: Vec<(Option<String>, std::path::PathBuf)> = shprd_server::history::sweep_folders(
+        layout,
+        &ctx.root,
+        &repo_name,
+        &state,
+        &open,
+        &std::collections::BTreeSet::new(),
+    )
+    .into_iter()
+    .map(|swept| (swept.task, swept.folder))
+    .collect();
     if !args.apply {
         let dirs: Vec<std::path::PathBuf> = folders.iter().map(|(_, dir)| dir.clone()).collect();
         let found = shprd_agents::history::find(&history.specs, &history.roots, &dirs);

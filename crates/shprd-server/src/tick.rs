@@ -1603,6 +1603,11 @@ impl Worker {
         };
         let tasks = loaded.resolve(None).tasks();
         if !tasks.auto_clean {
+            // Deleting agent history is its own setting: it does not wait for
+            // the cleanup of worktrees to be on.
+            if tasks.clear_history {
+                self.clear_history_alone(live, report);
+            }
             return;
         }
         let Ok((state, events)) = ledger::load(&self.repo) else {
@@ -1742,6 +1747,7 @@ impl Worker {
             && let Some(name) = repo_name.as_deref()
         {
             self.clear_finished_history(&state, &ready, &layout, name, report);
+            self.clear_decided_reviews(&state, &layout, name);
         }
         let keep: BTreeSet<String> = if state.finished {
             BTreeSet::new()
@@ -1767,6 +1773,25 @@ impl Worker {
         }
     }
 
+    /// The history deletions alone, for a repository whose `tasks.auto_clean` is
+    /// off but whose `tasks.clear_history` is on.
+    fn clear_history_alone(&self, live: &BTreeSet<String>, report: &mut TickReport) {
+        let Ok((state, _)) = ledger::load(&self.repo) else {
+            return;
+        };
+        let Some(name) = self
+            .repo
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            return;
+        };
+        let layout = Layout::from_settings(&self.home, &self.repo);
+        let ready = clean::eligible(&state, live, SystemClock.now_ms());
+        self.clear_finished_history(&state, &ready, &layout, &name, report);
+        self.clear_decided_reviews(&state, &layout, &name);
+    }
+
     /// Deletes the session history the agent programs kept for the folders of the
     /// tasks in `ready` (landed or dropped, nothing running), and, once, for every
     /// earlier task that landed or was dropped.
@@ -1789,26 +1814,27 @@ impl Worker {
         let mut done = crate::history::Done::read(&self.state_dir, &self.repo);
         let before = done.clone();
         let mut folders: Vec<(Option<String>, PathBuf)> = Vec::new();
+        let mut ledgers: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         let mut taken: BTreeSet<PathBuf> = BTreeSet::new();
-        let mut add = |task: Option<String>, folder: PathBuf, done: &crate::history::Done| {
-            if !done.folders.contains(&folder.display().to_string()) && taken.insert(folder.clone())
-            {
-                folders.push((task, folder));
+        // Every pass looks at the open run's finished tasks and at every closed
+        // run's ledger not yet swept clean: a run archived after an earlier pass
+        // is found, and a folder that was waiting or failed is tried again.
+        for swept in
+            crate::history::sweep_folders(layout, &self.repo, repo_name, state, ready, &done.runs)
+        {
+            if let Some(ledger) = &swept.ledger {
+                ledgers
+                    .entry(ledger.clone())
+                    .or_default()
+                    .push(swept.folder.clone());
             }
-        };
-        if done.swept {
-            for folder in shprd_git::history::task_folders(layout, repo_name, state, ready) {
-                let owner = shprd_git::history::owner_of(&folder, ready);
-                add(owner, folder, &done);
-            }
-        } else {
-            for (task, folder) in
-                crate::history::sweep_folders(layout, &self.repo, repo_name, state, ready)
+            if !done.folders.contains(&swept.folder.display().to_string())
+                && taken.insert(swept.folder.clone())
             {
-                add(task, folder, &done);
+                folders.push((swept.task, swept.folder));
             }
         }
-        if folders.is_empty() && done.swept {
+        if folders.is_empty() && ledgers.is_empty() {
             return;
         }
         let pass = history.clear(layout, repo_name, &folders);
@@ -1836,7 +1862,73 @@ impl Worker {
                 done.folders.insert(folder.display().to_string());
             }
         }
-        done.swept = true;
+        for (ledger, held) in ledgers {
+            if held.iter().all(|folder| !pass.waiting.contains(folder)) {
+                done.runs.insert(ledger);
+            }
+        }
+        if done != before
+            && let Err(err) = done.write(&self.state_dir)
+        {
+            tracing::warn!(%err, "could not write the agent history record");
+        }
+    }
+
+    /// Deletes the history of every reviewer whose verdict is recorded, whichever
+    /// verb or process recorded it, and again on later passes for a record that was
+    /// too fresh or would not delete. Folders found gone are remembered.
+    fn clear_decided_reviews(&self, state: &RunState, layout: &Layout, repo_name: &str) {
+        let Some(history) = &self.history else {
+            return;
+        };
+        let Some(run) = state.run.as_ref() else {
+            return;
+        };
+        let mut done = crate::history::Done::read(&self.state_dir, &self.repo);
+        let before = done.clone();
+        let mut folders: Vec<(Option<String>, PathBuf)> = Vec::new();
+        for task in state.tasks.values() {
+            for attempt in &task.attempts {
+                let decided = !attempt.reviews.is_empty()
+                    && attempt
+                        .gates
+                        .iter()
+                        .any(|gate| gate.gate == shprd_core::gate::REVIEW_GATE);
+                if !decided {
+                    continue;
+                }
+                for folder in shprd_git::history::review_folders(
+                    layout,
+                    repo_name,
+                    &run.run_id,
+                    &task.id,
+                    attempt.n,
+                ) {
+                    if !done.folders.contains(&folder.display().to_string()) {
+                        folders.push((Some(task.id.clone()), folder));
+                    }
+                }
+            }
+        }
+        if folders.is_empty() {
+            return;
+        }
+        let pass = history.clear(layout, repo_name, &folders);
+        for cleared in &pass.cleared {
+            let task = cleared.task.clone().unwrap_or_default();
+            match (&cleared.result, cleared.event()) {
+                (Ok(()), Some(event)) => self.record_cleanup(vec![event], &task),
+                (Err(error), _) => {
+                    tracing::warn!(%task, history = %cleared.found.describe(), %error, "a reviewer's history could not be deleted")
+                }
+                _ => {}
+            }
+        }
+        for (_, folder) in &folders {
+            if !pass.waiting.contains(folder) {
+                done.folders.insert(folder.display().to_string());
+            }
+        }
         if done != before
             && let Err(err) = done.write(&self.state_dir)
         {
