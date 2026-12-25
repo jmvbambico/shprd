@@ -2147,6 +2147,18 @@ impl ResolvedRole {
     /// own defaults. A program is listed once: a later line naming it again is
     /// ignored, because a task picks a line by its program.
     pub fn lines(&self) -> Vec<WorkerLine> {
+        self.lines_with(false)
+    }
+
+    /// Like [`Self::lines`], but a program may be listed again with another
+    /// model: a line is dropped only when its program *and* model repeat. A
+    /// reviewer is picked by position down this list, so a rate-limited
+    /// `pi`/GLM line is followed by the `pi`/DeepSeek line that comes after it.
+    pub fn model_lines(&self) -> Vec<WorkerLine> {
+        self.lines_with(true)
+    }
+
+    fn lines_with(&self, by_model: bool) -> Vec<WorkerLine> {
         let mut lines: Vec<WorkerLine> = Vec::new();
         // The role's own `agent` is always the first line, whatever layer set it:
         // `agents` only lists what follows when it cannot run.
@@ -2172,7 +2184,9 @@ impl ResolvedRole {
         };
         for text in more {
             if let Some(line) = WorkerLine::parse(text)
-                && !lines.iter().any(|kept| kept.agent == line.agent)
+                && !lines
+                    .iter()
+                    .any(|kept| kept.agent == line.agent && (!by_model || kept.model == line.model))
             {
                 lines.push(line);
             }
