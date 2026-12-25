@@ -43,7 +43,7 @@ pub fn is_task_folder(layout: &Layout, repo_name: &str, path: &Path) -> bool {
     if let Some(parts) = resolved
         .strip_prefix(&worktrees)
         .ok()
-        .and_then(|rest| names(rest))
+        .and_then(names)
         && let [run, task] = parts.as_slice()
     {
         return worktree::valid_id(repo_name)
@@ -54,7 +54,7 @@ pub fn is_task_folder(layout: &Layout, repo_name: &str, path: &Path) -> bool {
     let Some(parts) = resolved
         .strip_prefix(&reviews)
         .ok()
-        .and_then(|rest| names(rest))
+        .and_then(names)
     else {
         return false;
     };

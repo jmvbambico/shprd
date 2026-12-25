@@ -645,6 +645,7 @@ mod tests {
                 apply: true,
                 archive_days: None,
                 closed_runs: false,
+                history: false,
             };
             if let Err(err) = plan_verb(&self.ctx, &args, Some(&self.home)) {
                 panic!("apply: {err}");
@@ -656,6 +657,7 @@ mod tests {
                 apply: false,
                 archive_days: None,
                 closed_runs: false,
+                history: false,
             };
             if let Err(err) = plan_verb(&self.ctx, &args, Some(&self.home)) {
                 panic!("dry run: {err}");
@@ -790,6 +792,7 @@ mod tests {
                 apply,
                 archive_days: None,
                 closed_runs: true,
+                history: false,
             };
             if let Err(err) = plan_verb(&fixture.ctx, &args, Some(&fixture.home)) {
                 panic!("closed-runs: {err}");
@@ -837,6 +840,7 @@ mod tests {
                 apply: true,
                 archive_days: None,
                 closed_runs: false,
+                history: false,
             };
             let _ = tx.send(plan_verb(&ctx, &args, Some(&home)).is_ok());
         });
@@ -1091,6 +1095,7 @@ mod tests {
             apply: true,
             archive_days: None,
             closed_runs: false,
+            history: false,
         };
         assert!(
             plan_verb(&fixture.ctx, &args, Some(&fixture.home)).is_err(),
