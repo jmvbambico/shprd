@@ -556,6 +556,15 @@ pub enum ResourceKind {
     /// kept this ledger, and a finished run can record no creation. The plan is
     /// what proves the folder is shprd's own; the removal is its audit trail.
     ReviewPackets,
+    /// The session history an agent program kept for one task folder.
+    ///
+    /// A harness keeps a conversation record for the folder it ran in (Claude's
+    /// `~/.claude/projects/<folder>`, pi's session folder, the Codex rollouts and
+    /// database rows that name the folder). The name is `<program>: <what was
+    /// deleted>`. It is never in the ledger before it goes: the plan proves the
+    /// folder is a task's own worktree or review folder, and the removal is the
+    /// audit trail, as for [`ResourceKind::ReviewPackets`].
+    HarnessHistory,
 }
 
 /// Where a review verdict came from: the reviewer, and the findings it decided.

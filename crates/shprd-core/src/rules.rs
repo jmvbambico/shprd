@@ -1630,7 +1630,7 @@ fn check_task_approved(
 /// of service, so it needs one that is still `Live`: archiving twice is a
 /// mistake in the plan, not a no-op.
 ///
-/// A [`ResourceKind::ReviewPackets`] removal is the one exception: the folder's
+/// A [`ResourceKind::ReviewPackets`] or [`ResourceKind::HarnessHistory`] removal is the exception: the folder's
 /// path comes from the layout and a validated run id, so the janitor's plan —
 /// not the ledger — is what proves it is shprd's own. shprd wrote packets there
 /// before it kept a record of them, and a run that has finished may record no
@@ -1696,7 +1696,13 @@ fn check_resource(
             }),
             // Nothing to close, but the removal is still the record of a
             // cleanup the plan proved was shprd's own.
-            None if kind == ResourceKind::ReviewPackets => Ok(()),
+            None if matches!(
+                kind,
+                ResourceKind::ReviewPackets | ResourceKind::HarnessHistory
+            ) =>
+            {
+                Ok(())
+            }
             None => Err(RuleError::ResourceUnknown {
                 kind,
                 name: name.to_string(),

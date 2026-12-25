@@ -15,6 +15,7 @@ pub mod env;
 pub mod exhausted;
 pub mod families;
 pub mod harness;
+pub mod history;
 pub mod models;
 pub mod quota;
 pub mod roles;
