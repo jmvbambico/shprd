@@ -11,7 +11,11 @@ import kilo from "../../data/program-icons/kilo.svg?raw";
 import opencode from "../../data/program-icons/opencode.svg?raw";
 import pi from "../../data/program-icons/pi.svg?raw";
 
-const FILES: Record<string, string> = { antigravity, claude, codex, kilo, opencode, pi };
+// The icon is decoration beside the program's name, so a `<title>` in a file is dropped:
+// it would read as a second copy of the name in the row's text.
+const FILES: Record<string, string> = Object.fromEntries(
+  Object.entries({ antigravity, claude, codex, kilo, opencode, pi }).map(([id, svg]) => [id, svg.replace(/<title>.*?<\/title>/s, "")]),
+);
 
 /** The harness id of a program: `claude/opus` and `claude` are both `claude`. */
 export function programId(program: string | null | undefined): string {

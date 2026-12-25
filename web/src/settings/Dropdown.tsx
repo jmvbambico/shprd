@@ -13,6 +13,8 @@
 
 import { useEffect, useRef, useState } from "react";
 
+import { ProgramIcon } from "../ProgramIcon";
+
 import {
   chooseModel,
   fastOffered,
@@ -226,7 +228,10 @@ export function ModelMenu({
         disabled={disabled}
         onClick={openMenu}
       >
-        <span>{shown}</span>
+        <span className="pop-shown">
+          {sel.agent ? <ProgramIcon program={sel.agent} /> : null}
+          {shown}
+        </span>
         <span className="pop-chevron" aria-hidden="true">
           ⌄
         </span>
@@ -242,6 +247,7 @@ export function ModelMenu({
               aria-label="Program"
               onClick={() => setProgOpen(!progOpen)}
             >
+              {active ? <ProgramIcon program={active} /> : null}
               <span className="mm-program-name">
                 {active ? menus.programs[active]!.name : SELECT_HARNESS}
               </span>
@@ -297,6 +303,7 @@ export function ModelMenu({
                         setProgOpen(false);
                       }}
                     >
+                      <ProgramIcon program={id} />
                       <span className="pop-row-label">{menus.programs[id]!.name}</span>
                       {reason !== null ? <span className="pop-row-hint">{reason}</span> : null}
                       <span className="pop-check" aria-hidden="true">
