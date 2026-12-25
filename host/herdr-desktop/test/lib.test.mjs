@@ -915,6 +915,7 @@ test("the login password rows ask for what each change needs, and the user key i
   });
   assert.equal(await readUserKey(), null, "an unreadable file is no key");
   assert.ok(needsUserKey("task.accept") && needsUserKey("task.override") && needsUserKey("run.start"));
+  for (const kind of ["run.start", "run.close", "run.end", "run.approve_pr"]) assert.ok(needsUserKey(kind), kind);
   assert.ok(!needsUserKey("task.drop") && !needsUserKey("task.send_back") && !needsUserKey(undefined));
   // The merge mode and a role's permission are the person's own decision too (NS2).
   assert.ok(settingNeedsUserKey("tasks.merge") && settingNeedsUserKey("roles.worker.perm"));
@@ -953,6 +954,38 @@ test("putSetting with no user key says where to set the password, not 'enter it 
     assert.equal(err.message, NO_USER_KEY);
     return true;
   });
+});
+
+test("SHP-44: the run verbs send the desktop key, and a refusal says what is missing, never 'enter your password'", async () => {
+  const doFetch = oneService({
+    "/api/action": (_url, init) =>
+      init.headers?.["x-shprd-desktop-key"]
+        ? { body: { ok: true } }
+        : { status: 401, body: { code: "reauth", message: "enter your password again to do this" } },
+  });
+  forgetRegistered();
+  const { client } = await attach(null, { fetch: doFetch, folder: "/work/shop", register: true });
+  const { userKeyFile, desktopKeyFile } = await import("../mods/lib/userkey.js");
+  const { NO_DESKTOP_KEY } = await import("../mods/lib/client.js");
+  const bodies = [
+    { kind: "run.start", run_id: "r2099" },
+    { kind: "run.close" },
+    { kind: "run.end", tasks: [] },
+    { kind: "run.approve_pr", head: "0123456" },
+  ];
+  herdr.FILES.delete(desktopKeyFile(userKeyFile()));
+  herdr.FILES.delete(userKeyFile());
+  for (const body of bodies) {
+    await assert.rejects(client.action(body), (err) => {
+      assert.equal(err.message, NO_DESKTOP_KEY, body.kind);
+      assert.doesNotMatch(err.message, /again|password prompt/);
+      return true;
+    });
+  }
+  herdr.putFile(desktopKeyFile(userKeyFile()), "dk2099\n");
+  for (const body of bodies) assert.deepEqual(await client.action(body), { ok: true }, body.kind);
+  const sent = doFetch.calls.filter((c) => c.url.includes("/api/action")).pop();
+  assert.equal(sent.init.headers["x-shprd-desktop-key"], "dk2099");
 });
 
 test("answerAsk carries the user key, and says where to set the password without one", async () => {

@@ -904,10 +904,19 @@ mod tests {
             "a second process's pass waits rather than racing"
         );
         drop(held);
-        assert!(
-            second.try_lock().is_ok(),
-            "and takes it once the first is done"
-        );
+        // The release is the OS's to complete, so wait for it with a bound
+        // rather than assuming it has landed by the next instruction.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let taken = loop {
+            if second.try_lock().is_ok() {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(taken, "and takes it once the first is done");
     }
 
     #[test]

@@ -10,6 +10,8 @@ import { defineConfig } from "vitest/config";
  * `// @vitest-environment jsdom` and run in a DOM of their own instead.
  */
 export default defineConfig({
+  // The program logos are the repo's shared `data/program-icons/`, outside `web/`.
+  server: { fs: { allow: [".."] } },
   test: {
     environment: "node",
     include: ["src/**/*.test.{ts,tsx}"],

@@ -77,6 +77,21 @@ pub(crate) fn agent_roots(engine_home: &Path) -> shprd_agents::transcript::Roots
     }
 }
 
+/// Where the agent programs keep their history, read from the harness
+/// definitions the binary resolved; `None` for a record-only pass or when the
+/// definitions cannot be read.
+pub(crate) fn harness_history(home: &Path) -> Option<shprd_server::history::HarnessHistory> {
+    if record_only() {
+        return None;
+    }
+    let specs = crate::ctx::resolve_data_dir().harness_specs().ok()?;
+    Some(shprd_server::history::HarnessHistory {
+        specs,
+        roots: agent_roots(home),
+        quiet: shprd_server::history::QUIET,
+    })
+}
+
 /// Runs one advance pass.
 pub fn tick_verb(ctx: &Ctx, args: &TickArgs, home: Option<&Path>) -> Result<(), CliError> {
     let home = resolve_home(home)?;
@@ -336,6 +351,7 @@ pub(crate) fn worker_with_hub(
         } else {
             Some(shprd_server::disk::df_free_space())
         },
+        history: harness_history(home),
     })
 }
 

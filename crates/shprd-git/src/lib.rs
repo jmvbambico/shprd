@@ -10,6 +10,7 @@ pub mod forge;
 pub mod forge_cache;
 pub mod gate;
 pub mod git;
+pub mod history;
 pub mod integrate;
 pub mod janitor;
 pub mod land;

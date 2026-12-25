@@ -615,6 +615,9 @@ export async function press(owner, { kind, tasks, send, extra = {} }) {
 /** What a card says when no login password was set in Settings yet (SHP-124). */
 export const NO_USER_KEY = "A password must be set in Settings first to answer this here.";
 
+/** What a run-strip press says when the desktop has no key to send (the service has not written it yet). */
+export const NO_DESKTOP_KEY = "This window has no key yet: restart the shprd service to press this here.";
+
 /** The terminal the one service runs in (`hc` takes 1-32 of `a-z 0-9 - _`). */
 export const SERVICE_TERMINAL = "shprd-service";
 
@@ -1258,7 +1261,16 @@ export class Client {
     const headers = needsUserKey(payload?.kind) ? await acceptHeaders(this.record?.userKey || userKeyFile()) : null;
     // A spawn verb answers when the agent is up (up to a minute), so its write waits that long.
     const writeWait = optimistic.SPAWN_KINDS.has(payload?.kind) ? optimistic.SPAWN_WRITE_MS : WRITE_WAIT;
-    return this.call("POST", "/api/action", { body: payload, headers, writeWait });
+    try {
+      return await this.call("POST", "/api/action", { body: payload, headers, writeWait });
+    } catch (err) {
+      // A refused run-strip press says what is missing in one line, never "enter your
+      // password again" (the desktop has no prompt for it).
+      if (headers === null && err?.code === "reauth" && String(payload?.kind ?? "").startsWith("run.") && needsUserKey(payload.kind)) {
+        throw new ServiceError(NO_DESKTOP_KEY, { status: err.status ?? 401, code: "no-user-key" });
+      }
+      throw err;
+    }
   }
 
   /** `POST /api/action` `need.dismiss`: take one notice or decision card off the board. */

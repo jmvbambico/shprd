@@ -17,6 +17,8 @@ export default defineConfig({
     emptyOutDir: true,
   },
   server: {
+    // The program logos (`data/program-icons/`) and the Graph's `mods/lib/tree.js` sit outside `web/`.
+    fs: { allow: [".."] },
     proxy: {
       "/api": "http://127.0.0.1:7787",
     },

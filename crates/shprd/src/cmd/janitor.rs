@@ -49,6 +49,9 @@ pub fn plan_verb(
     if args.closed_runs {
         return closed_runs_verb(ctx, args, &layout, home);
     }
+    if args.history {
+        return history_verb(ctx, args, &layout, home);
+    }
     let (state, events) = ctx.load()?;
     // A plan without a run would be empty; say so instead of printing nothing.
     let run = run_id(&state)?;
@@ -124,6 +127,107 @@ pub fn plan_verb(
     if failures > 0 {
         return Err(CliError::other(anyhow!(
             "{failures} janitor action(s) failed; the rest were applied"
+        )));
+    }
+    Ok(())
+}
+
+/// `shprd janitor --history`: lists, or with `--apply` deletes, the session
+/// history the agent programs kept for the folders of tasks that landed or were
+/// dropped. It is the one-time sweep the service also runs by itself, on demand.
+fn history_verb(
+    ctx: &Ctx,
+    args: &JanitorArgs,
+    layout: &Layout,
+    home: Option<&Path>,
+) -> Result<(), CliError> {
+    let home = resolve_home(home)?;
+    let loaded = shprd_core::settings::Loaded::read(&home, Some(&ctx.root))
+        .map_err(|err| CliError::other(anyhow!(err).context("loading the settings")))?;
+    if !loaded.resolve(None).tasks().clear_history {
+        println!("tasks.clear_history is off: no agent history is deleted");
+        return Ok(());
+    }
+    let specs = crate::ctx::resolve_data_dir()
+        .harness_specs()
+        .map_err(|err| CliError::other(anyhow!(err).context("reading the harness definitions")))?;
+    let history = shprd_server::history::HarnessHistory {
+        specs,
+        roots: crate::cmd::tick::agent_roots(&home),
+        quiet: shprd_server::history::QUIET,
+    };
+    let (state, _) = ctx.load()?;
+    let repo_name = crate::cmd::land::repo_name(ctx)?;
+    let open = shprd_git::history::spent_tasks(&state);
+    let folders: Vec<(Option<String>, std::path::PathBuf)> = shprd_server::history::sweep_folders(
+        layout,
+        &ctx.root,
+        &repo_name,
+        &state,
+        &open,
+        &std::collections::BTreeSet::new(),
+    )
+    .into_iter()
+    .map(|swept| (swept.task, swept.folder))
+    .collect();
+    if !args.apply {
+        let dirs: Vec<std::path::PathBuf> = folders.iter().map(|(_, dir)| dir.clone()).collect();
+        let found = shprd_agents::history::find(&history.specs, &history.roots, &dirs);
+        let lines: Vec<String> = found.iter().map(|item| item.describe()).collect();
+        if ctx.json {
+            println!("{}", json!({ "history": lines }));
+        } else if lines.is_empty() {
+            println!("no agent history of finished tasks to delete");
+        } else {
+            for line in &lines {
+                println!("delete {line}");
+            }
+        }
+        return Ok(());
+    }
+    let repo = run_id(&state).ok().map(|_| ctx.root.clone());
+    let _lock = match repo {
+        Some(_) => Some(run_lock::lock_run_in(
+            &home,
+            &ctx.root,
+            &repo_name,
+            &run_id(&state)?,
+        )?),
+        None => None,
+    };
+    let pass = history.clear(layout, &repo_name, &folders);
+    let (mut deleted, mut failures) = (0u32, 0u32);
+    for cleared in &pass.cleared {
+        match (&cleared.result, cleared.event()) {
+            (Ok(()), Some(event)) => {
+                deleted = deleted.saturating_add(1);
+                if let Err(err) = ctx.commit_batch(vec![event]).map(|events| {
+                    for event in events {
+                        let _ = emit(ctx, &event);
+                    }
+                }) {
+                    failures = failures.saturating_add(1);
+                    eprintln!(
+                        "error: {}: recording failed: {err}",
+                        cleared.found.describe()
+                    );
+                }
+            }
+            (Err(err), _) => {
+                failures = failures.saturating_add(1);
+                eprintln!("error: {}: {err}", cleared.found.describe());
+            }
+            _ => {}
+        }
+    }
+    if ctx.json {
+        println!("{}", json!({ "deleted": deleted, "failed": failures }));
+    } else {
+        println!("deleted {deleted} piece(s) of agent history");
+    }
+    if failures > 0 {
+        return Err(CliError::other(anyhow!(
+            "{failures} history deletion(s) failed; the rest were applied"
         )));
     }
     Ok(())
@@ -550,6 +654,7 @@ mod tests {
                 apply: true,
                 archive_days: None,
                 closed_runs: false,
+                history: false,
             };
             if let Err(err) = plan_verb(&self.ctx, &args, Some(&self.home)) {
                 panic!("apply: {err}");
@@ -561,6 +666,7 @@ mod tests {
                 apply: false,
                 archive_days: None,
                 closed_runs: false,
+                history: false,
             };
             if let Err(err) = plan_verb(&self.ctx, &args, Some(&self.home)) {
                 panic!("dry run: {err}");
@@ -695,6 +801,7 @@ mod tests {
                 apply,
                 archive_days: None,
                 closed_runs: true,
+                history: false,
             };
             if let Err(err) = plan_verb(&fixture.ctx, &args, Some(&fixture.home)) {
                 panic!("closed-runs: {err}");
@@ -742,6 +849,7 @@ mod tests {
                 apply: true,
                 archive_days: None,
                 closed_runs: false,
+                history: false,
             };
             let _ = tx.send(plan_verb(&ctx, &args, Some(&home)).is_ok());
         });
@@ -996,6 +1104,7 @@ mod tests {
             apply: true,
             archive_days: None,
             closed_runs: false,
+            history: false,
         };
         assert!(
             plan_verb(&fixture.ctx, &args, Some(&fixture.home)).is_err(),

@@ -553,6 +553,15 @@ pub struct JanitorArgs {
     /// uncommitted changes stays. Without `--apply` nothing is changed.
     #[arg(long = "closed-runs")]
     pub closed_runs: bool,
+    /// Delete the session history the agent programs kept for the worktrees and
+    /// review folders of every task that landed or was dropped, in the open run and
+    /// in closed ones, instead of the usual plan.
+    ///
+    /// A folder that is not exactly one of a task's own is never touched, and a
+    /// record written in the last two minutes is left. It does nothing while
+    /// `tasks.clear_history` is off. Without `--apply` it only lists what would go.
+    #[arg(long = "history", conflicts_with = "closed_runs")]
+    pub history: bool,
 }
 
 /// Arguments for `restore`.

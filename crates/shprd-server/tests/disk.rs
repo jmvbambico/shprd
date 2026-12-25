@@ -162,6 +162,7 @@ impl Fixture {
             hub: Hub::new(),
             news: None,
             free_space: Some(reader),
+            history: None,
         }
     }
 

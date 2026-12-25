@@ -2106,7 +2106,7 @@ async fn the_user_key_lands_a_task_and_without_it_the_token_never_does() {
 }
 
 #[tokio::test]
-async fn the_desktop_key_accepts_and_overrides_with_no_password_but_nothing_else() {
+async fn the_desktop_key_takes_accept_override_and_the_run_verbs_with_no_password() {
     let fixture = Fixture::new();
     // No login password at all: the desktop window still works, the web does not.
     shprd_remote::PasswordStore::new(fixture._state.path())
@@ -2119,8 +2119,13 @@ async fn the_desktop_key_accepts_and_overrides_with_no_password_but_nothing_else
     for body in [
         json!({"kind": "task.accept", "task": "T9"}),
         json!({"kind": "task.override", "task": "T9", "reason": "r"}),
+        json!({"kind": "run.start", "run_id": "r2099"}),
+        json!({"kind": "run.close"}),
+        json!({"kind": "run.end", "tasks": []}),
+        json!({"kind": "run.approve_pr", "head": "0123456"}),
     ] {
-        // The bearer token alone, or a made-up desktop key, is still refused.
+        // The bearer token alone, or a made-up desktop key, is still refused: the
+        // web board and any remote door carry no desktop key, so they still ask.
         for given in ["", "made up"] {
             let refused = fixture
                 .act_with(body.clone(), &[("x-shprd-desktop-key", given.to_string())])
@@ -2128,7 +2133,7 @@ async fn the_desktop_key_accepts_and_overrides_with_no_password_but_nothing_else
             assert_eq!(refused.status, StatusCode::UNAUTHORIZED, "{body} {given:?}");
             assert_eq!(refused.json()["code"], "reauth");
         }
-        // The desktop key passes the second factor (the engine then says T9 is unknown).
+        // The desktop key passes the second factor (the engine then answers on its own).
         let reply = fixture
             .act_with(body.clone(), &[("x-shprd-desktop-key", key.clone())])
             .await;
@@ -2139,14 +2144,6 @@ async fn the_desktop_key_accepts_and_overrides_with_no_password_but_nothing_else
             reply.body
         );
     }
-    // It stands for Accept and Override only: starting a run still needs the password.
-    let run = fixture
-        .act_with(
-            json!({"kind": "run.start", "run_id": "r1"}),
-            &[("x-shprd-desktop-key", key)],
-        )
-        .await;
-    assert_eq!(run.status, StatusCode::UNAUTHORIZED, "{:?}", run.body);
 }
 
 /// Fails task `T1`'s review at its branch's tip with a round left for nobody:

@@ -160,11 +160,16 @@ pub fn seed_dir(layout: &Layout, repo_name: &str, name: &str) -> PathBuf {
 /// Copies `from` to `to` as a copy-on-write clone (`cp -c`); false when the
 /// filesystem cannot clone (not APFS) or the copy failed, leaving nothing at `to`.
 fn clone_dir(from: &Path, to: &Path) -> bool {
+    clone_with(from, to, "-cR")
+}
+
+/// [`clone_dir`] with the `cp` flags given (`-cRp` also keeps file times).
+fn clone_with(from: &Path, to: &Path, flags: &str) -> bool {
     let done = to
         .parent()
         .is_some_and(|p| std::fs::create_dir_all(p).is_ok())
         && std::process::Command::new("cp")
-            .arg("-cR")
+            .arg(flags)
             .arg(from)
             .arg(to)
             .stdin(std::process::Stdio::null())
@@ -186,6 +191,106 @@ fn seed(layout: &Layout, repo_name: &str, name: &str, folder: &Path) {
     if !folder.exists() && from.is_dir() && inside_root(&layout.root, folder) {
         clone_dir(&from, folder);
     }
+}
+
+/// How a review copy's build output was seeded ([`seed_review_copy`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewSeed {
+    /// The copy's `target` is a clone of the task's build folder.
+    Seeded,
+    /// No build to start from, or the filesystem cannot clone: the copy's
+    /// build starts empty.
+    Empty,
+    /// The task's build was cloned and dropped: its fingerprints are newer than
+    /// the copy's checkout, so cargo would have trusted binaries of other sources.
+    Stale,
+}
+
+/// The folder holding the build output of the task's own worktree for build
+/// folder `name` (`cargo_target_dir`), seeded or not.
+pub fn task_build_dir(
+    layout: &Layout,
+    repo_name: &str,
+    run: &str,
+    task: &str,
+    name: &str,
+) -> PathBuf {
+    task_dir(layout, repo_name, run, task).join(name)
+}
+
+/// Seeds the build output of a reviewer's disposable `copy` (cargo's `target`
+/// folder in it) from `task_build`, the task's own build folder: a
+/// copy-on-write clone that keeps file times, so cargo reuses the dependencies
+/// and rebuilds only the task's own crates. The copy's build output is in the
+/// copy, so discarding the copy removes it and the janitor counts its size.
+///
+/// A clone whose fingerprints are newer than the copy's checkout is dropped
+/// ([`ReviewSeed::Stale`]); off APFS, or with no task build, nothing is made.
+pub fn seed_review_copy(task_build: &Path, copy: &Path) -> ReviewSeed {
+    let target = copy.join("target");
+    if !task_build.is_dir() || target.exists() {
+        return ReviewSeed::Empty;
+    }
+    if !clone_with(task_build, &target, "-cRp") {
+        return ReviewSeed::Empty;
+    }
+    let checkout = oldest_source_time(copy);
+    match (newest_fingerprint_time(&target), checkout) {
+        (Some(print), Some(source)) if print > source => {
+            let _ = std::fs::remove_dir_all(&target);
+            ReviewSeed::Stale
+        }
+        _ => ReviewSeed::Seeded,
+    }
+}
+
+/// The oldest modification time of a file in the checkout at `copy`, leaving
+/// out `.git` and the build output.
+fn oldest_source_time(copy: &Path) -> Option<std::time::SystemTime> {
+    let mut oldest: Option<std::time::SystemTime> = None;
+    let mut stack = vec![copy.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                if name != ".git" && !(dir == copy && name == "target") {
+                    stack.push(entry.path());
+                }
+            } else if meta.is_file()
+                && let Ok(time) = meta.modified()
+            {
+                oldest = Some(oldest.map_or(time, |old| old.min(time)));
+            }
+        }
+    }
+    oldest
+}
+
+/// The newest modification time of a cargo fingerprint file under `target`
+/// (`<profile>/.fingerprint/<unit>/<file>`, or `<triple>/<profile>/...` for a
+/// build run with `--target`).
+fn newest_fingerprint_time(target: &Path) -> Option<std::time::SystemTime> {
+    let mut newest: Option<std::time::SystemTime> = None;
+    let mut stack: Vec<(PathBuf, u32)> = vec![(target.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            let inside = dir
+                .ancestors()
+                .any(|a| a.file_name().is_some_and(|n| n == ".fingerprint"));
+            if meta.is_dir() && (inside || depth < 3) {
+                stack.push((path, depth + 1));
+            } else if inside
+                && meta.is_file()
+                && let Ok(time) = meta.modified()
+            {
+                newest = Some(newest.map_or(time, |new| new.max(time)));
+            }
+        }
+    }
+    newest
 }
 
 /// Keeps `folder`, a task's finished build, as the seed of `name`, replacing the
@@ -668,5 +773,107 @@ mod tests {
         assert_eq!(freed.len(), 2);
         assert!(!seed.join("debug/incremental").exists());
         assert_eq!(freed.last().map(|f| f.1), Some(4096));
+    }
+    /// A task build with one fingerprint file stamped `print_age` seconds ago and
+    /// a checkout with one source stamped `source_age` seconds ago.
+    fn review_fixture(print_age: u64, source_age: u64) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        review_fixture_in("debug", print_age, source_age)
+    }
+
+    /// [`review_fixture`] with the profile folder at `profile` below the build
+    /// folder (`debug`, or `<triple>/debug` for a `--target` build).
+    fn review_fixture_in(
+        profile: &str,
+        print_age: u64,
+        source_age: u64,
+    ) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let build = dir.path().join("task-build");
+        let print = build.join(profile).join(".fingerprint").join("unit-1");
+        std::fs::create_dir_all(&print).expect("mkdir");
+        std::fs::write(print.join("lib-unit"), "shprd test").expect("write");
+        std::fs::write(build.join(profile).join("artifact"), "built").expect("write");
+        let ago = |secs: u64| std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+        std::fs::File::options()
+            .write(true)
+            .open(print.join("lib-unit"))
+            .and_then(|f| f.set_modified(ago(print_age)))
+            .expect("stamp");
+        let copy = dir.path().join("copy");
+        std::fs::create_dir_all(copy.join("src")).expect("mkdir");
+        std::fs::write(copy.join("src").join("lib.rs"), "// shprd test").expect("write");
+        std::fs::File::options()
+            .write(true)
+            .open(copy.join("src").join("lib.rs"))
+            .and_then(|f| f.set_modified(ago(source_age)))
+            .expect("stamp");
+        (dir, build, copy)
+    }
+
+    /// Whether this filesystem clones with `cp -c` (APFS); the seeding tests
+    /// have nothing to prove elsewhere.
+    fn can_clone(dir: &Path) -> bool {
+        let from = dir.join("probe-from");
+        std::fs::create_dir_all(&from).expect("mkdir");
+        clone_dir(&from, &dir.join("probe-to"))
+    }
+
+    #[test]
+    fn a_review_copy_is_seeded_from_the_task_build_keeping_file_times() {
+        let (dir, build, copy) = review_fixture(3600, 60);
+        if !can_clone(dir.path()) {
+            return;
+        }
+        assert_eq!(seed_review_copy(&build, &copy), ReviewSeed::Seeded);
+        let seeded = copy.join("target").join("debug");
+        assert!(seeded.join("artifact").is_file());
+        let kept = std::fs::metadata(seeded.join(".fingerprint/unit-1/lib-unit"))
+            .and_then(|m| m.modified())
+            .expect("mtime");
+        let was = std::fs::metadata(build.join("debug/.fingerprint/unit-1/lib-unit"))
+            .and_then(|m| m.modified())
+            .expect("mtime");
+        assert_eq!(kept, was, "file times are kept");
+    }
+
+    #[test]
+    fn a_review_copy_with_no_task_build_starts_empty() {
+        let (dir, _build, copy) = review_fixture(3600, 60);
+        let missing = dir.path().join("nothing-here");
+        assert_eq!(seed_review_copy(&missing, &copy), ReviewSeed::Empty);
+        assert!(!copy.join("target").exists());
+    }
+
+    #[test]
+    fn a_clone_with_fingerprints_newer_than_the_checkout_is_dropped() {
+        let (dir, build, copy) = review_fixture(10, 3600);
+        if !can_clone(dir.path()) {
+            return;
+        }
+        assert_eq!(seed_review_copy(&build, &copy), ReviewSeed::Stale);
+        assert!(!copy.join("target").exists(), "the stale clone is removed");
+    }
+
+    #[test]
+    fn a_triple_layout_clone_with_newer_fingerprints_is_dropped() {
+        let (dir, build, copy) = review_fixture_in("aarch64-apple-darwin/debug", 10, 3600);
+        if !can_clone(dir.path()) {
+            return;
+        }
+        assert_eq!(seed_review_copy(&build, &copy), ReviewSeed::Stale);
+        assert!(!copy.join("target").exists(), "the stale clone is removed");
+    }
+
+    #[test]
+    fn a_triple_layout_clone_older_than_the_checkout_is_kept() {
+        let (dir, build, copy) = review_fixture_in("aarch64-apple-darwin/debug", 3600, 60);
+        if !can_clone(dir.path()) {
+            return;
+        }
+        assert_eq!(seed_review_copy(&build, &copy), ReviewSeed::Seeded);
+        assert!(
+            copy.join("target/aarch64-apple-darwin/debug/artifact")
+                .is_file()
+        );
     }
 }
