@@ -6568,6 +6568,125 @@ fn an_update_that_clashes_is_sent_back_with_the_files_and_what_landed() {
     );
 }
 
+const GENERATED: &str = "version = 1\n\n[tasks]\ngenerated_paths = \"lock.txt\\nsnapshots/**\"\ngenerated_command = \"echo rebuilt > lock.txt\"\n";
+
+/// A task that wrote its own file, `task_files` and a lockfile in one commit,
+/// then `main` moved the lockfile on.
+fn generated_clash(settings: &str, task_files: &[(&str, &str)]) -> Fixture {
+    let fixture = ready_repo(&[]);
+    let tree = fixture.home.join("wt-A");
+    let branch = "shprd/r1/A";
+    git_in(
+        &fixture.repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            branch,
+            &tree.display().to_string(),
+            "main",
+        ],
+    );
+    std::fs::write(tree.join("a.txt"), "a\n").expect("work");
+    std::fs::write(tree.join("lock.txt"), "task's lock\n").expect("lock");
+    for (file, body) in task_files {
+        std::fs::write(tree.join(file), body).expect("work");
+    }
+    git_in(&tree, &["add", "."]);
+    git_in(&tree, &["commit", "-m", "work of A"]);
+    let sha = git_in(&tree, &["rev-parse", "HEAD"]);
+    let seq = fixture.events().len() as u64 + 1;
+    for event in ready_task(seq, "A", &sha, &tree.display().to_string(), branch, 1) {
+        if !matches!(event.kind, EventKind::TaskPrOpened { .. }) {
+            append(&fixture, event.actor, event.kind);
+        }
+    }
+    main_moves(&fixture, "lock.txt", "base's lock\n");
+    fixture.settings(settings);
+    fixture
+}
+
+#[test]
+fn a_clash_only_in_generated_files_is_rebuilt_checked_and_landed_with_no_worker() {
+    let fixture = generated_clash(GENERATED, &[]);
+    // The check passes only on the rebuilt lockfile with the task's own work.
+    let worker = update_worker(&fixture, &["grep -q rebuilt lock.txt && test -f a.txt"]);
+    tick_until_landed(&fixture, &worker, &["A"], 6);
+    let state = fixture.state();
+    assert_eq!(
+        state.tasks["A"].status,
+        shprd_core::state::TaskStatus::Integrated,
+        "{:?}",
+        fixture.events().iter().map(|e| &e.kind).collect::<Vec<_>>()
+    );
+    assert_eq!(state.tasks["A"].attempts.len(), 1, "no new attempt");
+    assert!(gate_findings(&fixture, "integrate").is_empty());
+    assert!(gate_findings(&fixture, "ci").is_empty());
+    assert!(state.escalations.is_empty(), "{:?}", state.escalations);
+    assert_eq!(
+        std::fs::read_to_string(fixture.repo.join("lock.txt")).expect("lock on main"),
+        "rebuilt\n"
+    );
+    assert!(
+        fixture.repo.join("a.txt").exists(),
+        "the task's work landed"
+    );
+}
+
+#[test]
+fn a_clash_in_generated_and_other_files_goes_to_the_normal_clash_handling() {
+    let fixture = generated_clash(GENERATED, &[("shared.txt", "mine\n")]);
+    main_moves(&fixture, "shared.txt", "theirs\n");
+    let before = git_in(&fixture.repo, &["rev-parse", "shprd/r1/A"]);
+    let worker = update_worker(&fixture, &[]);
+    let _ = worker.tick();
+    let clashes = gate_findings(&fixture, "integrate");
+    assert_eq!(clashes.len(), 1, "{clashes:?}");
+    assert!(clashes[0].contains("shared.txt"), "{clashes:?}");
+    assert_eq!(git_in(&fixture.repo, &["rev-parse", "shprd/r1/A"]), before);
+}
+
+#[test]
+fn a_generated_clash_is_not_rebuilt_while_the_setting_is_empty() {
+    let fixture = generated_clash("version = 1\n", &[]);
+    let worker = update_worker(&fixture, &[]);
+    let _ = worker.tick();
+    let clashes = gate_findings(&fixture, "integrate");
+    assert_eq!(clashes.len(), 1, "{clashes:?}");
+    assert!(clashes[0].contains("lock.txt"), "{clashes:?}");
+}
+
+#[test]
+fn a_failing_rebuild_command_falls_back_to_the_clash_handling_and_says_why() {
+    let settings = "version = 1\n\n[tasks]\ngenerated_paths = \"lock.txt\"\ngenerated_command = \"echo REBUILD-BOOM; exit 4\"\n";
+    let fixture = generated_clash(settings, &[]);
+    let before = git_in(&fixture.repo, &["rev-parse", "shprd/r1/A"]);
+    let worker = update_worker(&fixture, &[]);
+    let _ = worker.tick();
+    let clashes = gate_findings(&fixture, "integrate");
+    assert_eq!(clashes.len(), 1, "{clashes:?}");
+    assert!(clashes[0].contains("rebuilding them failed"), "{clashes:?}");
+    assert!(clashes[0].contains("REBUILD-BOOM"), "{clashes:?}");
+    assert_eq!(git_in(&fixture.repo, &["rev-parse", "shprd/r1/A"]), before);
+    assert!(
+        git_in(&fixture.home.join("wt-A"), &["status", "--porcelain"]).is_empty(),
+        "the worktree is clean again"
+    );
+}
+
+#[test]
+fn failing_checks_on_a_rebuilt_clash_fall_back_to_the_clash_handling_and_say_why() {
+    let fixture = generated_clash(GENERATED, &[]);
+    let before = git_in(&fixture.repo, &["rev-parse", "shprd/r1/A"]);
+    let worker = update_worker(&fixture, &["echo CHECK-BOOM; exit 1"]);
+    let _ = worker.tick();
+    let clashes = gate_findings(&fixture, "integrate");
+    assert_eq!(clashes.len(), 1, "{clashes:?}");
+    assert!(clashes[0].contains("the checks failed"), "{clashes:?}");
+    assert!(clashes[0].contains("CHECK-BOOM"), "{clashes:?}");
+    assert_eq!(git_in(&fixture.repo, &["rev-parse", "shprd/r1/A"]), before);
+}
+
 /// Like [`ready_repo`], but each task is still being worked on: spawned, with
 /// a commit on its branch, and nothing handed in.
 fn running_repo(tasks: &[(&str, &str, &str)]) -> Fixture {

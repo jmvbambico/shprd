@@ -755,6 +755,20 @@ struct Update<'a> {
     /// How long one landing check may run (`tasks.check_timeout_mins`); a limit of
     /// zero minutes is no limit.
     check_timeout: Duration,
+    /// `tasks.generated_paths`: globs of files a clash in may be rebuilt.
+    generated_paths: Vec<String>,
+    /// `tasks.generated_command`: what rebuilds them; empty never rebuilds.
+    generated_command: String,
+}
+
+/// How the checks that follow an update went.
+enum UpdateChecks {
+    /// Every check passed.
+    Passed,
+    /// A check failed; this is the last step that did.
+    Failed(shprd_core::event::GateStep),
+    /// A check ran out of disk space.
+    NoSpace,
 }
 
 /// The time limit for one landing check: `minutes` of `tasks.check_timeout_mins`,
@@ -2910,8 +2924,12 @@ impl Worker {
             return Err(DiskHeld);
         }
         let (config, _) = self.pass_config();
-        let check_timeout = shprd_core::settings::Loaded::read(&self.home, Some(&self.repo))
-            .map(|loaded| loaded.resolve(None).tasks().check_timeout_mins)
+        let tasks = shprd_core::settings::Loaded::read(&self.home, Some(&self.repo))
+            .map(|loaded| loaded.resolve(None).tasks())
+            .ok();
+        let check_timeout = tasks
+            .as_ref()
+            .map(|tasks| tasks.check_timeout_mins)
             .unwrap_or(shprd_core::settings::DEFAULT_CHECK_TIMEOUT_MINS);
         let one = Update {
             config: &config,
@@ -2922,6 +2940,13 @@ impl Worker {
             base_name,
             base_ref: &base_ref,
             check_timeout: check_timeout_limit(check_timeout),
+            generated_paths: tasks
+                .as_ref()
+                .map(|tasks| tasks.generated_paths.clone())
+                .unwrap_or_default(),
+            generated_command: tasks
+                .map(|tasks| tasks.generated_command)
+                .unwrap_or_default(),
         };
         match self.update_one(&one) {
             Ok(changed) => Ok(changed),
@@ -2964,12 +2989,24 @@ impl Worker {
             update_task_branch(worktree, one.branch, base_ref).map_err(|err| err.to_string())?;
         match outcome {
             TaskUpdate::UpToDate => Ok(false),
-            TaskUpdate::Conflict { files, landed } => self.record_update_clash(
-                one,
-                &files,
-                &landed,
-                "The base moved and now clashes with this task.",
-            ),
+            TaskUpdate::Conflict { files, landed } => {
+                let mut why = String::from("The base moved and now clashes with this task.");
+                match self.rebuild_generated_clash(one, &files) {
+                    // The clash was only in generated files: rebuilt, checked
+                    // and committed, so this task lands with no worker.
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {}
+                    // Out of disk is no clash's fault: retried once there is room.
+                    Err(reason) if reason == NO_SPACE => return Err(reason),
+                    Err(reason) => {
+                        tracing::warn!(task = %task.id, %reason, "the clash in generated files could not be rebuilt; sending the task back");
+                        why = format!(
+                            "{why} The clash is only in generated files, but rebuilding them failed: {reason}"
+                        );
+                    }
+                }
+                self.record_update_clash(one, &files, &landed, &why)
+            }
             TaskUpdate::Merged { from, head, .. } => {
                 // The task's own lines changing under a clean merge is a change
                 // nobody reviewed: undo it and send the task back for just that.
@@ -2989,37 +3026,20 @@ impl Worker {
                         "Bringing the base in changed this task's own lines.",
                     );
                 }
-                let cache_env = match one.state.run.as_ref() {
-                    Some(run) => self.build_cache_env(&run.run_id, worktree, &task.id),
-                    None => Vec::new(),
+                let failed = match self.run_update_checks(one)? {
+                    UpdateChecks::Passed => return Ok(true),
+                    UpdateChecks::Failed(failed) => failed,
+                    // A check that ran out of disk failed for no code reason:
+                    // undo the merge so the update, and its checks, run again
+                    // once the space is back, and send nobody back for it.
+                    UpdateChecks::NoSpace => {
+                        tracing::warn!(task = %task.id, "the checks ran out of disk space; retrying once there is room");
+                        Git::new(worktree)
+                            .run(&["reset", "--hard", &from])
+                            .map_err(|err| err.to_string())?;
+                        return Err(String::from(NO_SPACE));
+                    }
                 };
-                // The gate commands, then the tests of each crate the task
-                // changed: a change that breaks its own crate's tests must not
-                // reach the base on fmt and lint alone.
-                let mut commands = one.config.gates.worker.clone();
-                let changed = shprd_git::changed::changed_paths(worktree, base_ref, "HEAD")
-                    .map_err(|err| format!("could not list the changed files: {err}"))?;
-                commands.extend(shprd_git::gate::changed_crate_tests(
-                    worktree, base_ref, &changed,
-                ));
-                let run =
-                    shprd_git::gate::run_gate(worktree, &commands, one.check_timeout, &cache_env);
-                if run.passed {
-                    return Ok(true);
-                }
-                let Some(failed) = run.steps.iter().rfind(|step| step.exit_code != Some(0)) else {
-                    return Ok(true);
-                };
-                // A check that ran out of disk failed for no code reason: undo
-                // the merge so the update, and its checks, run again once the
-                // space is back, and send nobody back for it.
-                if crate::disk::is_no_space(&failed.output_tail) {
-                    tracing::warn!(task = %task.id, "the checks ran out of disk space; retrying once there is room");
-                    Git::new(worktree)
-                        .run(&["reset", "--hard", &from])
-                        .map_err(|err| err.to_string())?;
-                    return Err(String::from(NO_SPACE));
-                }
                 let attempt = task.attempts.last().map(|attempt| attempt.n).unwrap_or(1);
                 let mut events = vec![EventKind::GateFailed {
                     task: task.id.clone(),
@@ -3031,7 +3051,7 @@ impl Worker {
                             "checks failed after bringing it up to date with {base_name}"
                         ),
                         location: None,
-                        detail: check_failure_detail(failed, base_name),
+                        detail: check_failure_detail(&failed, base_name),
                     }],
                     source: None,
                 }];
@@ -3050,6 +3070,117 @@ impl Worker {
                 Ok(true)
             }
         }
+    }
+
+    /// Resolves a clash that is only in generated files, when the repository
+    /// names them (`tasks.generated_paths`) and the command that rebuilds them
+    /// (`tasks.generated_command`): the base's side is taken, the command runs,
+    /// the result is committed and the repository's checks rerun on it.
+    ///
+    /// `Ok(false)` when it does not apply (nothing set, or the clash is also in
+    /// other files); `Ok(true)` when the branch was rebuilt, passed its checks
+    /// and its review is re-pinned to the new head; `Err(reason)` when the
+    /// rebuild or the checks failed (the branch is back where it was), and the
+    /// caller hands the clash to the normal handling with that reason. A check
+    /// that ran out of disk is `Err(NO_SPACE)`.
+    fn rebuild_generated_clash(&self, one: &Update<'_>, files: &[String]) -> Result<bool, String> {
+        use shprd_git::update::{GeneratedRebuild, GeneratedUpdate, rebuild_generated_clash};
+        let task = one.task;
+        let cache_env = match one.state.run.as_ref() {
+            Some(run) => self.build_cache_env(&run.run_id, one.worktree, &task.id),
+            None => Vec::new(),
+        };
+        let rebuild = GeneratedRebuild {
+            globs: &one.generated_paths,
+            command: &one.generated_command,
+            timeout: one.check_timeout,
+            env: &cache_env,
+        };
+        let outcome =
+            rebuild_generated_clash(one.worktree, one.branch, one.base_ref, files, &rebuild)
+                .map_err(|err| err.to_string())?;
+        let (from, head) = match outcome {
+            GeneratedUpdate::NotApplicable => return Ok(false),
+            GeneratedUpdate::Failed { reason } => return Err(reason),
+            GeneratedUpdate::Rebuilt { from, head } => (from, head),
+        };
+        let undo = |why: String| -> String {
+            match Git::new(one.worktree).run(&["reset", "--hard", &from]) {
+                Ok(_) => why,
+                Err(err) => format!("{why} (and the branch could not be put back: {err})"),
+            }
+        };
+        // The task's own lines must be what was reviewed: only generated files
+        // may differ from the review.
+        let except = one.generated_paths.clone();
+        let unchanged = shprd_git::changed::only_base_merged_since_except(
+            one.worktree,
+            one.base_ref,
+            &from,
+            &head,
+            &except,
+        )
+        .unwrap_or(false);
+        if !unchanged {
+            return Err(undo(String::from(
+                "bringing the base in changed lines of the task outside the generated files",
+            )));
+        }
+        match self.run_update_checks(one) {
+            Ok(UpdateChecks::Passed) => {}
+            Ok(UpdateChecks::NoSpace) => {
+                undo(String::new());
+                return Err(String::from(NO_SPACE));
+            }
+            Ok(UpdateChecks::Failed(failed)) => {
+                return Err(undo(format!(
+                    "the checks failed on the rebuilt result: `{}` failed:\n{}",
+                    failed.command, failed.output_tail
+                )));
+            }
+            Err(err) => return Err(undo(err)),
+        }
+        // The review saw the task's own lines and they are unchanged: it stands
+        // for the new head.
+        let attempt = task.attempts.last().map(|attempt| attempt.n).unwrap_or(1);
+        let seq = self
+            .commit(EventKind::ReviewRepinned {
+                task: task.id.clone(),
+                attempt,
+                from: from.clone(),
+                head: head.clone(),
+            })
+            .map_err(|err| undo(format!("could not record the new head: {err}")))?;
+        self.notify(Some(seq));
+        Ok(true)
+    }
+
+    /// Runs the repository's checks on the task's worktree as it is: the gate
+    /// commands, then the tests of each crate the task changed, so a change that
+    /// breaks its own crate's tests does not reach the base on fmt and lint alone.
+    fn run_update_checks(&self, one: &Update<'_>) -> Result<UpdateChecks, String> {
+        let (task, worktree, base_ref) = (one.task, one.worktree, one.base_ref);
+        let cache_env = match one.state.run.as_ref() {
+            Some(run) => self.build_cache_env(&run.run_id, worktree, &task.id),
+            None => Vec::new(),
+        };
+        let mut commands = one.config.gates.worker.clone();
+        let changed = shprd_git::changed::changed_paths(worktree, base_ref, "HEAD")
+            .map_err(|err| format!("could not list the changed files: {err}"))?;
+        commands.extend(shprd_git::gate::changed_crate_tests(
+            worktree, base_ref, &changed,
+        ));
+        let run = shprd_git::gate::run_gate(worktree, &commands, one.check_timeout, &cache_env);
+        if run.passed {
+            return Ok(UpdateChecks::Passed);
+        }
+        let Some(failed) = run.steps.iter().rfind(|step| step.exit_code != Some(0)) else {
+            return Ok(UpdateChecks::Passed);
+        };
+        if crate::disk::is_no_space(&failed.output_tail) {
+            return Ok(UpdateChecks::NoSpace);
+        }
+        Ok(UpdateChecks::Failed(failed.clone()))
     }
 
     /// Records an update that clashed as the landing-clash gate the planner

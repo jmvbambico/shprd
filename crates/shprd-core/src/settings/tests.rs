@@ -1727,3 +1727,32 @@ fn model_lines_keep_one_program_listed_with_two_models() {
     let programs: Vec<String> = role.lines().into_iter().map(|l| l.agent).collect();
     assert_eq!(programs, ["pi", "codex"]);
 }
+
+#[test]
+fn generated_paths_and_command_are_empty_by_default_and_never_committed() {
+    let resolved = resolve(&File::default(), &Request::default());
+    assert!(resolved.tasks().generated_paths.is_empty());
+    assert!(resolved.tasks().generated_command.is_empty());
+    let set = resolve(
+        &you(
+            "[tasks]\ngenerated_paths = \"Cargo.lock\\nsnapshots/**, **/*.snap\"\ngenerated_command = \" make gen \"\n",
+        ),
+        &Request::default(),
+    );
+    assert_eq!(
+        set.tasks().generated_paths,
+        vec![
+            "Cargo.lock".to_owned(),
+            "snapshots/**".to_owned(),
+            "**/*.snap".to_owned()
+        ]
+    );
+    assert_eq!(set.tasks().generated_command, "make gen");
+    for key in [TaskKey::GeneratedPaths, TaskKey::GeneratedCommand] {
+        assert_eq!(TaskKey::parse(key.name()), Some(key));
+        assert!(
+            !key.is_repo_allowed(),
+            "a committed file must not choose what shprd rebuilds or executes"
+        );
+    }
+}
