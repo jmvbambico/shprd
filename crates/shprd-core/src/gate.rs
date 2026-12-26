@@ -759,7 +759,7 @@ pub fn protected_line(paths: &[String]) -> Option<String> {
 
 /// A small glob: `*` matches within a segment, `**` across segments, and a
 /// pattern ending in `/` matches everything under it.
-fn glob_matches(glob: &str, path: &str) -> bool {
+pub fn glob_matches(glob: &str, path: &str) -> bool {
     // Memoised on (pattern offset, text offset): a failed state is never
     // explored twice, so several `**` cost O(pattern * text), not exponential.
     fn go(

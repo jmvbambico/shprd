@@ -91,6 +91,8 @@ export function settings(overrides: SettingsValueDto[] = [], extra: Partial<Sett
     row("tasks.archive_namespace", ""),
     row("tasks.start_notes", "Be kind."),
     row("tasks.protected_paths", ""),
+    row("tasks.generated_paths", ""),
+    row("tasks.generated_command", ""),
     row("tasks.min_free_gb", 3),
     row("tasks.check_timeout_mins", 60),
     row("tasks.overlap_files", 3),

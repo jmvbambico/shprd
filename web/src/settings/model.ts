@@ -591,6 +591,20 @@ export const WORKFLOW: WorkflowSpec[] = [
     kind: "notes",
   },
   {
+    key: "tasks.generated_paths",
+    title: "Generated files",
+    about:
+      "Files a build writes, one pattern per line (for example Cargo.lock, **/*.snap or src/gen/**). A landing that clashes only in these is rebuilt with the command below, not sent back to a worker. Empty never rebuilds.",
+    kind: "notes",
+  },
+  {
+    key: "tasks.generated_command",
+    title: "Rebuild generated files",
+    about:
+      "The command that regenerates those files (for example cargo update --workspace or npm run gen). shprd takes the base's version of the files, runs it, commits the result and reruns the checks; if it or the checks fail the task goes back as usual.",
+    kind: "text",
+  },
+  {
     key: "tasks.min_free_gb",
     title: "Keep free on disk",
     about: "No new worker starts while the disk has less free space than this; Off never holds.",

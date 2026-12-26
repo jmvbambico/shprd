@@ -557,6 +557,10 @@ pub enum TaskKey {
     IdPrefix,
     /// What one run's tasks share to build once: `auto`, `off`, or the build tools' folder variables.
     BuildCache,
+    /// Globs of generated files (a lockfile, generated types, snapshots): a landing clash only in them is rebuilt, not hand-merged.
+    GeneratedPaths,
+    /// The command that rebuilds the generated files; empty never rebuilds.
+    GeneratedCommand,
 }
 
 /// What `tasks.build_cache` holds when nothing sets it: the build tool is found
@@ -574,7 +578,7 @@ pub const DEFAULT_CHECK_TIMEOUT_MINS: u32 = 60;
 pub const DEFAULT_OVERLAP_FILES: u32 = 3;
 
 /// Every `tasks.*` key, in the order a settings UI lists them.
-pub const TASK_KEYS: [TaskKey; 28] = [
+pub const TASK_KEYS: [TaskKey; 30] = [
     TaskKey::ReviewRounds,
     TaskKey::MustFix,
     TaskKey::Proof,
@@ -603,6 +607,8 @@ pub const TASK_KEYS: [TaskKey; 28] = [
     TaskKey::GhUser,
     TaskKey::IdPrefix,
     TaskKey::BuildCache,
+    TaskKey::GeneratedPaths,
+    TaskKey::GeneratedCommand,
 ];
 
 impl TaskKey {
@@ -637,6 +643,8 @@ impl TaskKey {
             Self::GhUser => "gh_user",
             Self::IdPrefix => "id_prefix",
             Self::BuildCache => "build_cache",
+            Self::GeneratedPaths => "generated_paths",
+            Self::GeneratedCommand => "generated_command",
         }
     }
 
@@ -1779,6 +1787,14 @@ pub fn builtin() -> Layer {
         Key::Task(TaskKey::ProtectedPaths),
         Value::Text(String::new()),
     );
+    layer.set(
+        Key::Task(TaskKey::GeneratedPaths),
+        Value::Text(String::new()),
+    );
+    layer.set(
+        Key::Task(TaskKey::GeneratedCommand),
+        Value::Text(String::new()),
+    );
     layer.set(Key::GraphDagr, Value::Text(String::new()));
     layer.set(Key::CrossVendor, Value::Switch(true));
     layer.set(Key::Host, Value::Text(HostChoice::Auto.name().to_owned()));
@@ -2316,6 +2332,11 @@ pub struct Tasks {
     /// Globs of paths the person must accept a change to, on top of the
     /// built-in list.
     pub protected_paths: Vec<String>,
+    /// Globs of generated files (a lockfile, generated types, snapshots); a
+    /// landing clash only in them is rebuilt with `generated_command`.
+    pub generated_paths: Vec<String>,
+    /// The command that rebuilds the generated files; empty never rebuilds.
+    pub generated_command: String,
     /// Seconds between two passes of the service's tick.
     pub tick_secs: u64,
     /// Seconds a change must hold before a space's coordinator is told about
@@ -2575,6 +2596,12 @@ impl Resolved {
                 .unwrap_or_default()
                 .to_owned(),
             protected_paths: split_globs(self.text(TaskKey::ProtectedPaths).unwrap_or_default()),
+            generated_paths: split_globs(self.text(TaskKey::GeneratedPaths).unwrap_or_default()),
+            generated_command: self
+                .text(TaskKey::GeneratedCommand)
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
             tick_secs: u64::from(self.count(
                 TaskKey::TickSecs,
                 u32::try_from(defaults.tick.interval_secs).unwrap_or(15),
