@@ -4431,6 +4431,13 @@ fn a_clash_with_no_reachable_session_falls_back_to_a_fresh_attempt_and_says_so()
             .any(|event| matches!(event.kind, EventKind::ClashFixSent { .. })),
         "nothing is recorded as handed back"
     );
+    assert!(
+        fixture.events().iter().any(|event| matches!(
+            &event.kind,
+            EventKind::ClashFixUnreached { reason, .. } if reason.contains("session has ended")
+        )),
+        "the log says the fallback path was taken, and why"
+    );
 }
 
 #[test]

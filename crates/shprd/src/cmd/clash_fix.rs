@@ -37,11 +37,27 @@ pub fn deliver(
     message: &str,
 ) -> Result<String, String> {
     let ctx = Ctx::new(repo.to_path_buf(), actor.clone(), false, true);
-    let program = attempt_program(&ctx, task)?;
+    deliver_with(mux, home, &ctx, task, message, |ctx| {
+        spawn::build_env(ctx, Some(home)).map_err(|err| err.to_string())
+    })
+}
+
+/// [`deliver`] with the spawn environment a resume launches in supplied by
+/// `env_of`, which is only asked for when no open session took the message.
+pub(crate) fn deliver_with<'a>(
+    mux: &dyn Host,
+    home: &Path,
+    ctx: &'a Ctx,
+    task: &str,
+    message: &str,
+    env_of: impl FnOnce(&'a Ctx) -> Result<SpawnEnv<'a>, String>,
+) -> Result<String, String> {
+    let program = attempt_program(ctx, task)?;
     // The open session is the first choice; a resumed one is the second.
-    match open_session(mux, home, &ctx, task, message) {
+    match open_session(mux, home, ctx, task, message) {
         Ok(()) => Ok(String::from("typed into its open session")),
-        Err(why) => resume(mux, home, &ctx, task, message)
+        Err(why) => env_of(ctx)
+            .and_then(|env| resume(mux, &env, ctx, task, message))
             .map(|()| format!("resumed its {program} session"))
             .map_err(|resumed| format!("{why}; {resumed}")),
     }
@@ -87,27 +103,25 @@ fn open_session(
 
 /// Starts the worker's program again on the session it left in the worktree,
 /// and hands it the message as its first turn.
-fn resume(mux: &dyn Host, home: &Path, ctx: &Ctx, task: &str, message: &str) -> Result<(), String> {
-    let env = spawn::build_env(ctx, Some(home)).map_err(|err| err.to_string())?;
+fn resume(
+    mux: &dyn Host,
+    env: &SpawnEnv<'_>,
+    ctx: &Ctx,
+    task: &str,
+    message: &str,
+) -> Result<(), String> {
     let state = ctx.state().map_err(|err| err.to_string())?;
     let found = spawn::task_of(&state, task).map_err(|err| err.to_string())?;
-    let (pick, session, worktree, attempt) = plan(&env, found)?;
+    let (pick, session, worktree, attempt) = plan(env, found)?;
     let program =
         spawn::program_of(env.programs.as_slice(), &pick.agent).map_err(|err| err.to_string())?;
-    let role = env.settings.resolve(None).role(spawn::BRIEF_ROLE);
-    let applied = spawn::applied(
-        &program.spec,
-        role.as_ref()
-            .and_then(|role| role.perm.as_ref())
-            .map(|perm| perm.value.as_str()),
-        role.as_ref().is_some_and(|role| role.fast.value),
-    );
+    let (applied, effort) = spawn::worker_launch(env, &program.spec, &pick);
     // The system prompt a resumed program is given again is the brief the
     // attempt was started with.
     let brief_path = spawn::brief_path(&env.briefs_dir, &env.run, task, attempt);
     let brief = std::fs::read_to_string(&brief_path)
         .map_err(|err| format!("the brief {} cannot be read: {err}", brief_path.display()))?;
-    let space = spawn::agent_space(mux, &env).map_err(|err| err.to_string())?;
+    let space = spawn::agent_space(mux, env).map_err(|err| err.to_string())?;
     // The pane that held the worker is a finished terminal: its tab goes, so the
     // resumed one is the only worker the record names.
     let _ = spawn::close_worker(mux, &env.briefs_dir, &env.run, task);
@@ -124,13 +138,13 @@ fn resume(mux: &dyn Host, home: &Path, ctx: &Ctx, task: &str, message: &str) -> 
     let record = spawn::tab_path(&env.briefs_dir, &env.run, task, attempt);
     let (_, _, ready) = spawn::open_agent(
         mux,
-        &env,
+        env,
         &space,
         &Launching {
             pick: &pick,
             applied: &applied,
             task,
-            effort: None,
+            effort: effort.as_deref(),
             brief: &brief,
             brief_path: &brief_path,
             worktree: &continuing,

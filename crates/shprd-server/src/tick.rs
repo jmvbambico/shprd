@@ -3790,6 +3790,15 @@ impl Worker {
                     return Ok(StepReport::done(&step, detail, self.last_seq()));
                 }
                 Err(why) => {
+                    // The log says which path was taken: the fresh attempt that
+                    // follows is told apart from an ordinary send-back by this.
+                    if let Some(attempt) = found.latest_attempt() {
+                        let _ = self.commit(EventKind::ClashFixUnreached {
+                            task: task.to_string(),
+                            attempt: attempt.n,
+                            reason: why.clone(),
+                        });
+                    }
                     taken = Some(format!(
                         "{task}: no session to fix the clash in ({why}); starting a fresh attempt"
                     ));
@@ -5741,7 +5750,8 @@ pub fn clash_message(task: &str, attempt: u32, brief: &shprd_git::land::ClashBri
          {files}. Commits that landed in between: {landed}. Merge `{base}` into your branch (do \
          not rebase), resolve ONLY the conflicts keeping both sides' work, change nothing else, \
          run the checks again, commit, and hand in again with `shprd agent report --task {task} \
-         --attempt {attempt}`. The earlier review stands for the rest; only your resolution is \
+         --attempt {attempt} --status completed --summary <one line> --check \
+         <gate>|<command>|<exit code>` (plus `--commit <sha>`). The earlier review stands for the rest; only your resolution is \
          reviewed again.",
         base = brief.base_ref
     )

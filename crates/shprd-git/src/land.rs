@@ -718,7 +718,19 @@ pub const CLASH_COMMITS: usize = 20;
 /// freshest known base.
 pub fn clash_brief(repo: &Path, base: &str, branch: &str) -> ClashBrief {
     let git = Git::new(repo);
-    let (base_ref, files) = clash_before_review(repo, base, branch)
+    // With a forge, origin is the truth: a stale local base that also clashes
+    // must not be the one the worker is told to merge, so the remote-tracking
+    // ref is asked first.
+    let from_forge = forge_expected(&git)
+        .then(|| {
+            crate::sync::refresh_base(&git, base);
+            let tracking = format!("refs/remotes/{}", crate::sync::remote_ref(base));
+            let files = trial_conflicts(&git, &tracking, branch)?;
+            Some((crate::sync::remote_ref(base), files))
+        })
+        .flatten();
+    let (base_ref, files) = from_forge
+        .or_else(|| clash_before_review(repo, base, branch))
         .unwrap_or_else(|| (crate::sync::freshest_base(&git, base), Vec::new()));
     let landed = git
         .run(&["merge-base", &format!("refs/heads/{branch}"), &base_ref])

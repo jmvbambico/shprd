@@ -1156,6 +1156,16 @@ fn check_with(
         EventKind::ClashFixSent { task, attempt, .. } => {
             check_clash_fix_sent(state, actor, task, *attempt, provenance)
         }
+        EventKind::ClashFixUnreached { task, .. } => {
+            check_not_dropped(state, task, provenance)?;
+            task_in(state, task)?;
+            if matches!(actor, Actor::Agent { .. }) {
+                return Err(RuleError::ClashFixNotEngine {
+                    actor: actor.clone(),
+                });
+            }
+            Ok(())
+        }
         EventKind::ReviewSkipped { task, attempt, .. } => {
             check_review_skipped(state, actor, task, *attempt, provenance)
         }
@@ -6213,6 +6223,39 @@ mod tests {
         let fix = attempt.clash_fix.as_ref().expect("kept");
         assert!(!fix.awaiting);
         assert_eq!(fix.reviewed_head.as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn clashes_fixed_in_session_count_as_landing_rounds() {
+        let mut log = clashed_after_review();
+        assert_eq!(
+            crate::gate::failed_landing_rounds(&folded(&log).tasks["a"]),
+            1,
+            "the first clash is one round"
+        );
+        log.push(clash_fix_sent(8));
+        assert_eq!(
+            crate::gate::failed_landing_rounds(&folded(&log).tasks["a"]),
+            1,
+            "a clash waiting on its worker is not counted twice"
+        );
+        // The worker hands in, review passes, and the landing clashes again.
+        log.push(reported(9, "a", 1, &["src/a/x.rs"]));
+        log.push(ev(
+            10,
+            EventKind::GateFailed {
+                task: "a".to_string(),
+                attempt: 1,
+                gate: LANDING_CONFLICT_GATE.to_string(),
+                findings: Vec::new(),
+                source: None,
+            },
+        ));
+        assert_eq!(
+            crate::gate::failed_landing_rounds(&folded(&log).tasks["a"]),
+            2,
+            "the second clash after an in-session fix is a second round"
+        );
     }
 
     #[test]

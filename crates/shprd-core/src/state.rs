@@ -631,6 +631,10 @@ pub struct ClashFix {
     pub reviewed_head: Option<String>,
     /// True until the worker hands in again.
     pub awaiting: bool,
+    /// How many clashes this attempt's worker has been sent, this one included:
+    /// each is a landing round that the gate that records it no longer shows
+    /// once the worker hands in again.
+    pub rounds: u32,
 }
 
 /// A review handed to a reviewer for an attempt.
@@ -1382,14 +1386,23 @@ impl RunState {
                         })
                     });
                     current.report = None;
+                    let rounds = current
+                        .clash_fix
+                        .as_ref()
+                        .map_or(0, |fix| fix.rounds)
+                        .saturating_add(1);
                     current.clash_fix = Some(ClashFix {
                         seq: event.seq,
                         reviewed_head,
                         awaiting: true,
+                        rounds,
                     });
                     entry.status = TaskStatus::Working;
                 }
             }
+            // A record of the path taken: the fresh attempt that follows is its own
+            // event, and nothing about the task changes here.
+            EventKind::ClashFixUnreached { .. } => {}
             EventKind::TaskDropped { task, reason } => {
                 // Terminal, and the reason is kept with it: a view that draws
                 // the task out of the folded state has to say why it is gone.

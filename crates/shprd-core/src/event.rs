@@ -937,6 +937,20 @@ pub enum EventKind {
         /// session" or "resumed its claude session".
         how: String,
     },
+    /// A landing clash could not be handed back to its attempt's worker: no
+    /// session could be reached, so the engine starts a fresh attempt as it
+    /// always did.
+    ///
+    /// The record exists so the log says which path was taken. It changes no
+    /// task state; the fresh attempt follows as an ordinary send-back.
+    ClashFixUnreached {
+        /// The task.
+        task: TaskId,
+        /// The attempt whose worker could not be reached.
+        attempt: u32,
+        /// Why no session could be reached, in plain words.
+        reason: String,
+    },
     /// A review was handed to a reviewer for an attempt.
     ///
     /// `degraded` is the fact a landing decision needs: it records that the
@@ -1444,6 +1458,7 @@ impl EventKind {
             | Self::TaskStopped { task, .. }
             | Self::TaskReopened { task, .. }
             | Self::ClashFixSent { task, .. }
+            | Self::ClashFixUnreached { task, .. }
             | Self::TaskHold { task, .. }
             | Self::TaskModeSet { task, .. }
             | Self::FindingsRecorded { task, .. }
@@ -1660,6 +1675,11 @@ mod tests {
                 files: vec!["src/lib.rs".to_string()],
                 how: "typed into its open session".to_string(),
             },
+            EventKind::ClashFixUnreached {
+                task: "M1.3".to_string(),
+                attempt: 1,
+                reason: "its session has ended".to_string(),
+            },
             EventKind::ReviewRepinned {
                 task: "M1.1".to_string(),
                 attempt: 1,
@@ -1812,7 +1832,7 @@ mod tests {
     #[test]
     fn every_kind_round_trips() {
         let kinds = every_kind();
-        assert_eq!(kinds.len(), 37, "one case per EventKind variant");
+        assert_eq!(kinds.len(), 38, "one case per EventKind variant");
 
         for (index, kind) in kinds.into_iter().enumerate() {
             let event = Event {

@@ -865,6 +865,43 @@ pub(crate) fn queue_start(ctx: &Ctx, home: Option<&Path>, task: &str, queued: St
     }
 }
 
+/// What a worker of `program` is launched with: the access mode and fast mode
+/// of the worker line that program runs on, and the effort to pass.
+///
+/// A start resolves exactly this for its pick; a resumed worker is launched with
+/// the same, so a clash fixed in the session it left is not given the role-level
+/// settings a line of another program set.
+pub(crate) fn worker_launch(
+    env: &SpawnEnv<'_>,
+    spec: &HarnessSpec,
+    pick: &Pick,
+) -> (Applied, Option<String>) {
+    let role = env.settings.resolve(None).role(BRIEF_ROLE);
+    let lines = role.as_ref().map(ResolvedRole::lines).unwrap_or_default();
+    let line = lines.iter().find(|line| line.agent == pick.agent);
+    let chosen = match line {
+        Some(line) => applied(spec, line.perm.as_deref(), line.fast),
+        None => applied(
+            spec,
+            named(role.as_ref().and_then(|role| role.perm.as_ref())),
+            role.as_ref().is_some_and(|role| role.fast.value),
+        ),
+    };
+    let effort = line
+        .and_then(|line| line.effort.clone())
+        .or_else(|| {
+            if !lines.is_empty() {
+                return None;
+            }
+            role.as_ref()
+                .and_then(|role| role.effort.as_ref())
+                .map(|effort| effort.value.clone())
+        })
+        .filter(|effort| !effort.trim().is_empty());
+    let (launch_effort, _) = effective_effort(env, &pick.agent, pick.model.as_deref(), effort);
+    (chosen, launch_effort)
+}
+
 /// The effort to pass and the warning when the model cannot use it.
 ///
 /// The setting itself is not changed here, only what reaches the argv: a level
