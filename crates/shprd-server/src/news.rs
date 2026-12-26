@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use shprd_core::event::{Event, FallbackAction};
+use shprd_core::event::{Event, FallbackAction, TaskMode};
 use shprd_core::log::Clock;
 use shprd_core::state::{RunState, Task, TaskStatus};
 use shprd_views::derived::{Derived, TaskSignal};
@@ -297,6 +297,11 @@ fn reading(
         reason: row.reason.clone(),
         summary: hand_in(task),
         failed: signal.failure.clone(),
+        findings_ready: task.mode == TaskMode::Research
+            && task
+                .findings
+                .as_deref()
+                .is_some_and(|text| !text.trim().is_empty()),
         outcome: outcome(task),
         review_failed: review_failed(task),
         backup: backup(task),
