@@ -201,10 +201,29 @@ pub struct Facts {
     /// (and is in [`Facts::moved`]), and is never taken as approved.
     #[serde(default)]
     pub tips: BTreeMap<String, String>,
+    /// The queued tasks that share enough files with a task already running to
+    /// wait for it to land, by id (see [`crate::overlap`]).
+    ///
+    /// The service fills it from git and the `tasks.overlap_files` threshold, and
+    /// leaves out a running task that is stalled, stopped or dropped: a task
+    /// never waits on one that will not land. The planner starts none of them; a
+    /// person's or the coordinator's own start of the row is not planned by the
+    /// tick, so it is the start-anyway.
+    #[serde(default)]
+    pub overlaps: BTreeMap<String, FileOverlap>,
     /// The time this pass read the forge, ms since the epoch: what a "since
     /// when" in [`PrFacts`] is measured against, so the planner reads no clock.
     #[serde(default)]
     pub now_ms: u64,
+}
+
+/// The running task a queued task waits on because they share files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileOverlap {
+    /// The task it waits for.
+    pub on: String,
+    /// The files both are likely to change, sorted.
+    pub files: Vec<String>,
 }
 
 impl Facts {
@@ -790,6 +809,13 @@ fn step_for(
         }
     }
     if !deps_landed(state, task) {
+        return None;
+    }
+    // Two tasks likely to change the same files do not start side by side: this
+    // one waits until the running task lands. The wait is not a card; the row
+    // says why, the coordinator was told, and a Start from the row is not planned
+    // here, so it goes ahead.
+    if facts.overlaps.contains_key(&task.id) {
         return None;
     }
     // A task a person reopened reads Queued until its agent starts on the
@@ -1911,6 +1937,52 @@ mod tests {
                     task: "T7".to_string()
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn a_task_the_service_found_overlapping_a_running_one_is_held_and_another_starts() {
+        let log = vec![
+            started(1),
+            added_scoped(2, "T1", "calc"),
+            spawned(3, "T1", 1),
+            added_scoped(4, "T4", "calc/ops.py"),
+            added_scoped(5, "T5", "README.md"),
+        ];
+        let state = folded(&log);
+        let mut facts = Facts::default();
+        facts.overlaps.insert(
+            "T4".to_string(),
+            FileOverlap {
+                on: "T1".to_string(),
+                files: vec!["calc/ops.py".to_string()],
+            },
+        );
+        let steps = plan_for(&state, &facts, &config(MergePolicy::Ask, 4));
+        assert_eq!(
+            steps,
+            vec![Step::Start {
+                task: "T5".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_held_task_starts_once_nothing_overlaps_it_any_more() {
+        // The task it waited on landed or was dropped, so the service names no
+        // overlap and the next pass starts it.
+        let log = vec![
+            started(1),
+            added_scoped(2, "T1", "calc"),
+            added_scoped(3, "T4", "calc/ops.py"),
+        ];
+        let state = folded(&log);
+        let steps = plan_for(&state, &Facts::default(), &config(MergePolicy::Ask, 4));
+        assert!(
+            steps.contains(&Step::Start {
+                task: "T4".to_string()
+            }),
+            "{steps:?}"
         );
     }
 

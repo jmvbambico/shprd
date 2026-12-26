@@ -612,6 +612,29 @@ pub struct Attempt {
     /// worktree) instead of being refused as work in flight; a new attempt
     /// starts with this false.
     pub reopened: bool,
+    /// The landing clash this attempt's own worker was sent to resolve, in the
+    /// session it still had, rather than the engine starting a fresh attempt.
+    pub clash_fix: Option<ClashFix>,
+}
+
+/// A landing clash handed back to the attempt's own worker.
+///
+/// The earlier review is not repeated: the commit it covered is kept here, so
+/// the next review reads only what the worker changed beyond merging the base
+/// and resolving the conflicts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClashFix {
+    /// The `seq` of the engine's record of the hand-back.
+    pub seq: u64,
+    /// The commit the earlier review (or the person's decision) covered; `None`
+    /// when the clash was found before any review, so the review is whole.
+    pub reviewed_head: Option<String>,
+    /// True until the worker hands in again.
+    pub awaiting: bool,
+    /// How many clashes this attempt's worker has been sent, this one included:
+    /// each is a landing round that the gate that records it no longer shows
+    /// once the worker hands in again.
+    pub rounds: u32,
 }
 
 /// A review handed to a reviewer for an attempt.
@@ -832,6 +855,7 @@ impl RunState {
                 | EventKind::ChecksFailed { .. }
                 | EventKind::Escalated { .. }
                 | EventKind::Nudged { .. }
+                | EventKind::BaseClashWarned { .. }
                 | EventKind::Backup { .. }
                 | EventKind::ProviderGaveUp { .. }
         );
@@ -931,6 +955,7 @@ impl RunState {
                         reviews: Vec::new(),
                         stopped: false,
                         reopened: false,
+                        clash_fix: None,
                     });
                 }
             }
@@ -987,6 +1012,19 @@ impl RunState {
                         current.gates.clear();
                         current.reviews.clear();
                         rehand_in = true;
+                    }
+                    // A hand-in that answers a clash fix replaces the verdict that
+                    // covered the earlier head, as a re-hand-in on a passed task
+                    // does: its review is owed again (on the resolution alone).
+                    if let Some(current) = entry.attempts.last_mut()
+                        && let Some(fix) = current.clash_fix.as_mut()
+                        && fix.awaiting
+                    {
+                        fix.awaiting = false;
+                        if next == TaskStatus::Reported {
+                            current.gates.clear();
+                            current.reviews.clear();
+                        }
                     }
                     entry.status = next;
                     if let Some(current) = entry.attempts.last_mut() {
@@ -1327,6 +1365,45 @@ impl RunState {
                 // cards described the handed-in work, which is open again.
                 self.close_held_land_cards(task, CLOSED_REOPENED);
             }
+            EventKind::ClashFixSent { task, attempt, .. } => {
+                // The worker has the clash in its own session: the attempt is
+                // Working again, its hand-in is open for a second one, and the
+                // commit the earlier review covered is kept for the next
+                // review's packet. Gates and reviews stay until the new hand-in
+                // replaces them, so the log of the failure reads as it was.
+                if let Some(entry) = self.task_mut(task)
+                    && entry.status == TaskStatus::Failed
+                    && let Some(current) = entry
+                        .attempts
+                        .iter_mut()
+                        .find(|current| current.n == *attempt)
+                {
+                    let reviewed_head = current.reviews.last().and_then(|request| {
+                        request.head.clone().or_else(|| {
+                            current
+                                .report
+                                .as_ref()
+                                .and_then(|report| report.commit.clone())
+                        })
+                    });
+                    current.report = None;
+                    let rounds = current
+                        .clash_fix
+                        .as_ref()
+                        .map_or(0, |fix| fix.rounds)
+                        .saturating_add(1);
+                    current.clash_fix = Some(ClashFix {
+                        seq: event.seq,
+                        reviewed_head,
+                        awaiting: true,
+                        rounds,
+                    });
+                    entry.status = TaskStatus::Working;
+                }
+            }
+            // A record of the path taken: the fresh attempt that follows is its own
+            // event, and nothing about the task changes here.
+            EventKind::ClashFixUnreached { .. } => {}
             EventKind::TaskDropped { task, reason } => {
                 // Terminal, and the reason is kept with it: a view that draws
                 // the task out of the folded state has to say why it is gone.
@@ -1716,6 +1793,8 @@ impl RunState {
                 // `GateBaselined` follows.
                 self.gate_baselines.stale = true;
             }
+            // A warning to a live worker: the log is its record, nothing folds.
+            EventKind::BaseClashWarned { .. } => {}
             EventKind::RunPaused => self.paused = true,
             EventKind::RunResumed => self.paused = false,
             EventKind::RunFinished { abandoned } => {

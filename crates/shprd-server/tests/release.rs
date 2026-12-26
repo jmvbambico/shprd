@@ -257,6 +257,7 @@ impl World {
             forge: Arc::new(forge),
             local: false,
             start,
+            fix_clash: None,
             review: None,
             close_reviewer: None,
             switch_reviewers: None,

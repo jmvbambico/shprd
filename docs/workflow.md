@@ -21,6 +21,11 @@ shprd up ─► plan ─► spawn ─► work ─► report ─► review ─►
    not a limit: a worker changes what the task needs. Tasks that depend on each
    other are ordered with `--dep`; two tasks that clash are caught by the
    pre-review trial merge and again by the landing merge.
+   A repo can name its generated files (a lockfile, generated types, snapshots)
+   in `tasks.generated_paths` and the command that rebuilds them in
+   `tasks.generated_command`; a landing that clashes only in those files takes
+   the base's version, rebuilds, commits and reruns the checks with no worker,
+   and falls back to the normal clash handling if the rebuild or the checks fail.
 4. **Work.** The worker implements the task and runs the repo's worker-level
    checks. The watchdog follows it (see [Availability](availability.md)).
 5. **Report.** The worker submits `shprd agent report` with its tests, changed

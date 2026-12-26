@@ -549,12 +549,18 @@ pub enum TaskKey {
     MinFreeGb,
     /// Minutes one landing check (a command run after bringing a task up to date) may run before it is stopped; `0` never stops it.
     CheckTimeoutMins,
+    /// How many files a queued task may share with a running task's changes before it waits for that task to land; `0` never waits.
+    OverlapFiles,
     /// The `gh` account every forge call uses; empty uses whichever is active.
     GhUser,
     /// The three-letter prefix of auto-assigned task ids; empty derives it from the repository's name.
     IdPrefix,
     /// What one run's tasks share to build once: `auto`, `off`, or the build tools' folder variables.
     BuildCache,
+    /// Globs of generated files (a lockfile, generated types, snapshots): a landing clash only in them is rebuilt, not hand-merged.
+    GeneratedPaths,
+    /// The command that rebuilds the generated files; empty never rebuilds.
+    GeneratedCommand,
 }
 
 /// What `tasks.build_cache` holds when nothing sets it: the build tool is found
@@ -568,8 +574,11 @@ pub const DEFAULT_MIN_FREE_GB: u32 = 15;
 /// sets it: a cold build of a large workspace under load can take most of an hour.
 pub const DEFAULT_CHECK_TIMEOUT_MINS: u32 = 60;
 
+/// The shared files `tasks.overlap_files` holds a task at when nothing sets it.
+pub const DEFAULT_OVERLAP_FILES: u32 = 3;
+
 /// Every `tasks.*` key, in the order a settings UI lists them.
-pub const TASK_KEYS: [TaskKey; 27] = [
+pub const TASK_KEYS: [TaskKey; 30] = [
     TaskKey::ReviewRounds,
     TaskKey::MustFix,
     TaskKey::Proof,
@@ -594,9 +603,12 @@ pub const TASK_KEYS: [TaskKey; 27] = [
     TaskKey::ClearHistory,
     TaskKey::MinFreeGb,
     TaskKey::CheckTimeoutMins,
+    TaskKey::OverlapFiles,
     TaskKey::GhUser,
     TaskKey::IdPrefix,
     TaskKey::BuildCache,
+    TaskKey::GeneratedPaths,
+    TaskKey::GeneratedCommand,
 ];
 
 impl TaskKey {
@@ -627,9 +639,12 @@ impl TaskKey {
             Self::ClearHistory => "clear_history",
             Self::MinFreeGb => "min_free_gb",
             Self::CheckTimeoutMins => "check_timeout_mins",
+            Self::OverlapFiles => "overlap_files",
             Self::GhUser => "gh_user",
             Self::IdPrefix => "id_prefix",
             Self::BuildCache => "build_cache",
+            Self::GeneratedPaths => "generated_paths",
+            Self::GeneratedCommand => "generated_command",
         }
     }
 
@@ -657,6 +672,7 @@ impl TaskKey {
             Self::NewsSettleSecs => Some((0, 3600)),
             Self::MinFreeGb => Some((0, 100_000)),
             Self::CheckTimeoutMins => Some((0, 10_080)),
+            Self::OverlapFiles => Some((0, 1000)),
             _ => None,
         }
     }
@@ -833,7 +849,8 @@ impl Key {
                 | TaskKey::TickSecs
                 | TaskKey::NewsSettleSecs
                 | TaskKey::MinFreeGb
-                | TaskKey::CheckTimeoutMins => Kind::Number,
+                | TaskKey::CheckTimeoutMins
+                | TaskKey::OverlapFiles => Kind::Number,
                 _ => Kind::Text,
             },
             Self::GraphDagr => Kind::Text,
@@ -1727,6 +1744,10 @@ pub fn builtin() -> Layer {
         Key::Task(TaskKey::CheckTimeoutMins),
         Value::Number(i64::from(DEFAULT_CHECK_TIMEOUT_MINS)),
     );
+    layer.set(
+        Key::Task(TaskKey::OverlapFiles),
+        Value::Number(i64::from(DEFAULT_OVERLAP_FILES)),
+    );
     layer.set(Key::Task(TaskKey::Base), Value::Text(String::new()));
     layer.set(Key::Task(TaskKey::GhUser), Value::Text(String::new()));
     layer.set(Key::Task(TaskKey::IdPrefix), Value::Text(String::new()));
@@ -1764,6 +1785,14 @@ pub fn builtin() -> Layer {
     layer.set(Key::Task(TaskKey::ReleaseChecks), Value::List(Vec::new()));
     layer.set(
         Key::Task(TaskKey::ProtectedPaths),
+        Value::Text(String::new()),
+    );
+    layer.set(
+        Key::Task(TaskKey::GeneratedPaths),
+        Value::Text(String::new()),
+    );
+    layer.set(
+        Key::Task(TaskKey::GeneratedCommand),
         Value::Text(String::new()),
     );
     layer.set(Key::GraphDagr, Value::Text(String::new()));
@@ -2278,6 +2307,8 @@ pub struct Tasks {
     pub min_free_gb: u32,
     /// Minutes one landing check may run before it is stopped; `0` never stops it.
     pub check_timeout_mins: u32,
+    /// Shared files at which a queued task waits for the running task it overlaps; `0` never waits.
+    pub overlap_files: u32,
     /// The branch new tasks start from and merge into.
     pub base: String,
     /// The `gh` account pinned for forge calls; empty means the active one.
@@ -2301,6 +2332,11 @@ pub struct Tasks {
     /// Globs of paths the person must accept a change to, on top of the
     /// built-in list.
     pub protected_paths: Vec<String>,
+    /// Globs of generated files (a lockfile, generated types, snapshots); a
+    /// landing clash only in them is rebuilt with `generated_command`.
+    pub generated_paths: Vec<String>,
+    /// The command that rebuilds the generated files; empty never rebuilds.
+    pub generated_command: String,
     /// Seconds between two passes of the service's tick.
     pub tick_secs: u64,
     /// Seconds a change must hold before a space's coordinator is told about
@@ -2521,6 +2557,7 @@ impl Resolved {
             clear_history: self.on(TaskKey::ClearHistory, true),
             min_free_gb: self.count(TaskKey::MinFreeGb, DEFAULT_MIN_FREE_GB),
             check_timeout_mins: self.count(TaskKey::CheckTimeoutMins, DEFAULT_CHECK_TIMEOUT_MINS),
+            overlap_files: self.count(TaskKey::OverlapFiles, DEFAULT_OVERLAP_FILES),
             base: self.text(TaskKey::Base).unwrap_or_default().to_owned(),
             gh_user: self
                 .text(TaskKey::GhUser)
@@ -2559,6 +2596,12 @@ impl Resolved {
                 .unwrap_or_default()
                 .to_owned(),
             protected_paths: split_globs(self.text(TaskKey::ProtectedPaths).unwrap_or_default()),
+            generated_paths: split_globs(self.text(TaskKey::GeneratedPaths).unwrap_or_default()),
+            generated_command: self
+                .text(TaskKey::GeneratedCommand)
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
             tick_secs: u64::from(self.count(
                 TaskKey::TickSecs,
                 u32::try_from(defaults.tick.interval_secs).unwrap_or(15),

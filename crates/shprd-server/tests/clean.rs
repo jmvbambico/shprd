@@ -306,6 +306,7 @@ impl Fixture {
             forge,
             local: false,
             start,
+            fix_clash: None,
             review: None,
             close_reviewer: Some(close_reviewer),
             switch_reviewers: None,

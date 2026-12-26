@@ -530,6 +530,8 @@ fn event_label(kind: &EventKind) -> &'static str {
         EventKind::ScopeWidened { .. } => "scope_widened",
         EventKind::TaskStopped { .. } => "task_stopped",
         EventKind::TaskReopened { .. } => "task_reopened",
+        EventKind::ClashFixSent { .. } => "clash_fix_sent",
+        EventKind::ClashFixUnreached { .. } => "clash_fix_unreached",
         EventKind::TaskHold { .. } => "task_hold",
         EventKind::TaskModeSet { .. } => "task_mode_set",
         EventKind::FindingsRecorded { .. } => "findings_recorded",
@@ -558,6 +560,7 @@ fn event_label(kind: &EventKind) -> &'static str {
         EventKind::BaseSynced { .. } => "base_synced",
         EventKind::GateBaselined { .. } => "gate_baselined",
         EventKind::Nudged { .. } => "nudged",
+        EventKind::BaseClashWarned { .. } => "base_clash_warned",
         EventKind::Backup { .. } => "backup",
         EventKind::ProviderGaveUp { .. } => "provider_gave_up",
         EventKind::RunFinished { .. } => "run_finished",
@@ -588,6 +591,7 @@ fn event_task(kind: &EventKind) -> Option<&str> {
         | EventKind::TaskApproved { task, .. }
         | EventKind::TaskLanded { task, .. }
         | EventKind::Nudged { task, .. }
+        | EventKind::BaseClashWarned { task, .. }
         | EventKind::Backup { task, .. }
         | EventKind::ProviderGaveUp { task, .. }
         | EventKind::HandedOff { task, .. } => Some(task),

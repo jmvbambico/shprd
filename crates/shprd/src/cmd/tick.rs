@@ -200,6 +200,17 @@ pub(crate) fn worker_with_hub(
         let spawn_ctx = Ctx::new(repo.to_path_buf(), spawn_actor.clone(), false, true);
         start_once(&spawn_ctx, &spawn_home, repo, task)
     });
+    // A landing clash goes to the attempt's own worker first: typed into the
+    // session it still has open, else its program resumed on the session it
+    // left. No host, no fix: the clash then goes back for a fresh attempt.
+    let fix_home = home.to_path_buf();
+    let fix_host = std::sync::Arc::clone(&host);
+    let fix_actor = actor.clone();
+    let fix_clash: Option<shprd_server::ClashFixer> = (!record_only()).then(|| {
+        std::sync::Arc::new(move |repo: &Path, task: &str, message: &str| {
+            crate::cmd::clash_fix::deliver(&*fix_host, repo, &fix_home, &fix_actor, task, message)
+        }) as shprd_server::ClashFixer
+    });
     // The engine starts the reviewer on a hand-in, as `shprd agent review` does:
     // the closure is that verb's own `review()`, so the cross-vendor rule, the
     // packet, the brief and the kickoff cannot drift between the two callers. A
@@ -336,6 +347,7 @@ pub(crate) fn worker_with_hub(
         forge,
         local,
         start,
+        fix_clash,
         review,
         close_reviewer,
         switch_reviewers,

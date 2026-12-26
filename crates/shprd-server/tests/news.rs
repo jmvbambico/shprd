@@ -146,6 +146,7 @@ impl Fixture {
             forge: Arc::new(NoForge),
             local: false,
             start,
+            fix_clash: None,
             review: None,
             close_reviewer: None,
             switch_reviewers: None,
