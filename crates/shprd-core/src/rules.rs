@@ -1185,9 +1185,9 @@ fn check_with(
         // the log's to judge. A handover may only be recorded when the same task
         // has no started handover from that program yet, which is the once-per-line rule
         // read where the fact is written rather than trusted to the planner.
-        EventKind::Nudged { task, .. } | EventKind::ProviderGaveUp { task, .. } => {
-            check_not_dropped(state, task, provenance)
-        }
+        EventKind::Nudged { task, .. }
+        | EventKind::BaseClashWarned { task, .. }
+        | EventKind::ProviderGaveUp { task, .. } => check_not_dropped(state, task, provenance),
         EventKind::Backup {
             task,
             from_agent,
