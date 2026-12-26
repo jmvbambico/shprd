@@ -483,6 +483,7 @@ export const RANGE: Record<string, [number, number]> = {
   "tasks.archive_after": [0, 3650],
   "tasks.min_free_gb": [0, 100000],
   "tasks.check_timeout_mins": [0, 10080],
+  "tasks.overlap_files": [0, 1000],
 };
 
 /** What kind of control one workflow row takes. */
@@ -604,6 +605,15 @@ export const WORKFLOW: WorkflowSpec[] = [
       "A check run after a task is brought up to date is stopped after this long; Off never stops it. Raise it for a big workspace built cold.",
     kind: "number",
     unit: "min",
+    zero: "Off",
+  },
+  {
+    key: "tasks.overlap_files",
+    title: "Wait on overlapping tasks",
+    about:
+      "A task waits to start while it would change this many files a running task has already changed; Off never waits. You can start a waiting task anyway.",
+    kind: "number",
+    unit: "files",
     zero: "Off",
   },
   {

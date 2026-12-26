@@ -1190,6 +1190,8 @@ async fn build_snapshot(state: &AppState) -> Result<SnapshotDto, ApiReject> {
         let config = crate::snapshot::board_config(&repo, home.as_deref());
         crate::snapshot::apply_going_back(&mut snapshot, &folded, &config);
     }
+    // A queued task held for sharing files with a running one says so.
+    crate::snapshot::apply_overlaps(&mut snapshot, &folded);
     // A Ready task the engine lands by itself is Landing, never the person's.
     let landing = {
         let (repo, home) = (state.repo.clone(), state.home.clone());

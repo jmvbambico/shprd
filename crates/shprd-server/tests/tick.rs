@@ -6730,3 +6730,174 @@ fn a_pass_starts_the_tasks_whose_dep_landed_and_the_ones_added_since() {
         calls.lock().expect("lock")
     );
 }
+
+/// A coordinator pane that keeps every line it is told.
+#[derive(Default)]
+struct Told {
+    lines: Mutex<Vec<String>>,
+}
+
+impl shprd_server::Coordinator for Told {
+    fn pane(&self, _: &RunState) -> Option<String> {
+        Some(String::from("pane-1"))
+    }
+
+    fn tell(&self, _: &str, text: &str) -> Result<(), String> {
+        self.lines.lock().expect("lines").push(text.to_string());
+        Ok(())
+    }
+}
+
+/// A run where `T1` is working on a branch that changed `calc/ops.py`, `T4`
+/// (scope `calc/ops.py`) and `T5` (scope `docs`) are queued, and the person
+/// holds the overlap threshold at one file.
+fn overlap_fixture(extra: Vec<Event>) -> Fixture {
+    let mut log = vec![
+        started(),
+        added_scoped(2, "T1", "calc"),
+        spawned_ev(3, "T1"),
+        added_scoped(4, "T4", "calc/ops.py"),
+        added_scoped(5, "T5", "docs"),
+    ];
+    log.extend(extra);
+    let fixture = Fixture::new(log);
+    fixture.settings("version = 1\n\n[tasks]\noverlap_files = 1\n");
+    let repo = &fixture.repo;
+    git_in(repo, &["checkout", "-q", "shprd/r1/T1"]);
+    std::fs::create_dir_all(repo.join("calc")).expect("mkdir");
+    std::fs::write(repo.join("calc").join("ops.py"), "x = 1\n").expect("write");
+    git_in(repo, &["add", "calc"]);
+    git_in(repo, &["commit", "-m", "shprd test: T1 edits ops.py"]);
+    git_in(repo, &["checkout", "-q", "main"]);
+    fixture
+}
+
+/// One pass of `fixture` with a coordinator that keeps what it is told.
+fn overlap_pass(
+    fixture: &Fixture,
+    calls: &Arc<Mutex<Vec<String>>>,
+    told: &Arc<Told>,
+) -> shprd_server::tick::TickReport {
+    let mut worker = fixture.worker(
+        Arc::new(Scripted {
+            live: BTreeSet::from([String::from("T1")]),
+            ..Scripted::default()
+        }),
+        Arc::new(NoForge),
+        config(shprd_core::config::MergePolicy::Auto),
+        recording_start(Arc::clone(calls)),
+    );
+    worker.news = Some(shprd_server::NewsDesk {
+        coordinator: Arc::clone(told) as Arc<dyn shprd_server::Coordinator>,
+        settle_ms: 0,
+        clock: Arc::new(SystemClock) as Arc<dyn Clock + Send + Sync>,
+    });
+    worker.tick().expect("the pass ran")
+}
+
+#[test]
+fn a_task_sharing_files_with_a_running_task_waits_and_the_coordinator_is_told_once() {
+    let fixture = overlap_fixture(Vec::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let told = Arc::new(Told::default());
+    overlap_pass(&fixture, &calls, &told);
+    // T4 shares `calc/ops.py` with T1 and waits; T5 shares nothing and starts.
+    assert_eq!(*calls.lock().expect("calls"), ["T5"]);
+    overlap_pass(&fixture, &calls, &told);
+    let lines = told.lines.lock().expect("lines");
+    let held: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains("T4 waits for T1"))
+        .collect();
+    assert_eq!(held.len(), 1, "one line, however many passes: {lines:?}");
+    assert!(held[0].contains("calc/ops.py"), "{held:?}");
+    assert!(
+        !calls.lock().expect("calls").contains(&String::from("T4")),
+        "T4 never started"
+    );
+}
+
+#[test]
+fn a_task_sharing_nothing_with_a_running_task_starts_as_before() {
+    let fixture = overlap_fixture(Vec::new());
+    // Raise the bar above what T4 shares: nothing is held.
+    fixture.settings("version = 1\n\n[tasks]\noverlap_files = 2\n");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let told = Arc::new(Told::default());
+    overlap_pass(&fixture, &calls, &told);
+    let mut started = calls.lock().expect("calls").clone();
+    started.sort();
+    assert_eq!(started, ["T4", "T5"]);
+    assert!(
+        told.lines
+            .lock()
+            .expect("lines")
+            .iter()
+            .all(|line| !line.contains("waits for")),
+        "no hold, no line"
+    );
+}
+
+#[test]
+fn a_held_task_does_not_wait_on_a_dropped_task() {
+    let fixture = overlap_fixture(vec![ev(
+        6,
+        EventKind::TaskDropped {
+            task: String::from("T1"),
+            reason: String::from("shprd test: dropped"),
+        },
+    )]);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let told = Arc::new(Told::default());
+    overlap_pass(&fixture, &calls, &told);
+    assert!(
+        calls.lock().expect("calls").contains(&String::from("T4")),
+        "T4 starts: the task it shared files with is gone"
+    );
+}
+
+#[test]
+fn a_held_task_does_not_wait_on_a_stalled_task() {
+    // T1's agent has sat idle for longer than the quiet limit: it will not land
+    // soon, so nothing waits on it.
+    struct Quiet;
+    impl FactsSource for Quiet {
+        fn pr(&self, _: &shprd_core::state::Task, _: &RunState) -> Option<PrFacts> {
+            None
+        }
+        fn live(&self, _: &RunState) -> BTreeSet<String> {
+            BTreeSet::from([String::from("T1")])
+        }
+        fn reading(&self, _: &RunState, _: u64) -> Option<tick::HostReading> {
+            Some(tick::HostReading {
+                live: BTreeSet::from([String::from("T1")]),
+                idle: BTreeMap::from([(String::from("T1"), 1)]),
+                ..tick::HostReading::default()
+            })
+        }
+    }
+    let fixture = overlap_fixture(Vec::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let worker = fixture.worker(
+        Arc::new(Quiet),
+        Arc::new(NoForge),
+        config(shprd_core::config::MergePolicy::Auto),
+        recording_start(Arc::clone(&calls)),
+    );
+    worker.tick().expect("the pass ran");
+    assert!(calls.lock().expect("calls").contains(&String::from("T4")));
+}
+
+#[test]
+fn the_hold_is_the_ticks_alone_so_a_start_from_the_row_goes_ahead() {
+    // The row's Start goes through the starter, not the planner: the hold only
+    // stops the tick's own start.
+    let fixture = overlap_fixture(Vec::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let told = Arc::new(Told::default());
+    overlap_pass(&fixture, &calls, &told);
+    assert!(!calls.lock().expect("calls").contains(&String::from("T4")));
+    let start = recording_start(Arc::clone(&calls));
+    start(&fixture.repo, "T4").expect("the person's start goes ahead");
+    assert!(calls.lock().expect("calls").contains(&String::from("T4")));
+}
