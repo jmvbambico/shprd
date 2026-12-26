@@ -270,6 +270,7 @@ impl World {
             forge: self.forge.clone(),
             local: false,
             start,
+            fix_clash: None,
             review: None,
             close_reviewer: None,
             switch_reviewers: None,

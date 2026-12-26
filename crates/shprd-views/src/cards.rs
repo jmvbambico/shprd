@@ -649,6 +649,7 @@ mod tests {
             spawn_seq: Some(1),
             stopped: false,
             reopened: false,
+            clash_fix: None,
             report: None,
             gates: vec![GateResult {
                 gate: String::from(gate::REVIEW_GATE),

@@ -916,6 +916,27 @@ pub enum EventKind {
         /// The attempt that is open again.
         attempt: u32,
     },
+    /// A landing that clashed with the base was handed back to the attempt's own
+    /// worker, in the session it still has, instead of starting a fresh attempt.
+    ///
+    /// The worker was sent the files in conflict and the commits that landed in
+    /// between, and asked to merge the base and resolve only the conflicts. The
+    /// attempt, its worktree and its branch stay: the task is Working again,
+    /// its earlier review is remembered (not repeated) and the next review
+    /// covers the resolution alone. Recorded by the engine once the message
+    /// reached the worker.
+    ClashFixSent {
+        /// The task.
+        task: TaskId,
+        /// The attempt whose worker was sent the clash.
+        attempt: u32,
+        /// The files that were in conflict.
+        #[serde(default)]
+        files: Vec<String>,
+        /// How the worker was reached, in plain words: "typed into its open
+        /// session" or "resumed its claude session".
+        how: String,
+    },
     /// A review was handed to a reviewer for an attempt.
     ///
     /// `degraded` is the fact a landing decision needs: it records that the
@@ -1422,6 +1443,7 @@ impl EventKind {
             | Self::ScopeWidened { task, .. }
             | Self::TaskStopped { task, .. }
             | Self::TaskReopened { task, .. }
+            | Self::ClashFixSent { task, .. }
             | Self::TaskHold { task, .. }
             | Self::TaskModeSet { task, .. }
             | Self::FindingsRecorded { task, .. }
@@ -1631,6 +1653,12 @@ mod tests {
             EventKind::TaskReopened {
                 task: "M1.3".to_string(),
                 attempt: 1,
+            },
+            EventKind::ClashFixSent {
+                task: "M1.3".to_string(),
+                attempt: 1,
+                files: vec!["src/lib.rs".to_string()],
+                how: "typed into its open session".to_string(),
             },
             EventKind::ReviewRepinned {
                 task: "M1.1".to_string(),

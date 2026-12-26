@@ -530,6 +530,7 @@ fn event_label(kind: &EventKind) -> &'static str {
         EventKind::ScopeWidened { .. } => "scope_widened",
         EventKind::TaskStopped { .. } => "task_stopped",
         EventKind::TaskReopened { .. } => "task_reopened",
+        EventKind::ClashFixSent { .. } => "clash_fix_sent",
         EventKind::TaskHold { .. } => "task_hold",
         EventKind::TaskModeSet { .. } => "task_mode_set",
         EventKind::FindingsRecorded { .. } => "findings_recorded",

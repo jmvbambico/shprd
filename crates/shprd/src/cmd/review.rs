@@ -924,7 +924,10 @@ fn write_packet(
     // the reviewed head stands, only the resolution is under review.
     let decided_head = shprd_core::rules::carried_decision(task)
         .map(|decision| decision.head)
-        .or_else(|| reviewed_head_before_clash(task));
+        .or_else(|| reviewed_head_before_clash(task))
+        // A clash the attempt's own worker resolved in its session: the review
+        // before it stands, the resolution is what is read.
+        .or_else(|| attempt.clash_fix.as_ref().and_then(|fix| fix.reviewed_head.clone()));
     let mut delta_since = None;
     if let Some(accepted) = &decided_head
         && let Ok(Some(delta)) = shprd_git::changed::beyond_conflict_resolution(
@@ -4295,6 +4298,7 @@ project_dirs = []
             spawn_seq: Some(50),
             stopped: false,
             reopened: false,
+            clash_fix: None,
         };
         let asks: Vec<(TaskId, AskId, AskRecord)> = vec![
             ("dictation", Some("use mic")),

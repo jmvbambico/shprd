@@ -629,6 +629,7 @@ pub fn handoff(
             worktree: &continuing,
             tab_record: None,
             start_lock: None,
+            resume: None,
         },
     );
     let (tab_id, title, ready) = match opened {

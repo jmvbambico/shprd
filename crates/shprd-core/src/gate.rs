@@ -1154,6 +1154,7 @@ mod tests {
             spawn_seq: None,
             stopped: false,
             reopened: false,
+            clash_fix: None,
         }
     }
 

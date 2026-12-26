@@ -612,6 +612,25 @@ pub struct Attempt {
     /// worktree) instead of being refused as work in flight; a new attempt
     /// starts with this false.
     pub reopened: bool,
+    /// The landing clash this attempt's own worker was sent to resolve, in the
+    /// session it still had, rather than the engine starting a fresh attempt.
+    pub clash_fix: Option<ClashFix>,
+}
+
+/// A landing clash handed back to the attempt's own worker.
+///
+/// The earlier review is not repeated: the commit it covered is kept here, so
+/// the next review reads only what the worker changed beyond merging the base
+/// and resolving the conflicts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClashFix {
+    /// The `seq` of the engine's record of the hand-back.
+    pub seq: u64,
+    /// The commit the earlier review (or the person's decision) covered; `None`
+    /// when the clash was found before any review, so the review is whole.
+    pub reviewed_head: Option<String>,
+    /// True until the worker hands in again.
+    pub awaiting: bool,
 }
 
 /// A review handed to a reviewer for an attempt.
@@ -931,6 +950,7 @@ impl RunState {
                         reviews: Vec::new(),
                         stopped: false,
                         reopened: false,
+                        clash_fix: None,
                     });
                 }
             }
@@ -987,6 +1007,19 @@ impl RunState {
                         current.gates.clear();
                         current.reviews.clear();
                         rehand_in = true;
+                    }
+                    // A hand-in that answers a clash fix replaces the verdict that
+                    // covered the earlier head, as a re-hand-in on a passed task
+                    // does: its review is owed again (on the resolution alone).
+                    if let Some(current) = entry.attempts.last_mut()
+                        && let Some(fix) = current.clash_fix.as_mut()
+                        && fix.awaiting
+                    {
+                        fix.awaiting = false;
+                        if next == TaskStatus::Reported {
+                            current.gates.clear();
+                            current.reviews.clear();
+                        }
                     }
                     entry.status = next;
                     if let Some(current) = entry.attempts.last_mut() {
@@ -1326,6 +1359,36 @@ impl RunState {
                 // Its "branch moved" / "cannot be pinned" / "cannot be read"
                 // cards described the handed-in work, which is open again.
                 self.close_held_land_cards(task, CLOSED_REOPENED);
+            }
+            EventKind::ClashFixSent { task, attempt, .. } => {
+                // The worker has the clash in its own session: the attempt is
+                // Working again, its hand-in is open for a second one, and the
+                // commit the earlier review covered is kept for the next
+                // review's packet. Gates and reviews stay until the new hand-in
+                // replaces them, so the log of the failure reads as it was.
+                if let Some(entry) = self.task_mut(task)
+                    && entry.status == TaskStatus::Failed
+                    && let Some(current) = entry
+                        .attempts
+                        .iter_mut()
+                        .find(|current| current.n == *attempt)
+                {
+                    let reviewed_head = current.reviews.last().and_then(|request| {
+                        request.head.clone().or_else(|| {
+                            current
+                                .report
+                                .as_ref()
+                                .and_then(|report| report.commit.clone())
+                        })
+                    });
+                    current.report = None;
+                    current.clash_fix = Some(ClashFix {
+                        seq: event.seq,
+                        reviewed_head,
+                        awaiting: true,
+                    });
+                    entry.status = TaskStatus::Working;
+                }
             }
             EventKind::TaskDropped { task, reason } => {
                 // Terminal, and the reason is kept with it: a view that draws
