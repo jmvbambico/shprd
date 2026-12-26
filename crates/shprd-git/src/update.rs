@@ -330,15 +330,11 @@ pub fn rebuild_generated_clash(
         ));
     }
     // What the command changed: generated paths are committed with the merge,
-    // anything else means it is not the rebuild it was said to be.
-    let dirty = git.run(&["status", "--porcelain", "-z", "--untracked-files=all"])?;
-    let mut entries = dirty.split('\0').filter(|entry| !entry.is_empty());
-    while let Some(entry) = entries.next() {
-        let (status, path) = entry.split_at(entry.len().min(3));
-        if status.starts_with('R') || status.starts_with('C') {
-            // A rename lists its source as a second entry.
-            entries.next();
-        }
+    // anything else means it is not the rebuild it was said to be. The base's
+    // own cleanly merged changes are already staged, so only what differs from
+    // the index (modified, deleted or untracked) is the command's.
+    let dirty = git.run(&["ls-files", "-z", "-m", "-d", "-o", "--exclude-standard"])?;
+    for path in dirty.split('\0').filter(|path| !path.is_empty()) {
         if !rebuild.covers(path) {
             return undo(format!("the command also changed {path}"));
         }
@@ -453,6 +449,33 @@ mod generated_tests {
             3,
             "a merge commit"
         );
+    }
+
+    #[test]
+    fn a_base_that_also_moved_an_unrelated_file_still_rebuilds() {
+        let dir = clashing(false);
+        let repo = dir.path();
+        git_in(repo, &["checkout", "-q", "main"]);
+        std::fs::write(repo.join("other.txt"), "main moved\n").expect("write");
+        git_in(repo, &["commit", "-qam", "main moves another file"]);
+        git_in(repo, &["checkout", "-q", "feature"]);
+        let files = clash_files(repo);
+        assert_eq!(files, vec!["Cargo.lock".to_string()]);
+        let globs = vec!["Cargo.lock".to_string()];
+        let out = rebuild_generated_clash(
+            repo,
+            "feature",
+            "main",
+            &files,
+            &rebuild(&globs, "echo rebuilt > Cargo.lock"),
+        )
+        .expect("rebuild");
+        assert!(matches!(out, GeneratedUpdate::Rebuilt { .. }), "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("other.txt")).expect("other"),
+            "main moved\n"
+        );
+        assert!(git_in(repo, &["status", "--porcelain"]).is_empty());
     }
 
     #[test]
