@@ -744,6 +744,12 @@ pub fn clash_before_review(
 /// `git merge-tree`, which writes objects but touches no worktree and no ref.
 /// `None` when the merge is clean or git could not tell.
 pub(crate) fn trial_conflicts(git: &Git, base: &str, head: &str) -> Option<Vec<String>> {
+    trial_merge(git, base, head).flatten()
+}
+
+/// Like [`trial_conflicts`] but tells a clean merge (`Some(None)`) from git not
+/// being able to say (`None`).
+pub(crate) fn trial_merge(git: &Git, base: &str, head: &str) -> Option<Option<Vec<String>>> {
     let mut command = std::process::Command::new("git");
     command
         .args(["merge-tree", "--write-tree", "--name-only", base, head])
@@ -753,18 +759,20 @@ pub(crate) fn trial_conflicts(git: &Git, base: &str, head: &str) -> Option<Vec<S
         .stdin(std::process::Stdio::null());
     let output =
         shprd_core::spawn::output_timeout(&mut command, shprd_core::spawn::LOCAL_TIMEOUT).ok()?;
-    if output.status.code() != Some(1) {
-        return None;
+    match output.status.code() {
+        Some(0) => return Some(None),
+        Some(1) => {}
+        _ => return None,
     }
     let text = String::from_utf8_lossy(&output.stdout);
     // The first line is the tree; the unmerged names follow until a blank line.
-    Some(
+    Some(Some(
         text.lines()
             .skip(1)
             .take_while(|line| !line.is_empty())
             .map(str::to_string)
             .collect(),
-    )
+    ))
 }
 
 /// Lands one task into its integration branch, with no forge involved.

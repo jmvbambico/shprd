@@ -1279,6 +1279,21 @@ pub enum EventKind {
         /// Which try this nudge is.
         tries: u32,
     },
+    /// A task still being worked on was told, in its live session, that the
+    /// base moved under it and now clashes with its branch.
+    ///
+    /// Recorded once per base commit per task, so a later pass reads it
+    /// instead of warning the same worker again for the same landing.
+    BaseClashWarned {
+        /// The task.
+        task: TaskId,
+        /// Attempt number.
+        attempt: u32,
+        /// The base commit the branch was trial-merged against.
+        base_sha: String,
+        /// The files that would conflict.
+        files: Vec<String>,
+    },
     /// The fallback ladder handed a task to another program, once.
     ///
     /// `started` is false when the handover was attempted and could not be
@@ -1436,6 +1451,7 @@ impl EventKind {
             | Self::TaskApproved { task, .. }
             | Self::TaskLanded { task, .. }
             | Self::Nudged { task, .. }
+            | Self::BaseClashWarned { task, .. }
             | Self::Backup { task, .. }
             | Self::ProviderGaveUp { task, .. } => Some(task),
             Self::Escalated { task, .. } => task.as_deref(),
@@ -1750,6 +1766,12 @@ mod tests {
                 reason: "Provider overloaded".to_string(),
                 tries: 1,
             },
+            EventKind::BaseClashWarned {
+                task: "M1.1".to_string(),
+                attempt: 1,
+                base_sha: "abc1234".to_string(),
+                files: vec!["src/lib.rs".to_string()],
+            },
             EventKind::Backup {
                 task: "M1.1".to_string(),
                 attempt: 1,
@@ -1784,7 +1806,7 @@ mod tests {
     #[test]
     fn every_kind_round_trips() {
         let kinds = every_kind();
-        assert_eq!(kinds.len(), 36, "one case per EventKind variant");
+        assert_eq!(kinds.len(), 37, "one case per EventKind variant");
 
         for (index, kind) in kinds.into_iter().enumerate() {
             let event = Event {

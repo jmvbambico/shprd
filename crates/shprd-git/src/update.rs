@@ -148,6 +148,23 @@ pub fn own_lines_changed(
     )?)
 }
 
+/// A running task's branch trial-merged against `base`, with no worktree
+/// touched. `Some(None)` when it merges cleanly (or is already up to date),
+/// `Some(Some((files, landed)))` with the files that would conflict and the
+/// commits on `base` the branch lacks, and `None` when git cannot tell.
+pub fn trial_clash(
+    repo: &Path,
+    worktree: &Path,
+    branch: &str,
+    base: &str,
+) -> Option<Option<(Vec<String>, Vec<String>)>> {
+    let git = Git::new(repo);
+    let tip = crate::land::task_tip(repo, worktree, branch).ok()?;
+    let base_sha = git.rev_parse(&format!("{base}^{{commit}}")).ok()?;
+    let outcome = crate::land::trial_merge(&git, &base_sha, &tip)?;
+    Some(outcome.map(|files| (files, landed_between(&git, &base_sha, &tip))))
+}
+
 /// The commits on `base` that `tip` lacks, one `sha subject` line each.
 pub fn landed_since(worktree: &Path, tip: &str, base: &str) -> Vec<String> {
     landed_between(&Git::new(worktree), base, tip)
