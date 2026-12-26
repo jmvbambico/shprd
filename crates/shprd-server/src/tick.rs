@@ -1156,7 +1156,7 @@ impl Worker {
         let reading = reading.unwrap_or_default();
         let live = reading.live.clone();
         let (tips, moved) = self.tips_and_moved(&state);
-        let facts = Facts {
+        let mut facts = Facts {
             prs: self.state_prs(&state, &tips),
             live: live.clone(),
             live_unknown: !host_known,
@@ -1166,12 +1166,16 @@ impl Worker {
             protected: self.protected_tasks(&state),
             moved,
             tips,
+            overlaps: BTreeMap::new(),
             now_ms: SystemClock.now_ms(),
         };
         // The ladder's facts are read before the phases because a provider cut
         // is what makes a task read "Needs you" rather than "Working".
         let ladder = self.ladder_plan(&state);
         let phases = self.phases(&state, &facts, &reading, &ladder.retries);
+        // A queued task that shares files with a running one waits for it; this
+        // needs the phases, because a stalled or stopped task is not waited on.
+        facts.overlaps = self.file_overlaps(&state, &phases, &reading, facts.now_ms);
         crate::snapshot::remember_facts(&state, &facts);
         let steps = tick::plan(&Input {
             state: &state,
@@ -3135,6 +3139,126 @@ impl Worker {
                     "{task} is held from landing: its worktree's branch tip cannot be read ({reason}). It lands once the tip reads and matches the reviewed commit."
                 ),
             );
+        }
+    }
+
+    /// The queued tasks that wait for a running task because both are likely to
+    /// change the same files (`tasks.overlap_files`), each with the task and the
+    /// files, and one line of news per pair to the coordinator.
+    ///
+    /// A task waited on is one that is working, ready or merging and whose agent
+    /// has not been quiet for [`shprd_views::news::QUIET_MS`]: a task that is
+    /// stalled, stopped, failed, dropped or landed will not land soon, so nothing
+    /// waits on it.
+    fn file_overlaps(
+        &self,
+        state: &RunState,
+        phases: &BTreeMap<String, Phase>,
+        reading: &HostReading,
+        now_ms: u64,
+    ) -> BTreeMap<String, shprd_core::tick::FileOverlap> {
+        let mut found = BTreeMap::new();
+        let Some(run) = state.run.as_ref() else {
+            return found;
+        };
+        let threshold = shprd_core::settings::Loaded::read(&self.home, Some(&self.repo))
+            .map(|loaded| loaded.resolve(None).tasks().overlap_files)
+            .unwrap_or(shprd_core::settings::DEFAULT_OVERLAP_FILES)
+            as usize;
+        if threshold == 0 {
+            return found;
+        }
+        let waiting: Vec<&Task> = state
+            .tasks
+            .values()
+            .map(|task| &**task)
+            .filter(|task| {
+                task.status == TaskStatus::Queued
+                    && !task.held
+                    && matches!(
+                        phases.get(&task.id),
+                        None | Some(Phase::ToDo | Phase::Queued)
+                    )
+                    && task.deps.iter().all(|dep| {
+                        state
+                            .tasks
+                            .get(dep)
+                            .is_some_and(|found| found.status == TaskStatus::Integrated)
+                    })
+            })
+            .collect();
+        if waiting.is_empty() {
+            return found;
+        }
+        // What each running task has changed on its branch so far.
+        let mut running: Vec<(&Task, Vec<String>)> = Vec::new();
+        for task in state.tasks.values().map(|task| &**task) {
+            let Some(attempt) = task.latest_attempt() else {
+                continue;
+            };
+            let at_work = matches!(
+                phases.get(&task.id),
+                Some(Phase::Working | Phase::NeedsYou | Phase::Ready | Phase::Merging)
+            );
+            let stalled = reading
+                .idle
+                .get(&task.id)
+                .is_some_and(|since| now_ms.saturating_sub(*since) >= shprd_views::news::QUIET_MS);
+            if !at_work
+                || stalled
+                || matches!(task.status, TaskStatus::Integrated | TaskStatus::Dropped)
+                || (attempt.stopped && attempt.report.is_none())
+            {
+                continue;
+            }
+            let changed = shprd_git::changed::task_changes(
+                &self.repo,
+                &run.integration_branch,
+                &attempt.branch,
+            )
+            .unwrap_or_default();
+            running.push((task, changed));
+        }
+        for task in waiting {
+            let likely =
+                shprd_core::overlap::likely_files(&task.title, &task.scope, &task.acceptance);
+            if likely.is_empty() {
+                continue;
+            }
+            let best = running
+                .iter()
+                .filter(|(other, _)| other.id != task.id)
+                .map(|(other, changed)| {
+                    (other, shprd_core::overlap::shared_files(&likely, changed))
+                })
+                .filter(|(_, files)| files.len() >= threshold)
+                .max_by_key(|(_, files)| files.len());
+            if let Some((other, files)) = best {
+                self.tell_file_overlap(state, &task.id, &other.id, &files);
+                found.insert(
+                    task.id.clone(),
+                    shprd_core::tick::FileOverlap {
+                        on: other.id.clone(),
+                        files,
+                    },
+                );
+            }
+        }
+        found
+    }
+
+    /// Tells the coordinator, once per pair for this process, that a queued task
+    /// waits for a running one because they share files.
+    fn tell_file_overlap(&self, state: &RunState, task: &str, on: &str, files: &[String]) {
+        static TOLD: std::sync::OnceLock<std::sync::Mutex<BTreeSet<String>>> =
+            std::sync::OnceLock::new();
+        let told = TOLD.get_or_init(Default::default);
+        let first = told
+            .lock()
+            .map(|mut set| set.insert(format!("{}:{task}:{on}", self.repo.display())))
+            .unwrap_or(false);
+        if first {
+            self.tell_coordinator(state, &shprd_core::overlap::hold_line(task, on, files));
         }
     }
 
