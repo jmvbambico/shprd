@@ -832,6 +832,7 @@ impl RunState {
                 | EventKind::ChecksFailed { .. }
                 | EventKind::Escalated { .. }
                 | EventKind::Nudged { .. }
+                | EventKind::BaseClashWarned { .. }
                 | EventKind::Backup { .. }
                 | EventKind::ProviderGaveUp { .. }
         );
@@ -1716,6 +1717,8 @@ impl RunState {
                 // `GateBaselined` follows.
                 self.gate_baselines.stale = true;
             }
+            // A warning to a live worker: the log is its record, nothing folds.
+            EventKind::BaseClashWarned { .. } => {}
             EventKind::RunPaused => self.paused = true,
             EventKind::RunResumed => self.paused = false,
             EventKind::RunFinished { abandoned } => {

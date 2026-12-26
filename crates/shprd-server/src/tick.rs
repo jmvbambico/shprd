@@ -596,6 +596,32 @@ fn remember_coordinator_nudge(repo: &Path, cut: &str) {
     }
 }
 
+/// The base commit each running task was last trial-merged against, by
+/// repository and task, so a pass trial-merges a task once per landing.
+fn clash_checked() -> &'static std::sync::Mutex<BTreeMap<String, String>> {
+    static CHECKED: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, String>>> =
+        std::sync::OnceLock::new();
+    CHECKED.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+/// What a running worker is told when the base moved under it and now clashes.
+fn clash_warning(base: &str, files: &[String], landed: &[String]) -> String {
+    let mut text = format!(
+        "Heads up: work landed on {base} and your branch would now conflict with it in: {}.",
+        files.join(", ")
+    );
+    if !landed.is_empty() {
+        text.push_str(" Landed since you branched: ");
+        text.push_str(&landed.join("; "));
+        text.push('.');
+    }
+    text.push_str(&format!(
+        " Please merge {base} into your branch now, resolve the clash keeping both sides' work, \
+         commit, and carry on."
+    ));
+    text
+}
+
 /// A fallback host, shared with the pass that runs it.
 pub type FallbackSourceArc = Arc<dyn FallbackSource>;
 
@@ -1097,6 +1123,7 @@ impl Worker {
         {
             state = fresh;
         }
+        self.warn_running_clashes(&state);
         if self.repin_unchanged(&state)
             && let Ok((fresh, _)) = ledger::load(&self.repo)
         {
@@ -2694,6 +2721,96 @@ impl Worker {
             any |= self.update_if_behind(state, task, &target).unwrap_or(false);
         }
         any
+    }
+
+    /// Warns each running task whose branch would now clash with the base.
+    ///
+    /// When the base moves (a task landed), every task still being worked on is
+    /// trial-merged against it with no worktree touched and the result logged.
+    /// A clashing one gets one message in its live session naming the files and
+    /// the commits that landed, asking it to merge the base in and carry on,
+    /// and the warning is recorded so the board shows it. A clean one is left
+    /// alone, a task that already reported is left to the landing's own clash
+    /// handling, and a landing is warned about at most once per task.
+    fn warn_running_clashes(&self, state: &RunState) {
+        let (Some(run), Some(source)) = (state.run.as_ref(), self.fallback.as_ref()) else {
+            return;
+        };
+        let running: Vec<&Arc<Task>> = state
+            .tasks
+            .values()
+            .filter(|task| task.status == TaskStatus::Working)
+            .filter(|task| {
+                task.latest_attempt()
+                    .is_some_and(|a| a.report.is_none() && !a.stopped && !a.reopened)
+            })
+            .collect();
+        if running.is_empty() {
+            return;
+        }
+        let base_name = self.update_target(run);
+        let base_ref = shprd_git::sync::freshest_base(&Git::new(&self.repo), &base_name);
+        let Ok(base_sha) = Git::new(&self.repo).rev_parse(&format!("{base_ref}^{{commit}}")) else {
+            return;
+        };
+        let events = ledger::load(&self.repo)
+            .map(|(_, events)| events)
+            .unwrap_or_default();
+        for task in running {
+            let Some(attempt) = task.latest_attempt() else {
+                continue;
+            };
+            let key = format!("{}|{}|{}", self.repo.display(), task.id, attempt.n);
+            if clash_checked()
+                .lock()
+                .is_ok_and(|seen| seen.get(&key) == Some(&base_sha))
+            {
+                continue;
+            }
+            let warned = events.iter().any(|event| {
+                matches!(&event.kind, EventKind::BaseClashWarned { task: t, attempt: n, base_sha: b, .. }
+                    if *t == task.id && *n == attempt.n && *b == base_sha)
+            });
+            let worktree = PathBuf::from(&attempt.worktree);
+            let outcome =
+                shprd_git::update::trial_clash(&self.repo, &worktree, &attempt.branch, &base_ref);
+            let remember = |done: bool| {
+                if done && let Ok(mut seen) = clash_checked().lock() {
+                    seen.insert(key.clone(), base_sha.clone());
+                }
+            };
+            let Some((files, landed)) = outcome else {
+                tracing::info!(task = %task.id, base = %base_name, "running task merges cleanly with the new base");
+                remember(true);
+                continue;
+            };
+            if warned {
+                remember(true);
+                continue;
+            }
+            let text = clash_warning(&base_name, &files, &landed);
+            match source.nudge(&task.id, &attempt.agent, &text) {
+                Ok(_) => {
+                    tracing::info!(task = %task.id, base = %base_name, ?files, "running task would clash with the new base: warned");
+                    let recorded = self.commit(EventKind::BaseClashWarned {
+                        task: task.id.clone(),
+                        attempt: attempt.n,
+                        base_sha: base_sha.clone(),
+                        files,
+                    });
+                    match recorded {
+                        Ok(seq) => self.notify(Some(seq)),
+                        Err(err) => {
+                            tracing::warn!(task = %task.id, %err, "could not record the clash warning")
+                        }
+                    }
+                    remember(true);
+                }
+                Err(err) => {
+                    tracing::warn!(task = %task.id, %err, "could not warn the running task; will try again");
+                }
+            }
+        }
     }
 
     /// The branch a task lands onto: the base on a forge; locally the branch
