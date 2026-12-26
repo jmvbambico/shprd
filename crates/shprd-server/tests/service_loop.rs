@@ -286,6 +286,7 @@ impl Fixture {
             // checkout is on (`main`).
             local: true,
             start,
+            fix_clash: None,
             review: Some(review),
             close_reviewer: None,
             switch_reviewers: None,

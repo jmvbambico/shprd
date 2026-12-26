@@ -629,6 +629,7 @@ pub fn handoff(
             worktree: &continuing,
             tab_record: None,
             start_lock: None,
+            resume: None,
         },
     );
     let (tab_id, title, ready) = match opened {
@@ -1205,6 +1206,141 @@ project_dirs = []
                 if pane == &tabs[0].root_pane && text == "keep going")
         });
         assert!(wrote, "the prompt did not reach {:?}", tabs[0].root_pane);
+    }
+
+    /// A landing clash is typed into the worker's open session, and the pane it
+    /// reaches is the one the attempt started, not a new one.
+    #[test]
+    fn a_clash_is_typed_into_the_workers_open_session() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        let tabs = spawn::all_handles(&mux).unwrap_or_default();
+        let opened = tabs_created(&mux);
+
+        let how = crate::cmd::clash_fix::deliver(
+            &mux,
+            scratch.root(),
+            scratch.home.path(),
+            &Actor::Engine,
+            "T1",
+            "merge main and resolve src/a.rs",
+        )
+        .unwrap_or_else(|why| panic!("the open session was not reached: {why}"));
+
+        assert_eq!(how, "typed into its open session");
+        assert_eq!(tabs_created(&mux), opened, "no second agent was launched");
+        let wrote = mux.calls().iter().any(|call| {
+            matches!(call, Call::Write(pane, text, true)
+                if pane == &tabs[0].root_pane && text == "merge main and resolve src/a.rs")
+        });
+        assert!(wrote, "the message did not reach {:?}", tabs[0].root_pane);
+    }
+
+    /// When the session has ended and the program cannot be resumed, the reason
+    /// comes back so the engine starts a fresh attempt, and nothing is typed.
+    #[test]
+    fn a_clash_with_no_session_left_says_why_and_types_nothing() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        let tabs = spawn::all_handles(&mux).unwrap_or_default();
+        mux.set_state(&tabs[0].root_pane, shprd_mux::AgentState::Done);
+        let writes = |mux: &FakeMux| {
+            mux.calls()
+                .iter()
+                .filter(|call| matches!(call, Call::Write(..)))
+                .count()
+        };
+        let before = writes(&mux);
+
+        let why = match crate::cmd::clash_fix::deliver(
+            &mux,
+            scratch.root(),
+            scratch.home.path(),
+            &Actor::Engine,
+            "T1",
+            "merge main and resolve src/a.rs",
+        ) {
+            Ok(how) => panic!("reached a session that is gone: {how}"),
+            Err(why) => why,
+        };
+
+        assert!(why.contains("its session has ended"), "{why}");
+        assert_eq!(writes(&mux), before, "nothing was typed");
+    }
+
+    /// When the pane is gone, the program is started again on the session it
+    /// left in the worktree, with the message as its turn, and a worker is
+    /// launched on the existing worktree: the path that needs no open pane.
+    #[test]
+    fn a_clash_resumes_the_program_on_the_session_it_left() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let mut env = scratch.env(&ctx, &["pi"]);
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/harness/pi.toml"
+        ))
+        .unwrap_or_else(|err| panic!("{err}"));
+        env.programs = vec![Program {
+            spec: toml::from_str::<HarnessSpec>(&text).unwrap_or_else(|err| panic!("{err}")),
+            installed: true,
+        }];
+        env.transcript_roots = shprd_agents::transcript::Roots::at(scratch.home.path());
+        let mux = mux_with_workspace(&scratch);
+        let request = SpawnRequest {
+            task: "T1".to_string(),
+            agent: Some("pi".to_string()),
+            effort: None,
+        };
+        let worktree = spawn::spawn(&mux, &env, &request)
+            .unwrap_or_else(|err| panic!("{err}"))
+            .worktree;
+        // The worker's pane is gone, and it left a session in its worktree.
+        let tabs = spawn::all_handles(&mux).unwrap_or_default();
+        mux.set_state(&tabs[0].root_pane, shprd_mux::AgentState::Done);
+        let slug = shprd_agents::transcript::cwd_slug(
+            shprd_agents::spec::TranscriptFormat::PiJsonl,
+            &worktree,
+        );
+        let dir = scratch.home.path().join(".pi/agent/sessions").join(slug);
+        std::fs::create_dir_all(&dir).unwrap_or_default();
+        std::fs::write(
+            dir.join("2099-01-01_shprd-test.jsonl"),
+            "{\"type\":\"session\"}\n",
+        )
+        .unwrap_or_default();
+        let opened = tabs_created(&mux);
+
+        let how = crate::cmd::clash_fix::deliver_with(
+            &mux,
+            scratch.home.path(),
+            &ctx,
+            "T1",
+            "merge main and resolve src/a.rs",
+            |_| Ok(env),
+        )
+        .unwrap_or_else(|why| panic!("the session was not resumed: {why}"));
+
+        assert_eq!(how, "resumed its pi session");
+        assert_eq!(tabs_created(&mux), opened + 1, "one worker was relaunched");
+        let launched = mux.calls().iter().any(|call| match call {
+            Call::Spawn(_, _, argv, _, _) => {
+                let line = argv.join(" ");
+                line.contains("shprd-test") || line.contains("2099-01-01")
+            }
+            _ => false,
+        });
+        assert!(
+            launched,
+            "the resumed launch names the session: {:?}",
+            mux.calls()
+        );
     }
 
     /// A host that forgets the old tab while its worker still runs must not

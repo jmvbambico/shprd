@@ -5,6 +5,7 @@ pub mod agent;
 pub mod answer;
 pub mod approve;
 pub mod ask;
+pub mod clash_fix;
 pub mod confirm;
 pub mod dagr;
 pub mod deliver;
@@ -300,6 +301,8 @@ pub fn kind_name(kind: &EventKind) -> &'static str {
         EventKind::ScopeWidened { .. } => "scope_widened",
         EventKind::TaskStopped { .. } => "task_stopped",
         EventKind::TaskReopened { .. } => "task_reopened",
+        EventKind::ClashFixSent { .. } => "clash_fix_sent",
+        EventKind::ClashFixUnreached { .. } => "clash_fix_unreached",
         EventKind::TaskHold { .. } => "task_hold",
         EventKind::TaskModeSet { .. } => "task_mode_set",
         EventKind::FindingsRecorded { .. } => "findings_recorded",

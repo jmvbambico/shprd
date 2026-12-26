@@ -116,6 +116,7 @@ impl Fixture {
             forge,
             local: false,
             start,
+            fix_clash: None,
             review: None,
             close_reviewer: None,
             switch_reviewers: None,
@@ -842,6 +843,7 @@ fn a_pass_publishes_its_writes_on_the_service_hub() {
         forge,
         local: false,
         start: recording_start(Arc::new(Mutex::new(Vec::new()))),
+        fix_clash: None,
         review: None,
         close_reviewer: None,
         switch_reviewers: None,
@@ -1200,6 +1202,7 @@ fn a_hand_in_starts_the_engine_reviewer() {
         forge: Arc::new(NoForge),
         local: false,
         start: recording_start(Arc::new(Mutex::new(Vec::new()))),
+        fix_clash: None,
         review: Some(review),
         close_reviewer: None,
         switch_reviewers: None,
@@ -1243,6 +1246,7 @@ fn a_pass_without_a_reviewer_passes_the_hand_in_on_its_checks() {
         forge: Arc::new(NoForge),
         local: false,
         start: recording_start(Arc::new(Mutex::new(Vec::new()))),
+        fix_clash: None,
         review: Some(review),
         close_reviewer: None,
         switch_reviewers: None,
@@ -1278,6 +1282,7 @@ fn reviewing(fixture: &Fixture, review: shprd_server::Reviewer) -> Worker {
         forge: Arc::new(NoForge),
         local: false,
         start: recording_start(Arc::new(Mutex::new(Vec::new()))),
+        fix_clash: None,
         review: Some(review),
         close_reviewer: None,
         switch_reviewers: None,
@@ -4281,6 +4286,165 @@ fn a_clash_found_while_landing_sends_the_task_back_and_never_blocks_the_next_tas
             .any(|step| step.action == "send_back" && step.task == "A"),
         "A is sent back: {next:?}"
     );
+}
+
+/// A fixture where A has passed review and its landing clashes with work that
+/// landed after it, run through the pass that finds the clash and plans the
+/// send-back, with `fixer` as the way to reach the worker's session.
+fn landing_clash_pass(
+    fixer: Option<shprd_server::ClashFixer>,
+) -> (
+    Fixture,
+    Arc<Mutex<Vec<String>>>,
+    Worker,
+    shprd_server::TickReport,
+) {
+    let fixture = Fixture::plain(vec![started()]);
+    let [(tree_a, head_a), (tree_b, head_b)] = clashing_and_clean(&fixture);
+    git_in(&fixture.repo, &["branch", "integration/m8", "main"]);
+    let mut log = Vec::new();
+    log.extend(ready_task(
+        2,
+        "A",
+        &head_a,
+        &tree_a.display().to_string(),
+        "shprd/r1/A",
+        1,
+    ));
+    log.extend(ready_task(
+        8,
+        "B",
+        &head_b,
+        &tree_b.display().to_string(),
+        "shprd/r1/B",
+        2,
+    ));
+    for event in log {
+        append(&fixture, event.actor, event.kind);
+    }
+    let forge = forge_with(&[("A", 1, &head_a), ("B", 2, &head_b)]);
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let mut worker = fixture.worker(
+        Arc::new(Scripted::default()),
+        forge,
+        config(shprd_core::config::MergePolicy::Auto),
+        recording_start(Arc::clone(&starts)),
+    );
+    worker.fix_clash = fixer;
+    let report = worker.tick().expect("the pass that finds the clash ran");
+    (fixture, starts, worker, report)
+}
+
+#[test]
+fn a_clash_goes_back_to_the_workers_open_session_and_spends_no_new_attempt() {
+    let sent: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&sent);
+    let (fixture, starts, worker, next) = landing_clash_pass(Some(Arc::new(
+        move |_repo: &Path, task: &str, message: &str| {
+            record
+                .lock()
+                .map_err(|_| String::from("poisoned"))?
+                .push((task.to_string(), message.to_string()));
+            Ok(String::from("typed into its open session"))
+        },
+    )));
+    let step = next
+        .steps
+        .iter()
+        .find(|step| step.action == "send_back" && step.task == "A")
+        .unwrap_or_else(|| panic!("A is handed back: {next:?}"));
+    assert!(
+        step.detail.contains("sent to its own worker") && step.detail.contains("no new attempt"),
+        "the pass says which path it took: {}",
+        step.detail
+    );
+    assert!(
+        starts.lock().expect("lock").is_empty(),
+        "no fresh attempt is started"
+    );
+    let sent = sent.lock().expect("lock");
+    assert_eq!(sent.len(), 1, "the worker is told once: {sent:?}");
+    assert_eq!(sent[0].0, "A");
+    assert!(
+        sent[0].1.contains("proof.log") && sent[0].1.contains("Files in conflict"),
+        "the message names the files in conflict: {}",
+        sent[0].1
+    );
+    assert!(
+        sent[0].1.contains("Commits that landed in between") && sent[0].1.contains("main"),
+        "and the commits that landed meanwhile: {}",
+        sent[0].1
+    );
+    let state = fixture.state();
+    let a = state.tasks.get("A").expect("A");
+    assert_eq!(a.status, shprd_core::state::TaskStatus::Working);
+    assert_eq!(a.attempts.len(), 1, "the same attempt carries on");
+    let fix = a.attempts[0]
+        .clash_fix
+        .as_ref()
+        .expect("the hand-back is recorded");
+    assert!(fix.awaiting);
+    assert!(
+        fixture.events().iter().any(|event| matches!(
+            &event.kind,
+            EventKind::ClashFixSent { how, files, .. }
+                if how == "typed into its open session" && files.iter().any(|f| f == "proof.log")
+        )),
+        "the log says how the worker was reached"
+    );
+    // The pass after that leaves the worker to its work.
+    let after = worker.tick().expect("a further pass ran");
+    assert!(
+        !after.steps.iter().any(|step| step.action == "send_back"),
+        "nothing more is sent: {after:?}"
+    );
+}
+
+#[test]
+fn a_clash_with_no_reachable_session_falls_back_to_a_fresh_attempt_and_says_so() {
+    let (fixture, starts, _worker, next) =
+        landing_clash_pass(Some(Arc::new(|_: &Path, _: &str, _: &str| {
+            Err(String::from(
+                "its session has ended; claude left no session to resume",
+            ))
+        })));
+    let step = next
+        .steps
+        .iter()
+        .find(|step| step.action == "send_back" && step.task == "A")
+        .unwrap_or_else(|| panic!("A is sent back: {next:?}"));
+    assert!(
+        step.detail.contains("no session to fix the clash in")
+            && step.detail.contains("starting a fresh attempt"),
+        "the pass says the fallback was taken: {}",
+        step.detail
+    );
+    assert_eq!(
+        *starts.lock().expect("lock"),
+        vec![String::from("A")],
+        "a fresh attempt is started"
+    );
+    assert!(
+        !fixture
+            .events()
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ClashFixSent { .. })),
+        "nothing is recorded as handed back"
+    );
+    assert!(
+        fixture.events().iter().any(|event| matches!(
+            &event.kind,
+            EventKind::ClashFixUnreached { reason, .. } if reason.contains("session has ended")
+        )),
+        "the log says the fallback path was taken, and why"
+    );
+}
+
+#[test]
+fn a_clash_with_no_session_wired_goes_back_for_a_fresh_attempt_as_before() {
+    let (_fixture, starts, worker, _report) = landing_clash_pass(None);
+    assert!(worker.fix_clash.is_none());
+    assert_eq!(*starts.lock().expect("lock"), vec![String::from("A")]);
 }
 
 /// How the task's own work reached the base before the pass looked.

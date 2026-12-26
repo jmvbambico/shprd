@@ -881,6 +881,16 @@ pub type Starter = Arc<dyn Fn(&Path, &str) -> Result<String, String> + Send + Sy
 /// closure returns one line about the reviewer it opened.
 pub type Reviewer = Arc<dyn Fn(&Path, &str) -> Result<String, String> + Send + Sync>;
 
+/// What the tick needs to hand a landing clash back to the attempt's own worker.
+///
+/// The binary passes a closure that reaches the worker through the host: typed
+/// into its open session or, when the pane is gone, the program resumed on its
+/// own session. It takes the repository, the task and the message to deliver,
+/// and answers how the worker was reached (`Ok`, one plain phrase) or why no
+/// session could be (`Err`), which sends the task back for a fresh attempt as
+/// before.
+pub type ClashFixer = Arc<dyn Fn(&Path, &str, &str) -> Result<String, String> + Send + Sync>;
+
 /// What the tick needs to move a review off a reviewer that is out of quota.
 ///
 /// The binary passes its own `review::switch_exhausted`, which looks at every
@@ -967,6 +977,13 @@ pub struct Worker {
     pub local: bool,
     /// Starts an agent on a task.
     pub start: Starter,
+    /// Hands a landing clash back to the attempt's own worker, in the session it
+    /// still has.
+    ///
+    /// `None` when the caller has no host to reach a worker through (a test, a
+    /// record-only pass): a clash then goes back for a fresh attempt, as it
+    /// always did.
+    pub fix_clash: Option<ClashFixer>,
     /// Starts the engine's reviewer on a hand-in.
     ///
     /// `None` when the caller has no review path (a record-only pass): the
@@ -4007,8 +4024,42 @@ impl Worker {
             task: task.to_string(),
             attempt,
         };
+        // A landing clash goes to the worker that still has the work open before
+        // a new attempt is spent on it; the detail of whichever path was taken
+        // is what the pass reports.
+        let mut taken = None;
+        if let Some(fixer) = self.fix_clash.as_ref()
+            && let Some(found) = state.tasks.get(task)
+            && shprd_core::rules::clash_fix_in_session(found)
+        {
+            match self.fix_clash_in_session(state, fixer, task) {
+                Ok(detail) => {
+                    return Ok(StepReport::done(&step, detail, self.last_seq()));
+                }
+                Err(why) => {
+                    // The log says which path was taken: the fresh attempt that
+                    // follows is told apart from an ordinary send-back by this.
+                    if let Some(attempt) = found.latest_attempt() {
+                        let _ = self.commit(EventKind::ClashFixUnreached {
+                            task: task.to_string(),
+                            attempt: attempt.n,
+                            reason: why.clone(),
+                        });
+                    }
+                    taken = Some(format!(
+                        "{task}: no session to fix the clash in ({why}); starting a fresh attempt"
+                    ));
+                }
+            }
+        }
         match (self.start)(&self.repo, task) {
-            Ok(detail) => self.report_spawn(&step, detail),
+            Ok(detail) => self.report_spawn(
+                &step,
+                match taken {
+                    Some(note) => format!("{note}: {detail}"),
+                    None => detail,
+                },
+            ),
             Err(reason) => {
                 let told = self.escalate_send_back_failure(state, task, attempt, &reason);
                 match told {
@@ -4019,6 +4070,65 @@ impl Worker {
                 }
             }
         }
+    }
+
+    /// Sends a clash to the attempt's own worker and records that it went.
+    ///
+    /// The message names the files in conflict and the commits that landed in
+    /// between, and asks for the base to be merged with only the conflicts
+    /// resolved. The record is made after the message went (nothing is undone if
+    /// the worker cannot be reached), but the rules are asked first, so a clash
+    /// the log would refuse is never sent. `Err` says why no session could be
+    /// reached, and the caller falls back to a fresh attempt.
+    fn fix_clash_in_session(
+        &self,
+        state: &RunState,
+        fixer: &ClashFixer,
+        task: &str,
+    ) -> Result<String, String> {
+        let found = state
+            .tasks
+            .get(task)
+            .ok_or_else(|| format!("no task {task:?} in this run"))?;
+        let attempt = found
+            .latest_attempt()
+            .ok_or_else(|| format!("task {task:?} has no attempt"))?;
+        let run = state.run.as_ref().ok_or("the run has not started")?;
+        let base = if self.local {
+            run.review_base(true).to_string()
+        } else {
+            shprd_git::changed::landing_target(
+                self.forge(),
+                &attempt.branch,
+                run.review_base(false),
+            )
+        };
+        let brief = shprd_git::land::clash_brief(&self.repo, &base, &attempt.branch);
+        let kind = EventKind::ClashFixSent {
+            task: task.to_string(),
+            attempt: attempt.n,
+            files: brief.files.clone(),
+            how: String::new(),
+        };
+        state
+            .check_as(
+                &self.actor,
+                &kind,
+                shprd_core::log::Clock::now_ms(&shprd_core::log::SystemClock),
+            )
+            .map_err(|err| err.to_string())?;
+        let message = clash_message(task, attempt.n, &brief);
+        let how = fixer(&self.repo, task, &message)?;
+        let seq = self.commit(EventKind::ClashFixSent {
+            task: task.to_string(),
+            attempt: attempt.n,
+            files: brief.files,
+            how: how.clone(),
+        })?;
+        self.notify(Some(seq));
+        Ok(format!(
+            "{task}: clashed with {base}; sent to its own worker ({how}), no new attempt"
+        ))
     }
 
     /// Raises the card of a task whose review stalled (the same finding came
@@ -5866,6 +5976,32 @@ fn open_fail(task: &str, branch: &str, err: &integrate::IntegrateError) -> LandF
         )),
         cause: land::tail_lines(&format!("opening the integration worktree: {text}")),
     }
+}
+
+/// The one-paragraph message a worker gets when its landing clashed: the files
+/// in conflict, the commits that landed in between, and the only thing asked of
+/// it. One paragraph, because it is typed into the worker's prompt as one turn.
+pub fn clash_message(task: &str, attempt: u32, brief: &shprd_git::land::ClashBrief) -> String {
+    let files = if brief.files.is_empty() {
+        String::from("the files your change touches")
+    } else {
+        brief.files.join(", ")
+    };
+    let landed = if brief.landed.is_empty() {
+        String::from("work that landed after you branched")
+    } else {
+        brief.landed.join("; ")
+    };
+    format!(
+        "shprd: task {task} clashed with the base when it was about to land. Files in conflict: \
+         {files}. Commits that landed in between: {landed}. Merge `{base}` into your branch (do \
+         not rebase), resolve ONLY the conflicts keeping both sides' work, change nothing else, \
+         run the checks again, commit, and hand in again with `shprd agent report --task {task} \
+         --attempt {attempt} --status completed --summary <one line> --check \
+         <gate>|<command>|<exit code>` (plus `--commit <sha>`). The earlier review stands for the rest; only your resolution is \
+         reviewed again.",
+        base = brief.base_ref
+    )
 }
 
 /// What a clashing landing says: the plain sentence, then the files.

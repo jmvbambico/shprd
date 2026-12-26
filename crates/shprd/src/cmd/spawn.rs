@@ -557,6 +557,7 @@ pub(crate) fn spawn_locked(
             worktree: &created,
             tab_record: Some(&tab_path(&env.briefs_dir, &env.run, &task.id, attempt)),
             start_lock: Some(lock),
+            resume: None,
         },
     );
     let (tab_id, tab, ready) = match opened {
@@ -864,6 +865,43 @@ pub(crate) fn queue_start(ctx: &Ctx, home: Option<&Path>, task: &str, queued: St
     }
 }
 
+/// What a worker of `program` is launched with: the access mode and fast mode
+/// of the worker line that program runs on, and the effort to pass.
+///
+/// A start resolves exactly this for its pick; a resumed worker is launched with
+/// the same, so a clash fixed in the session it left is not given the role-level
+/// settings a line of another program set.
+pub(crate) fn worker_launch(
+    env: &SpawnEnv<'_>,
+    spec: &HarnessSpec,
+    pick: &Pick,
+) -> (Applied, Option<String>) {
+    let role = env.settings.resolve(None).role(BRIEF_ROLE);
+    let lines = role.as_ref().map(ResolvedRole::lines).unwrap_or_default();
+    let line = lines.iter().find(|line| line.agent == pick.agent);
+    let chosen = match line {
+        Some(line) => applied(spec, line.perm.as_deref(), line.fast),
+        None => applied(
+            spec,
+            named(role.as_ref().and_then(|role| role.perm.as_ref())),
+            role.as_ref().is_some_and(|role| role.fast.value),
+        ),
+    };
+    let effort = line
+        .and_then(|line| line.effort.clone())
+        .or_else(|| {
+            if !lines.is_empty() {
+                return None;
+            }
+            role.as_ref()
+                .and_then(|role| role.effort.as_ref())
+                .map(|effort| effort.value.clone())
+        })
+        .filter(|effort| !effort.trim().is_empty());
+    let (launch_effort, _) = effective_effort(env, &pick.agent, pick.model.as_deref(), effort);
+    (chosen, launch_effort)
+}
+
 /// The effort to pass and the warning when the model cannot use it.
 ///
 /// The setting itself is not changed here, only what reaches the argv: a level
@@ -1140,6 +1178,19 @@ pub(crate) struct Launching<'a> {
     /// The start lock to let go across the readiness wait, when the caller
     /// holds one and has reserved the start's slot.
     pub(crate) start_lock: Option<&'a super::run_lock::StartLock>,
+    /// A session to pick up instead of starting a new one: the program is
+    /// launched on it (`launch.resume_args`) and `message` is the turn typed in
+    /// place of a brief. `None` is an ordinary start.
+    pub(crate) resume: Option<Resume<'a>>,
+}
+
+/// A session the launch picks up, and the turn it is handed.
+#[derive(Clone, Copy)]
+pub(crate) struct Resume<'a> {
+    /// The program's own id of the session (`{session}` in `resume_args`).
+    pub(crate) session: &'a str,
+    /// What the resumed agent is told first.
+    pub(crate) message: &'a str,
 }
 
 /// Starts the agent's CLI (headless where the host can, a tab of the
@@ -1163,6 +1214,7 @@ pub(crate) fn open_agent(
         worktree,
         tab_record,
         start_lock,
+        resume,
     } = *launching;
     let title = worker_title(&pick.agent, task);
     // One call makes the tab and starts the program in it, so a launch that
@@ -1181,6 +1233,23 @@ pub(crate) fn open_agent(
     )?;
     super::deliver::check_brief_file(pick.launch.system_prompt_args.as_deref(), brief_path)
         .map_err(|why| CliError::other(anyhow!("cannot start the worker: {why}")))?;
+    // A resumed session reads its own history, so the first turn it is handed is
+    // the message, typed in whatever way the program takes its flags.
+    let (brief, brief_in_args) = match resume {
+        Some(resume) => {
+            let template = pick.launch.resume_args.as_deref().ok_or_else(|| {
+                CliError::other(anyhow!("{} has no way to resume a session", pick.agent))
+            })?;
+            let values = Values {
+                session: Some(resume.session.to_string()),
+                ..Values::default()
+            };
+            let at = pick.launch.interactive.len().min(argv.len());
+            argv.splice(at..at, render(&pick.launch, template, &values)?);
+            (resume.message, false)
+        }
+        None => (brief, brief_in_args),
+    };
     trust_launch_folder(&pick.agent, &worktree.path, &env.base_env, &mut argv);
     let mut pairs = env_pairs(launch_env(
         &env.base_env,
@@ -11310,6 +11379,7 @@ off = ["--no-fast"]
             spawn_seq: None,
             stopped: false,
             reopened: false,
+            clash_fix: None,
         });
         plan
     }

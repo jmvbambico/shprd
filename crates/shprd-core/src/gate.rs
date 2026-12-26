@@ -96,21 +96,27 @@ pub fn earlier_findings(task: &Task) -> Vec<Finding> {
         .unwrap_or_default()
 }
 
-/// How many attempts ended on a failed landing: a failed `integrate` or `ci`
-/// gate. An attempt counts once, however many such gates it recorded.
+/// How many landings failed: each attempt that ended on a failed `integrate` or
+/// `ci` gate counts once, and each clash handed back to an attempt's own worker
+/// counts too (the gate that recorded it is cleared when the worker hands in
+/// again, so the count is kept on the attempt).
 pub fn failed_landing_rounds(task: &Task) -> u32 {
-    let rounds = task
-        .attempts
+    task.attempts
         .iter()
-        .filter(|attempt| {
-            attempt.gates.iter().any(|gate| {
-                !gate.passed
-                    && (gate.gate == crate::rules::LANDING_CONFLICT_GATE
-                        || gate.gate == crate::rules::CI_FAILED_GATE)
-            })
+        .map(|attempt| {
+            let handed_back = attempt.clash_fix.as_ref().map_or(0, |fix| fix.rounds);
+            // A clash still waiting on its worker is counted in `handed_back`
+            // and its gate is still in the log: one round, not two.
+            let waiting = attempt.clash_fix.as_ref().is_some_and(|fix| fix.awaiting);
+            let failed_now = !waiting
+                && attempt.gates.iter().any(|gate| {
+                    !gate.passed
+                        && (gate.gate == crate::rules::LANDING_CONFLICT_GATE
+                            || gate.gate == crate::rules::CI_FAILED_GATE)
+                });
+            handed_back.saturating_add(u32::from(failed_now))
         })
-        .count();
-    u32::try_from(rounds).unwrap_or(u32::MAX)
+        .fold(0, u32::saturating_add)
 }
 
 /// The newest review gate `task`'s newest attempt recorded, when it failed.
@@ -1154,6 +1160,7 @@ mod tests {
             spawn_seq: None,
             stopped: false,
             reopened: false,
+            clash_fix: None,
         }
     }
 

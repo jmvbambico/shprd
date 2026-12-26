@@ -693,6 +693,68 @@ pub fn land(
     }
 }
 
+/// What a worker needs to merge the base into its branch and resolve a landing
+/// clash: the ref to merge, the files in conflict and the commits that landed on
+/// it since the branch was cut.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClashBrief {
+    /// The ref to merge into the branch (`origin/<base>` when only the forge
+    /// holds the landing, else the base itself).
+    pub base_ref: String,
+    /// The files git cannot merge; empty when it cannot name them.
+    pub files: Vec<String>,
+    /// The commits that landed on `base_ref` after the branch was cut, newest
+    /// first, one `<sha> <subject>` line each (at most [`CLASH_COMMITS`]).
+    pub landed: Vec<String>,
+}
+
+/// How many landed commits a [`ClashBrief`] lists.
+pub const CLASH_COMMITS: usize = 20;
+
+/// The [`ClashBrief`] for `branch` against `base`, read from the repository.
+///
+/// Best effort: what git cannot tell is left empty, and the base is the ref
+/// the clash was found against when a trial merge still conflicts, else the
+/// freshest known base.
+pub fn clash_brief(repo: &Path, base: &str, branch: &str) -> ClashBrief {
+    let git = Git::new(repo);
+    // With a forge, origin is the truth: a stale local base that also clashes
+    // must not be the one the worker is told to merge, so the remote-tracking
+    // ref is asked first.
+    let from_forge = forge_expected(&git)
+        .then(|| {
+            crate::sync::refresh_base(&git, base);
+            let tracking = format!("refs/remotes/{}", crate::sync::remote_ref(base));
+            let files = trial_conflicts(&git, &tracking, branch)?;
+            Some((crate::sync::remote_ref(base), files))
+        })
+        .flatten();
+    let (base_ref, files) = from_forge
+        .or_else(|| clash_before_review(repo, base, branch))
+        .unwrap_or_else(|| (crate::sync::freshest_base(&git, base), Vec::new()));
+    let landed = git
+        .run(&["merge-base", &format!("refs/heads/{branch}"), &base_ref])
+        .ok()
+        .map(|merge_base| {
+            let range = format!("{}..{base_ref}", merge_base.trim());
+            git.run(&[
+                "log",
+                "--no-color",
+                "--format=%h %s",
+                &format!("--max-count={CLASH_COMMITS}"),
+                &range,
+            ])
+            .map(|out| out.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    ClashBrief {
+        base_ref,
+        files,
+        landed,
+    }
+}
+
 /// The files `head` would conflict in against `base`, when it would: a trial
 /// merge git runs without a worktree, or else the forge's own word that the
 /// pull request conflicts (then no file is known). `None` means it merges
