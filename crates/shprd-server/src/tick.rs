@@ -2742,7 +2742,7 @@ impl Worker {
             .filter(|task| task.status == TaskStatus::Working)
             .filter(|task| {
                 task.latest_attempt()
-                    .is_some_and(|a| a.report.is_none() && !a.stopped && !a.reopened)
+                    .is_some_and(|a| a.report.is_none() && !a.stopped)
             })
             .collect();
         if running.is_empty() {
@@ -2760,7 +2760,7 @@ impl Worker {
             let Some(attempt) = task.latest_attempt() else {
                 continue;
             };
-            let key = format!("{}|{}|{}", self.repo.display(), task.id, attempt.n);
+            let key = format!("{}|{}", self.repo.display(), task.id);
             if clash_checked()
                 .lock()
                 .is_ok_and(|seen| seen.get(&key) == Some(&base_sha))
@@ -2768,8 +2768,8 @@ impl Worker {
                 continue;
             }
             let warned = events.iter().any(|event| {
-                matches!(&event.kind, EventKind::BaseClashWarned { task: t, attempt: n, base_sha: b, .. }
-                    if *t == task.id && *n == attempt.n && *b == base_sha)
+                matches!(&event.kind, EventKind::BaseClashWarned { task: t, base_sha: b, .. }
+                    if *t == task.id && *b == base_sha)
             });
             let worktree = PathBuf::from(&attempt.worktree);
             let outcome =
@@ -2778,6 +2778,10 @@ impl Worker {
                 if done && let Ok(mut seen) = clash_checked().lock() {
                     seen.insert(key.clone(), base_sha.clone());
                 }
+            };
+            let Some(outcome) = outcome else {
+                tracing::warn!(task = %task.id, base = %base_name, "could not trial-merge the running task; will try again");
+                continue;
             };
             let Some((files, landed)) = outcome else {
                 tracing::info!(task = %task.id, base = %base_name, "running task merges cleanly with the new base");
@@ -2788,7 +2792,7 @@ impl Worker {
                 remember(true);
                 continue;
             }
-            let text = clash_warning(&base_name, &files, &landed);
+            let text = clash_warning(&base_ref, &files, &landed);
             match source.nudge(&task.id, &attempt.agent, &text) {
                 Ok(_) => {
                     tracing::info!(task = %task.id, base = %base_name, ?files, "running task would clash with the new base: warned");
@@ -2799,12 +2803,14 @@ impl Worker {
                         files,
                     });
                     match recorded {
-                        Ok(seq) => self.notify(Some(seq)),
+                        Ok(seq) => {
+                            self.notify(Some(seq));
+                            remember(true);
+                        }
                         Err(err) => {
                             tracing::warn!(task = %task.id, %err, "could not record the clash warning")
                         }
                     }
-                    remember(true);
                 }
                 Err(err) => {
                     tracing::warn!(task = %task.id, %err, "could not warn the running task; will try again");

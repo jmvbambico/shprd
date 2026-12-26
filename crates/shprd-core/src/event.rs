@@ -1282,7 +1282,7 @@ pub enum EventKind {
     /// A task still being worked on was told, in its live session, that the
     /// base moved under it and now clashes with its branch.
     ///
-    /// Recorded once per base commit per attempt, so a later pass reads it
+    /// Recorded once per base commit per task, so a later pass reads it
     /// instead of warning the same worker again for the same landing.
     BaseClashWarned {
         /// The task.
