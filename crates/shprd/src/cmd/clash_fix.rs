@@ -87,19 +87,13 @@ fn open_session(
 
 /// Starts the worker's program again on the session it left in the worktree,
 /// and hands it the message as its first turn.
-fn resume(
-    mux: &dyn Host,
-    home: &Path,
-    ctx: &Ctx,
-    task: &str,
-    message: &str,
-) -> Result<(), String> {
+fn resume(mux: &dyn Host, home: &Path, ctx: &Ctx, task: &str, message: &str) -> Result<(), String> {
     let env = spawn::build_env(ctx, Some(home)).map_err(|err| err.to_string())?;
     let state = ctx.state().map_err(|err| err.to_string())?;
     let found = spawn::task_of(&state, task).map_err(|err| err.to_string())?;
     let (pick, session, worktree, attempt) = plan(&env, found)?;
-    let program = spawn::program_of(env.programs.as_slice(), &pick.agent)
-        .map_err(|err| err.to_string())?;
+    let program =
+        spawn::program_of(env.programs.as_slice(), &pick.agent).map_err(|err| err.to_string())?;
     let role = env.settings.resolve(None).role(spawn::BRIEF_ROLE);
     let applied = spawn::applied(
         &program.spec,

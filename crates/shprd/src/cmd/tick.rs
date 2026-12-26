@@ -208,14 +208,7 @@ pub(crate) fn worker_with_hub(
     let fix_actor = actor.clone();
     let fix_clash: Option<shprd_server::ClashFixer> = (!record_only()).then(|| {
         std::sync::Arc::new(move |repo: &Path, task: &str, message: &str| {
-            crate::cmd::clash_fix::deliver(
-                &*fix_host,
-                repo,
-                &fix_home,
-                &fix_actor,
-                task,
-                message,
-            )
+            crate::cmd::clash_fix::deliver(&*fix_host, repo, &fix_home, &fix_actor, task, message)
         }) as shprd_server::ClashFixer
     });
     // The engine starts the reviewer on a hand-in, as `shprd agent review` does:

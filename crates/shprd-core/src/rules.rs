@@ -579,7 +579,9 @@ pub enum RuleError {
         actor: Actor,
     },
     /// A landing clash was handed back by a worker, which is the engine's call.
-    #[error("{actor:?} cannot hand a landing clash back to a worker: only the engine or a person can")]
+    #[error(
+        "{actor:?} cannot hand a landing clash back to a worker: only the engine or a person can"
+    )]
     ClashFixNotEngine {
         /// Who tried.
         actor: Actor,
@@ -6141,6 +6143,111 @@ mod tests {
             ready_to_land(task),
             Err(RuleError::NotPassed { .. })
         ));
+    }
+
+    /// A task whose review passed and whose landing then clashed.
+    fn clashed_after_review() -> Vec<Event> {
+        let mut log = reviewable();
+        log.push(ev(
+            6,
+            review_gate(true, Some(provenance_for("codex/m1", 5))),
+        ));
+        log.push(ev(
+            7,
+            EventKind::GateFailed {
+                task: "a".to_string(),
+                attempt: 1,
+                gate: LANDING_CONFLICT_GATE.to_string(),
+                findings: Vec::new(),
+                source: None,
+            },
+        ));
+        log
+    }
+
+    fn clash_fix_sent(seq: u64) -> Event {
+        by(
+            seq,
+            Actor::Engine,
+            EventKind::ClashFixSent {
+                task: "a".to_string(),
+                attempt: 1,
+                files: vec!["src/a/x.rs".to_string()],
+                how: "typed into its open session".to_string(),
+            },
+        )
+    }
+
+    #[test]
+    fn a_clash_handed_back_to_its_worker_keeps_the_attempt_and_the_earlier_review() {
+        let mut log = clashed_after_review();
+        let task = folded(&log);
+        let before = task.tasks.get("a").expect("task a");
+        assert!(clash_fix_in_session(before), "a reviewed clash may go back");
+        log.push(clash_fix_sent(8));
+        let state = folded(&log);
+        let task = state.tasks.get("a").expect("task a");
+        assert_eq!(
+            task.status,
+            TaskStatus::Working,
+            "the worker is at it again"
+        );
+        let attempt = task.latest_attempt().expect("attempt");
+        assert_eq!(attempt.n, 1, "no new attempt");
+        assert!(attempt.report.is_none(), "the hand-in is open for a second");
+        let fix = attempt.clash_fix.as_ref().expect("the hand-back is kept");
+        assert!(fix.awaiting);
+        assert_eq!(
+            fix.reviewed_head.as_deref(),
+            Some("abc123"),
+            "the commit the earlier review covered is remembered"
+        );
+        // The worker hands in again: the verdict that covered the old head is
+        // set aside, so the resolution is reviewed, and only that.
+        log.push(reported(9, "a", 1, &["src/a/x.rs"]));
+        let state = folded(&log);
+        let task = state.tasks.get("a").expect("task a");
+        assert_eq!(task.status, TaskStatus::Reported);
+        let attempt = task.latest_attempt().expect("attempt");
+        assert!(attempt.gates.is_empty() && attempt.reviews.is_empty());
+        let fix = attempt.clash_fix.as_ref().expect("kept");
+        assert!(!fix.awaiting);
+        assert_eq!(fix.reviewed_head.as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn only_the_engine_hands_a_clash_back_and_only_on_a_clash() {
+        let mut log = clashed_after_review();
+        log.push(by(
+            8,
+            Actor::Agent {
+                id: "agent-1".to_string(),
+            },
+            clash_fix_sent(8).kind,
+        ));
+        assert!(matches!(
+            refused_append(&log),
+            RuleError::ClashFixNotEngine { .. }
+        ));
+        // A review failure is not a clash: nothing to hand back.
+        let mut failed = reviewable();
+        failed.push(ev(
+            6,
+            review_gate(false, Some(provenance_for("codex/m1", 5))),
+        ));
+        failed.push(clash_fix_sent(7));
+        assert!(matches!(
+            refused_append(&failed),
+            RuleError::WrongStatus { .. }
+        ));
+        // Nor is a clash whose earlier hand-back was answered by a failed
+        // hand-in: that one goes to a fresh attempt.
+        let mut again = clashed_after_review();
+        again.push(clash_fix_sent(8));
+        again.push(reported_with(9, "a", 1, ReportStatus::Failed));
+        let state = folded(&again);
+        let task = state.tasks.get("a").expect("task a");
+        assert!(!clash_fix_in_session(task));
     }
 
     #[test]
