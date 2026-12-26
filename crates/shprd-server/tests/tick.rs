@@ -6857,6 +6857,27 @@ fn a_held_task_does_not_wait_on_a_dropped_task() {
 }
 
 #[test]
+fn a_held_task_waits_on_a_running_task_that_reads_as_needs_you() {
+    // T1's agent is live but blocked on an open ask: it is still running, so T4 waits.
+    let fixture = overlap_fixture(vec![ev(
+        6,
+        EventKind::AskRaised {
+            task: String::from("T1"),
+            ask: String::from("a1"),
+            ask_kind: shprd_core::ask::AskKind::Permission,
+            text: String::from("shprd test: run cargo test"),
+            options: vec![String::from("Allow"), String::from("Deny")],
+            created_at_ms: 1,
+            expires_at_ms: None,
+        },
+    )]);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let told = Arc::new(Told::default());
+    overlap_pass(&fixture, &calls, &told);
+    assert!(!calls.lock().expect("calls").contains(&String::from("T4")));
+}
+
+#[test]
 fn a_held_task_does_not_wait_on_a_stalled_task() {
     // T1's agent has sat idle for longer than the quiet limit: it will not land
     // soon, so nothing waits on it.

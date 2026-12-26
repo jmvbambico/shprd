@@ -468,8 +468,8 @@ pub(crate) fn apply_going_back(
     }
 }
 
-/// Reads a queued task the last pass held back for sharing files with a running
-/// task as Queued, with the task and the files as the reason.
+/// Gives a queued task the last pass held back for sharing files with a running
+/// task the waited-on task and the files as its reason.
 ///
 /// The hold is only ever the planner's: a Start from the row is not planned by
 /// the tick, so it goes ahead and the task is no longer queued.
@@ -487,7 +487,8 @@ pub(crate) fn apply_overlaps(snapshot: &mut SnapshotDto, state: &RunState) {
         ) {
             continue;
         }
-        task.derived.status = DerivedStatusDto::Queued;
+        // The status stays To do so the row still offers Start: a start from the row
+        // goes ahead of the hold.
         task.derived.need = None;
         task.derived.reason = Some(shprd_core::overlap::wait_reason(
             &overlap.on,

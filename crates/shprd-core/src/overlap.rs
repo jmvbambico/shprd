@@ -21,8 +21,9 @@ pub fn likely_files(title: &str, scope: &[String], acceptance: &[String]) -> Vec
     }
     for text in std::iter::once(title).chain(acceptance.iter().map(String::as_str)) {
         for word in text.split_whitespace() {
-            let word =
-                word.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | ',' | ';' | '(' | ')'));
+            let word = word.trim_matches(|c: char| {
+                matches!(c, '`' | '"' | '\'' | ',' | ';' | ':' | '.' | '(' | ')')
+            });
             if looks_like_path(word)
                 && let Some(path) = normalize(word)
             {
@@ -168,6 +169,18 @@ mod tests {
         assert_eq!(
             shared_files(&likely, &changed),
             ["README.md", "crates/b/x.rs"]
+        );
+    }
+
+    #[test]
+    fn a_quoted_path_before_a_period_or_colon_is_found() {
+        let acceptance = vec![
+            "Edit `README.md`.".to_string(),
+            "`crates/x.rs`: change it".to_string(),
+        ];
+        assert_eq!(
+            likely_files("t", &[], &acceptance),
+            ["README.md", "crates/x.rs"]
         );
     }
 }

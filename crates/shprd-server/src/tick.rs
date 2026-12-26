@@ -3075,7 +3075,7 @@ impl Worker {
             };
             let at_work = matches!(
                 phases.get(&task.id),
-                Some(Phase::Working | Phase::Ready | Phase::Merging)
+                Some(Phase::Working | Phase::NeedsYou | Phase::Ready | Phase::Merging)
             );
             let stalled = reading
                 .idle
