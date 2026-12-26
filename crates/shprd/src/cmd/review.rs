@@ -4474,6 +4474,13 @@ project_dirs = []
     /// A clash redo's packet; `passed` is a review that passed before the clash,
     /// else a failed one a person took as it is.
     fn clash_redo_packet(passed: bool) {
+        clash_packet(passed, false);
+    }
+
+    /// A clash's packet: `same_session` is the clash handed back to the
+    /// attempt's own worker (one attempt, the resolution handed in again),
+    /// else a redo as attempt 2.
+    fn clash_packet(passed: bool, same_session: bool) {
         let scratch = Scratch::new();
         let root = scratch.root();
         // Work lands on the integration branch that clashes with the task.
@@ -4605,8 +4612,21 @@ project_dirs = []
                 source: None,
             },
         );
-        commit(&engine, spawned(2));
-        commit(&engine, reported(2, None));
+        if same_session {
+            commit(
+                &engine,
+                EventKind::ClashFixSent {
+                    task: "T1".to_string(),
+                    attempt: 1,
+                    files: vec!["README.md".to_string()],
+                    how: "typed into its open session".to_string(),
+                },
+            );
+            commit(&engine, reported(1, None));
+        } else {
+            commit(&engine, spawned(2));
+            commit(&engine, reported(2, None));
+        }
 
         let mut env = scratch.review_env(&human, Some("codex/m1"));
         // The run's base differs from its integration branch.
@@ -4634,6 +4654,11 @@ project_dirs = []
     #[test]
     fn a_clash_redo_of_a_reviewed_attempt_packet_holds_only_the_resolution() {
         clash_redo_packet(true);
+    }
+
+    #[test]
+    fn a_clash_fixed_in_the_workers_own_session_is_reviewed_on_the_resolution_alone() {
+        clash_packet(true, true);
     }
 
     #[test]

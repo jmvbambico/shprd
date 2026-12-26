@@ -1208,6 +1208,72 @@ project_dirs = []
         assert!(wrote, "the prompt did not reach {:?}", tabs[0].root_pane);
     }
 
+    /// A landing clash is typed into the worker's open session, and the pane it
+    /// reaches is the one the attempt started, not a new one.
+    #[test]
+    fn a_clash_is_typed_into_the_workers_open_session() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        let tabs = spawn::all_handles(&mux).unwrap_or_default();
+        let opened = tabs_created(&mux);
+
+        let how = crate::cmd::clash_fix::deliver(
+            &mux,
+            scratch.root(),
+            scratch.home.path(),
+            &Actor::Engine,
+            "T1",
+            "merge main and resolve src/a.rs",
+        )
+        .unwrap_or_else(|why| panic!("the open session was not reached: {why}"));
+
+        assert_eq!(how, "typed into its open session");
+        assert_eq!(tabs_created(&mux), opened, "no second agent was launched");
+        let wrote = mux.calls().iter().any(|call| {
+            matches!(call, Call::Write(pane, text, true)
+                if pane == &tabs[0].root_pane && text == "merge main and resolve src/a.rs")
+        });
+        assert!(wrote, "the message did not reach {:?}", tabs[0].root_pane);
+    }
+
+    /// When the session has ended and the program cannot be resumed, the reason
+    /// comes back so the engine starts a fresh attempt, and nothing is typed.
+    #[test]
+    fn a_clash_with_no_session_left_says_why_and_types_nothing() {
+        let scratch = Scratch::new();
+        let ctx = scratch.ctx();
+        let env = scratch.env(&ctx, &["sh", "pi"]);
+        let mux = mux_with_workspace(&scratch);
+        seed(&mux, &env);
+        let tabs = spawn::all_handles(&mux).unwrap_or_default();
+        mux.set_state(&tabs[0].root_pane, shprd_mux::AgentState::Done);
+        let writes = |mux: &FakeMux| {
+            mux.calls()
+                .iter()
+                .filter(|call| matches!(call, Call::Write(..)))
+                .count()
+        };
+        let before = writes(&mux);
+
+        let why = match crate::cmd::clash_fix::deliver(
+            &mux,
+            scratch.root(),
+            scratch.home.path(),
+            &Actor::Engine,
+            "T1",
+            "merge main and resolve src/a.rs",
+        ) {
+            Ok(how) => panic!("reached a session that is gone: {how}"),
+            Err(why) => why,
+        };
+
+        assert!(why.contains("its session has ended"), "{why}");
+        assert_eq!(writes(&mux), before, "nothing was typed");
+    }
+
     /// A host that forgets the old tab while its worker still runs must not
     /// get a second worker and a record that points at the wrong one.
     #[test]
