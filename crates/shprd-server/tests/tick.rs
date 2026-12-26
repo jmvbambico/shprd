@@ -6404,6 +6404,96 @@ fn an_update_that_clashes_is_sent_back_with_the_files_and_what_landed() {
     );
 }
 
+/// Like [`ready_repo`], but each task is still being worked on: spawned, with
+/// a commit on its branch, and nothing handed in.
+fn running_repo(tasks: &[(&str, &str, &str)]) -> Fixture {
+    let fixture = ready_repo(&[]);
+    for (id, file, body) in tasks {
+        let tree = fixture.home.join(format!("wt-{id}"));
+        let branch = format!("shprd/r1/{id}");
+        git_in(
+            &fixture.repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &branch,
+                &tree.display().to_string(),
+                "main",
+            ],
+        );
+        std::fs::write(tree.join(file), body).expect("work");
+        git_in(&tree, &["add", "."]);
+        git_in(&tree, &["commit", "-m", &format!("work of {id}")]);
+        let seq = fixture.events().len() as u64 + 1;
+        for event in ready_task(seq, id, "unused", &tree.display().to_string(), &branch, 1)
+            .into_iter()
+            .take(2)
+        {
+            append(&fixture, event.actor, event.kind);
+        }
+    }
+    fixture
+}
+
+/// A pass worker over `fixture` whose live sessions are `nudges`.
+fn warning_worker(fixture: &Fixture) -> (Worker, Arc<Mutex<Vec<String>>>) {
+    let source = ScriptedFallback::default();
+    let nudges = Arc::clone(&source.nudges);
+    let mut worker = update_worker(fixture, &[]);
+    worker.fallback = Some(Arc::new(source));
+    (worker, nudges)
+}
+
+fn clash_warnings(fixture: &Fixture, task: &str) -> usize {
+    fixture
+        .events()
+        .iter()
+        .filter(
+            |event| matches!(&event.kind, EventKind::BaseClashWarned { task: t, .. } if t == task),
+        )
+        .count()
+}
+
+#[test]
+fn a_running_task_that_now_clashes_is_warned_once_and_a_clean_one_is_not() {
+    let fixture = running_repo(&[("A", "shared.txt", "mine\n"), ("B", "b.txt", "b\n")]);
+    main_moves(&fixture, "shared.txt", "theirs\n");
+    let (worker, nudges) = warning_worker(&fixture);
+    let _ = worker.tick();
+    let _ = worker.tick();
+    let sent = nudges.lock().unwrap().clone();
+    let mine: Vec<&String> = sent.iter().filter(|text| text.starts_with("A/")).collect();
+    assert_eq!(mine.len(), 1, "A is warned once: {sent:?}");
+    assert!(mine[0].contains("shared.txt"), "{mine:?}");
+    assert!(mine[0].contains("main moves"), "{mine:?}");
+    assert!(mine[0].contains("merge main"), "{mine:?}");
+    assert!(
+        sent.iter().all(|text| !text.starts_with("B/")),
+        "B merges cleanly and is left alone: {sent:?}"
+    );
+    assert_eq!(clash_warnings(&fixture, "A"), 1);
+    assert_eq!(clash_warnings(&fixture, "B"), 0);
+    // A later landing is a new warning for the same task.
+    main_moves(&fixture, "shared.txt", "theirs again\n");
+    let _ = worker.tick();
+    assert_eq!(clash_warnings(&fixture, "A"), 2);
+}
+
+#[test]
+fn a_task_that_already_reported_is_not_warned() {
+    let fixture = ready_repo(&[("A", "shared.txt", "mine\n")]);
+    main_moves(&fixture, "shared.txt", "theirs\n");
+    let (worker, nudges) = warning_worker(&fixture);
+    let _ = worker.tick();
+    assert!(
+        nudges.lock().unwrap().is_empty(),
+        "{:?}",
+        nudges.lock().unwrap()
+    );
+    assert_eq!(clash_warnings(&fixture, "A"), 0);
+}
+
 #[test]
 fn a_clash_sent_back_is_resolved_by_a_worker_and_only_the_resolution_is_reviewed() {
     let fixture = ready_repo(&[("A", "shared.txt", "mine\n")]);

@@ -328,6 +328,7 @@ pub fn kind_name(kind: &EventKind) -> &'static str {
         EventKind::BaseSynced { .. } => "base_synced",
         EventKind::GateBaselined { .. } => "gate_baselined",
         EventKind::Nudged { .. } => "nudged",
+        EventKind::BaseClashWarned { .. } => "base_clash_warned",
         EventKind::Backup { .. } => "backup",
         EventKind::ProviderGaveUp { .. } => "provider_gave_up",
         EventKind::RunFinished { .. } => "run_finished",
