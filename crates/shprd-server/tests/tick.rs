@@ -116,6 +116,7 @@ impl Fixture {
             forge,
             local: false,
             start,
+            fix_clash: None,
             review: None,
             close_reviewer: None,
             switch_reviewers: None,
@@ -842,6 +843,7 @@ fn a_pass_publishes_its_writes_on_the_service_hub() {
         forge,
         local: false,
         start: recording_start(Arc::new(Mutex::new(Vec::new()))),
+        fix_clash: None,
         review: None,
         close_reviewer: None,
         switch_reviewers: None,
@@ -1200,6 +1202,7 @@ fn a_hand_in_starts_the_engine_reviewer() {
         forge: Arc::new(NoForge),
         local: false,
         start: recording_start(Arc::new(Mutex::new(Vec::new()))),
+        fix_clash: None,
         review: Some(review),
         close_reviewer: None,
         switch_reviewers: None,
@@ -1243,6 +1246,7 @@ fn a_pass_without_a_reviewer_passes_the_hand_in_on_its_checks() {
         forge: Arc::new(NoForge),
         local: false,
         start: recording_start(Arc::new(Mutex::new(Vec::new()))),
+        fix_clash: None,
         review: Some(review),
         close_reviewer: None,
         switch_reviewers: None,
@@ -1278,6 +1282,7 @@ fn reviewing(fixture: &Fixture, review: shprd_server::Reviewer) -> Worker {
         forge: Arc::new(NoForge),
         local: false,
         start: recording_start(Arc::new(Mutex::new(Vec::new()))),
+        fix_clash: None,
         review: Some(review),
         close_reviewer: None,
         switch_reviewers: None,
@@ -4283,6 +4288,165 @@ fn a_clash_found_while_landing_sends_the_task_back_and_never_blocks_the_next_tas
     );
 }
 
+/// A fixture where A has passed review and its landing clashes with work that
+/// landed after it, run through the pass that finds the clash and plans the
+/// send-back, with `fixer` as the way to reach the worker's session.
+fn landing_clash_pass(
+    fixer: Option<shprd_server::ClashFixer>,
+) -> (
+    Fixture,
+    Arc<Mutex<Vec<String>>>,
+    Worker,
+    shprd_server::TickReport,
+) {
+    let fixture = Fixture::plain(vec![started()]);
+    let [(tree_a, head_a), (tree_b, head_b)] = clashing_and_clean(&fixture);
+    git_in(&fixture.repo, &["branch", "integration/m8", "main"]);
+    let mut log = Vec::new();
+    log.extend(ready_task(
+        2,
+        "A",
+        &head_a,
+        &tree_a.display().to_string(),
+        "shprd/r1/A",
+        1,
+    ));
+    log.extend(ready_task(
+        8,
+        "B",
+        &head_b,
+        &tree_b.display().to_string(),
+        "shprd/r1/B",
+        2,
+    ));
+    for event in log {
+        append(&fixture, event.actor, event.kind);
+    }
+    let forge = forge_with(&[("A", 1, &head_a), ("B", 2, &head_b)]);
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let mut worker = fixture.worker(
+        Arc::new(Scripted::default()),
+        forge,
+        config(shprd_core::config::MergePolicy::Auto),
+        recording_start(Arc::clone(&starts)),
+    );
+    worker.fix_clash = fixer;
+    let report = worker.tick().expect("the pass that finds the clash ran");
+    (fixture, starts, worker, report)
+}
+
+#[test]
+fn a_clash_goes_back_to_the_workers_open_session_and_spends_no_new_attempt() {
+    let sent: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&sent);
+    let (fixture, starts, worker, next) = landing_clash_pass(Some(Arc::new(
+        move |_repo: &Path, task: &str, message: &str| {
+            record
+                .lock()
+                .map_err(|_| String::from("poisoned"))?
+                .push((task.to_string(), message.to_string()));
+            Ok(String::from("typed into its open session"))
+        },
+    )));
+    let step = next
+        .steps
+        .iter()
+        .find(|step| step.action == "send_back" && step.task == "A")
+        .unwrap_or_else(|| panic!("A is handed back: {next:?}"));
+    assert!(
+        step.detail.contains("sent to its own worker") && step.detail.contains("no new attempt"),
+        "the pass says which path it took: {}",
+        step.detail
+    );
+    assert!(
+        starts.lock().expect("lock").is_empty(),
+        "no fresh attempt is started"
+    );
+    let sent = sent.lock().expect("lock");
+    assert_eq!(sent.len(), 1, "the worker is told once: {sent:?}");
+    assert_eq!(sent[0].0, "A");
+    assert!(
+        sent[0].1.contains("proof.log") && sent[0].1.contains("Files in conflict"),
+        "the message names the files in conflict: {}",
+        sent[0].1
+    );
+    assert!(
+        sent[0].1.contains("Commits that landed in between") && sent[0].1.contains("main"),
+        "and the commits that landed meanwhile: {}",
+        sent[0].1
+    );
+    let state = fixture.state();
+    let a = state.tasks.get("A").expect("A");
+    assert_eq!(a.status, shprd_core::state::TaskStatus::Working);
+    assert_eq!(a.attempts.len(), 1, "the same attempt carries on");
+    let fix = a.attempts[0]
+        .clash_fix
+        .as_ref()
+        .expect("the hand-back is recorded");
+    assert!(fix.awaiting);
+    assert!(
+        fixture.events().iter().any(|event| matches!(
+            &event.kind,
+            EventKind::ClashFixSent { how, files, .. }
+                if how == "typed into its open session" && files.iter().any(|f| f == "proof.log")
+        )),
+        "the log says how the worker was reached"
+    );
+    // The pass after that leaves the worker to its work.
+    let after = worker.tick().expect("a further pass ran");
+    assert!(
+        !after.steps.iter().any(|step| step.action == "send_back"),
+        "nothing more is sent: {after:?}"
+    );
+}
+
+#[test]
+fn a_clash_with_no_reachable_session_falls_back_to_a_fresh_attempt_and_says_so() {
+    let (fixture, starts, _worker, next) =
+        landing_clash_pass(Some(Arc::new(|_: &Path, _: &str, _: &str| {
+            Err(String::from(
+                "its session has ended; claude left no session to resume",
+            ))
+        })));
+    let step = next
+        .steps
+        .iter()
+        .find(|step| step.action == "send_back" && step.task == "A")
+        .unwrap_or_else(|| panic!("A is sent back: {next:?}"));
+    assert!(
+        step.detail.contains("no session to fix the clash in")
+            && step.detail.contains("starting a fresh attempt"),
+        "the pass says the fallback was taken: {}",
+        step.detail
+    );
+    assert_eq!(
+        *starts.lock().expect("lock"),
+        vec![String::from("A")],
+        "a fresh attempt is started"
+    );
+    assert!(
+        !fixture
+            .events()
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ClashFixSent { .. })),
+        "nothing is recorded as handed back"
+    );
+    assert!(
+        fixture.events().iter().any(|event| matches!(
+            &event.kind,
+            EventKind::ClashFixUnreached { reason, .. } if reason.contains("session has ended")
+        )),
+        "the log says the fallback path was taken, and why"
+    );
+}
+
+#[test]
+fn a_clash_with_no_session_wired_goes_back_for_a_fresh_attempt_as_before() {
+    let (_fixture, starts, worker, _report) = landing_clash_pass(None);
+    assert!(worker.fix_clash.is_none());
+    assert_eq!(*starts.lock().expect("lock"), vec![String::from("A")]);
+}
+
 /// How the task's own work reached the base before the pass looked.
 #[derive(Clone, Copy)]
 enum OwnMerge {
@@ -6404,6 +6568,215 @@ fn an_update_that_clashes_is_sent_back_with_the_files_and_what_landed() {
     );
 }
 
+const GENERATED: &str = "version = 1\n\n[tasks]\ngenerated_paths = \"lock.txt\\nsnapshots/**\"\ngenerated_command = \"echo rebuilt > lock.txt\"\n";
+
+/// A task that wrote its own file, `task_files` and a lockfile in one commit,
+/// then `main` moved the lockfile on.
+fn generated_clash(settings: &str, task_files: &[(&str, &str)]) -> Fixture {
+    let fixture = ready_repo(&[]);
+    let tree = fixture.home.join("wt-A");
+    let branch = "shprd/r1/A";
+    git_in(
+        &fixture.repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            branch,
+            &tree.display().to_string(),
+            "main",
+        ],
+    );
+    std::fs::write(tree.join("a.txt"), "a\n").expect("work");
+    std::fs::write(tree.join("lock.txt"), "task's lock\n").expect("lock");
+    for (file, body) in task_files {
+        std::fs::write(tree.join(file), body).expect("work");
+    }
+    git_in(&tree, &["add", "."]);
+    git_in(&tree, &["commit", "-m", "work of A"]);
+    let sha = git_in(&tree, &["rev-parse", "HEAD"]);
+    let seq = fixture.events().len() as u64 + 1;
+    for event in ready_task(seq, "A", &sha, &tree.display().to_string(), branch, 1) {
+        if !matches!(event.kind, EventKind::TaskPrOpened { .. }) {
+            append(&fixture, event.actor, event.kind);
+        }
+    }
+    main_moves(&fixture, "lock.txt", "base's lock\n");
+    fixture.settings(settings);
+    fixture
+}
+
+#[test]
+fn a_clash_only_in_generated_files_is_rebuilt_checked_and_landed_with_no_worker() {
+    let fixture = generated_clash(GENERATED, &[]);
+    // The check passes only on the rebuilt lockfile with the task's own work.
+    let worker = update_worker(&fixture, &["grep -q rebuilt lock.txt && test -f a.txt"]);
+    tick_until_landed(&fixture, &worker, &["A"], 6);
+    let state = fixture.state();
+    assert_eq!(
+        state.tasks["A"].status,
+        shprd_core::state::TaskStatus::Integrated,
+        "{:?}",
+        fixture.events().iter().map(|e| &e.kind).collect::<Vec<_>>()
+    );
+    assert_eq!(state.tasks["A"].attempts.len(), 1, "no new attempt");
+    assert!(gate_findings(&fixture, "integrate").is_empty());
+    assert!(gate_findings(&fixture, "ci").is_empty());
+    assert!(state.escalations.is_empty(), "{:?}", state.escalations);
+    assert_eq!(
+        std::fs::read_to_string(fixture.repo.join("lock.txt")).expect("lock on main"),
+        "rebuilt\n"
+    );
+    assert!(
+        fixture.repo.join("a.txt").exists(),
+        "the task's work landed"
+    );
+}
+
+#[test]
+fn a_clash_in_generated_and_other_files_goes_to_the_normal_clash_handling() {
+    let fixture = generated_clash(GENERATED, &[("shared.txt", "mine\n")]);
+    main_moves(&fixture, "shared.txt", "theirs\n");
+    let before = git_in(&fixture.repo, &["rev-parse", "shprd/r1/A"]);
+    let worker = update_worker(&fixture, &[]);
+    let _ = worker.tick();
+    let clashes = gate_findings(&fixture, "integrate");
+    assert_eq!(clashes.len(), 1, "{clashes:?}");
+    assert!(clashes[0].contains("shared.txt"), "{clashes:?}");
+    assert_eq!(git_in(&fixture.repo, &["rev-parse", "shprd/r1/A"]), before);
+}
+
+#[test]
+fn a_generated_clash_is_not_rebuilt_while_the_setting_is_empty() {
+    let fixture = generated_clash("version = 1\n", &[]);
+    let worker = update_worker(&fixture, &[]);
+    let _ = worker.tick();
+    let clashes = gate_findings(&fixture, "integrate");
+    assert_eq!(clashes.len(), 1, "{clashes:?}");
+    assert!(clashes[0].contains("lock.txt"), "{clashes:?}");
+}
+
+#[test]
+fn a_failing_rebuild_command_falls_back_to_the_clash_handling_and_says_why() {
+    let settings = "version = 1\n\n[tasks]\ngenerated_paths = \"lock.txt\"\ngenerated_command = \"echo REBUILD-BOOM; exit 4\"\n";
+    let fixture = generated_clash(settings, &[]);
+    let before = git_in(&fixture.repo, &["rev-parse", "shprd/r1/A"]);
+    let worker = update_worker(&fixture, &[]);
+    let _ = worker.tick();
+    let clashes = gate_findings(&fixture, "integrate");
+    assert_eq!(clashes.len(), 1, "{clashes:?}");
+    assert!(clashes[0].contains("rebuilding them failed"), "{clashes:?}");
+    assert!(clashes[0].contains("REBUILD-BOOM"), "{clashes:?}");
+    assert_eq!(git_in(&fixture.repo, &["rev-parse", "shprd/r1/A"]), before);
+    assert!(
+        git_in(&fixture.home.join("wt-A"), &["status", "--porcelain"]).is_empty(),
+        "the worktree is clean again"
+    );
+}
+
+#[test]
+fn failing_checks_on_a_rebuilt_clash_fall_back_to_the_clash_handling_and_say_why() {
+    let fixture = generated_clash(GENERATED, &[]);
+    let before = git_in(&fixture.repo, &["rev-parse", "shprd/r1/A"]);
+    let worker = update_worker(&fixture, &["echo CHECK-BOOM; exit 1"]);
+    let _ = worker.tick();
+    let clashes = gate_findings(&fixture, "integrate");
+    assert_eq!(clashes.len(), 1, "{clashes:?}");
+    assert!(clashes[0].contains("the checks failed"), "{clashes:?}");
+    assert!(clashes[0].contains("CHECK-BOOM"), "{clashes:?}");
+    assert_eq!(git_in(&fixture.repo, &["rev-parse", "shprd/r1/A"]), before);
+}
+
+/// Like [`ready_repo`], but each task is still being worked on: spawned, with
+/// a commit on its branch, and nothing handed in.
+fn running_repo(tasks: &[(&str, &str, &str)]) -> Fixture {
+    let fixture = ready_repo(&[]);
+    for (id, file, body) in tasks {
+        let tree = fixture.home.join(format!("wt-{id}"));
+        let branch = format!("shprd/r1/{id}");
+        git_in(
+            &fixture.repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &branch,
+                &tree.display().to_string(),
+                "main",
+            ],
+        );
+        std::fs::write(tree.join(file), body).expect("work");
+        git_in(&tree, &["add", "."]);
+        git_in(&tree, &["commit", "-m", &format!("work of {id}")]);
+        let seq = fixture.events().len() as u64 + 1;
+        for event in ready_task(seq, id, "unused", &tree.display().to_string(), &branch, 1)
+            .into_iter()
+            .take(2)
+        {
+            append(&fixture, event.actor, event.kind);
+        }
+    }
+    fixture
+}
+
+/// A pass worker over `fixture` whose live sessions are `nudges`.
+fn warning_worker(fixture: &Fixture) -> (Worker, Arc<Mutex<Vec<String>>>) {
+    let source = ScriptedFallback::default();
+    let nudges = Arc::clone(&source.nudges);
+    let mut worker = update_worker(fixture, &[]);
+    worker.fallback = Some(Arc::new(source));
+    (worker, nudges)
+}
+
+fn clash_warnings(fixture: &Fixture, task: &str) -> usize {
+    fixture
+        .events()
+        .iter()
+        .filter(
+            |event| matches!(&event.kind, EventKind::BaseClashWarned { task: t, .. } if t == task),
+        )
+        .count()
+}
+
+#[test]
+fn a_running_task_that_now_clashes_is_warned_once_and_a_clean_one_is_not() {
+    let fixture = running_repo(&[("A", "shared.txt", "mine\n"), ("B", "b.txt", "b\n")]);
+    main_moves(&fixture, "shared.txt", "theirs\n");
+    let (worker, nudges) = warning_worker(&fixture);
+    let _ = worker.tick();
+    let _ = worker.tick();
+    let sent = nudges.lock().unwrap().clone();
+    let mine: Vec<&String> = sent.iter().filter(|text| text.starts_with("A/")).collect();
+    assert_eq!(mine.len(), 1, "A is warned once: {sent:?}");
+    assert!(mine[0].contains("shared.txt"), "{mine:?}");
+    assert!(mine[0].contains("main moves"), "{mine:?}");
+    assert!(mine[0].contains("merge main"), "{mine:?}");
+    assert!(
+        sent.iter().all(|text| !text.starts_with("B/")),
+        "B merges cleanly and is left alone: {sent:?}"
+    );
+    assert_eq!(clash_warnings(&fixture, "A"), 1);
+    assert_eq!(clash_warnings(&fixture, "B"), 0);
+    // A later landing is a new warning for the same task.
+    main_moves(&fixture, "shared.txt", "theirs again\n");
+    let _ = worker.tick();
+    assert_eq!(clash_warnings(&fixture, "A"), 2);
+}
+
+#[test]
+fn a_task_that_already_reported_is_not_warned() {
+    let fixture = ready_repo(&[("A", "shared.txt", "mine\n")]);
+    main_moves(&fixture, "shared.txt", "theirs\n");
+    let (worker, nudges) = warning_worker(&fixture);
+    let _ = worker.tick();
+    assert!(
+        nudges.lock().unwrap().is_empty(),
+        "{:?}",
+        nudges.lock().unwrap()
+    );
+    assert_eq!(clash_warnings(&fixture, "A"), 0);
+}
+
 #[test]
 fn a_clash_sent_back_is_resolved_by_a_worker_and_only_the_resolution_is_reviewed() {
     let fixture = ready_repo(&[("A", "shared.txt", "mine\n")]);
@@ -6729,4 +7102,196 @@ fn a_pass_starts_the_tasks_whose_dep_landed_and_the_ones_added_since() {
         "{:?}",
         calls.lock().expect("lock")
     );
+}
+
+/// A coordinator pane that keeps every line it is told.
+#[derive(Default)]
+struct Told {
+    lines: Mutex<Vec<String>>,
+}
+
+impl shprd_server::Coordinator for Told {
+    fn pane(&self, _: &RunState) -> Option<String> {
+        Some(String::from("pane-1"))
+    }
+
+    fn tell(&self, _: &str, text: &str) -> Result<(), String> {
+        self.lines.lock().expect("lines").push(text.to_string());
+        Ok(())
+    }
+}
+
+/// A run where `T1` is working on a branch that changed `calc/ops.py`, `T4`
+/// (scope `calc/ops.py`) and `T5` (scope `docs`) are queued, and the person
+/// holds the overlap threshold at one file.
+fn overlap_fixture(extra: Vec<Event>) -> Fixture {
+    let mut log = vec![
+        started(),
+        added_scoped(2, "T1", "calc"),
+        spawned_ev(3, "T1"),
+        added_scoped(4, "T4", "calc/ops.py"),
+        added_scoped(5, "T5", "docs"),
+    ];
+    log.extend(extra);
+    let fixture = Fixture::new(log);
+    fixture.settings("version = 1\n\n[tasks]\noverlap_files = 1\n");
+    let repo = &fixture.repo;
+    git_in(repo, &["checkout", "-q", "shprd/r1/T1"]);
+    std::fs::create_dir_all(repo.join("calc")).expect("mkdir");
+    std::fs::write(repo.join("calc").join("ops.py"), "x = 1\n").expect("write");
+    git_in(repo, &["add", "calc"]);
+    git_in(repo, &["commit", "-m", "shprd test: T1 edits ops.py"]);
+    git_in(repo, &["checkout", "-q", "main"]);
+    fixture
+}
+
+/// One pass of `fixture` with a coordinator that keeps what it is told.
+fn overlap_pass(
+    fixture: &Fixture,
+    calls: &Arc<Mutex<Vec<String>>>,
+    told: &Arc<Told>,
+) -> shprd_server::tick::TickReport {
+    let mut worker = fixture.worker(
+        Arc::new(Scripted {
+            live: BTreeSet::from([String::from("T1")]),
+            ..Scripted::default()
+        }),
+        Arc::new(NoForge),
+        config(shprd_core::config::MergePolicy::Auto),
+        recording_start(Arc::clone(calls)),
+    );
+    worker.news = Some(shprd_server::NewsDesk {
+        coordinator: Arc::clone(told) as Arc<dyn shprd_server::Coordinator>,
+        settle_ms: 0,
+        clock: Arc::new(SystemClock) as Arc<dyn Clock + Send + Sync>,
+    });
+    worker.tick().expect("the pass ran")
+}
+
+#[test]
+fn a_task_sharing_files_with_a_running_task_waits_and_the_coordinator_is_told_once() {
+    let fixture = overlap_fixture(Vec::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let told = Arc::new(Told::default());
+    overlap_pass(&fixture, &calls, &told);
+    // T4 shares `calc/ops.py` with T1 and waits; T5 shares nothing and starts.
+    assert_eq!(*calls.lock().expect("calls"), ["T5"]);
+    overlap_pass(&fixture, &calls, &told);
+    let lines = told.lines.lock().expect("lines");
+    let held: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains("T4 waits for T1"))
+        .collect();
+    assert_eq!(held.len(), 1, "one line, however many passes: {lines:?}");
+    assert!(held[0].contains("calc/ops.py"), "{held:?}");
+    assert!(
+        !calls.lock().expect("calls").contains(&String::from("T4")),
+        "T4 never started"
+    );
+}
+
+#[test]
+fn a_task_sharing_nothing_with_a_running_task_starts_as_before() {
+    let fixture = overlap_fixture(Vec::new());
+    // Raise the bar above what T4 shares: nothing is held.
+    fixture.settings("version = 1\n\n[tasks]\noverlap_files = 2\n");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let told = Arc::new(Told::default());
+    overlap_pass(&fixture, &calls, &told);
+    let mut started = calls.lock().expect("calls").clone();
+    started.sort();
+    assert_eq!(started, ["T4", "T5"]);
+    assert!(
+        told.lines
+            .lock()
+            .expect("lines")
+            .iter()
+            .all(|line| !line.contains("waits for")),
+        "no hold, no line"
+    );
+}
+
+#[test]
+fn a_held_task_does_not_wait_on_a_dropped_task() {
+    let fixture = overlap_fixture(vec![ev(
+        6,
+        EventKind::TaskDropped {
+            task: String::from("T1"),
+            reason: String::from("shprd test: dropped"),
+        },
+    )]);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let told = Arc::new(Told::default());
+    overlap_pass(&fixture, &calls, &told);
+    assert!(
+        calls.lock().expect("calls").contains(&String::from("T4")),
+        "T4 starts: the task it shared files with is gone"
+    );
+}
+
+#[test]
+fn a_held_task_waits_on_a_running_task_that_reads_as_needs_you() {
+    // T1's agent is live but blocked on an open ask: it is still running, so T4 waits.
+    let fixture = overlap_fixture(vec![ev(
+        6,
+        EventKind::AskRaised {
+            task: String::from("T1"),
+            ask: String::from("a1"),
+            ask_kind: shprd_core::ask::AskKind::Permission,
+            text: String::from("shprd test: run cargo test"),
+            options: vec![String::from("Allow"), String::from("Deny")],
+            created_at_ms: 1,
+            expires_at_ms: None,
+        },
+    )]);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let told = Arc::new(Told::default());
+    overlap_pass(&fixture, &calls, &told);
+    assert!(!calls.lock().expect("calls").contains(&String::from("T4")));
+}
+
+#[test]
+fn a_held_task_does_not_wait_on_a_stalled_task() {
+    // T1's agent has sat idle for longer than the quiet limit: it will not land
+    // soon, so nothing waits on it.
+    struct Quiet;
+    impl FactsSource for Quiet {
+        fn pr(&self, _: &shprd_core::state::Task, _: &RunState) -> Option<PrFacts> {
+            None
+        }
+        fn live(&self, _: &RunState) -> BTreeSet<String> {
+            BTreeSet::from([String::from("T1")])
+        }
+        fn reading(&self, _: &RunState, _: u64) -> Option<tick::HostReading> {
+            Some(tick::HostReading {
+                live: BTreeSet::from([String::from("T1")]),
+                idle: BTreeMap::from([(String::from("T1"), 1)]),
+                ..tick::HostReading::default()
+            })
+        }
+    }
+    let fixture = overlap_fixture(Vec::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let worker = fixture.worker(
+        Arc::new(Quiet),
+        Arc::new(NoForge),
+        config(shprd_core::config::MergePolicy::Auto),
+        recording_start(Arc::clone(&calls)),
+    );
+    worker.tick().expect("the pass ran");
+    assert!(calls.lock().expect("calls").contains(&String::from("T4")));
+}
+
+#[test]
+fn the_hold_is_the_ticks_alone_so_a_start_from_the_row_goes_ahead() {
+    // The row's Start goes through the starter, not the planner: the hold only
+    // stops the tick's own start.
+    let fixture = overlap_fixture(Vec::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let told = Arc::new(Told::default());
+    overlap_pass(&fixture, &calls, &told);
+    assert!(!calls.lock().expect("calls").contains(&String::from("T4")));
+    let start = recording_start(Arc::clone(&calls));
+    start(&fixture.repo, "T4").expect("the person's start goes ahead");
+    assert!(calls.lock().expect("calls").contains(&String::from("T4")));
 }

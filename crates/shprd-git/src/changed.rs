@@ -59,6 +59,33 @@ fn only_merges_of(
     reviewed: &str,
     head: &str,
 ) -> Result<bool, GitError> {
+    only_merges_except(repo, base, reviewed, head, &[])
+}
+
+/// Like [`only_base_merged_since`], leaving the paths matching `except` (git
+/// globs) out of the task's diff: files the engine rebuilt itself are not the
+/// task's own lines.
+///
+/// # Errors
+///
+/// Fails when git cannot read one of the commits.
+pub fn only_base_merged_since_except(
+    repo: &Path,
+    base: &str,
+    reviewed: &str,
+    head: &str,
+    except: &[String],
+) -> Result<bool, GitError> {
+    only_merges_except(repo, Some(base), reviewed, head, except)
+}
+
+fn only_merges_except(
+    repo: &Path,
+    base: Option<&str>,
+    reviewed: &str,
+    head: &str,
+    except: &[String],
+) -> Result<bool, GitError> {
     let git = Git::new(repo);
     if reviewed == head {
         return Ok(true);
@@ -89,7 +116,7 @@ fn only_merges_of(
         .flat_map(|line| line.split_whitespace().skip(2).map(str::to_string))
         .collect();
     for base in base.map(str::to_string).iter().chain(&merged) {
-        if own_patch(&git, base, reviewed)? == own_patch(&git, base, head)? {
+        if own_patch(&git, base, reviewed, except)? == own_patch(&git, base, head, except)? {
             return Ok(true);
         }
     }
@@ -97,13 +124,18 @@ fn only_merges_of(
 }
 
 /// The task's diff against `base` at `rev`, comparable across merges.
-fn own_patch(git: &Git, base: &str, rev: &str) -> Result<String, GitError> {
-    let diff = git.run(&[
-        "diff",
-        "--no-ext-diff",
-        "--no-color",
-        &format!("{base}...{rev}"),
-    ])?;
+fn own_patch(git: &Git, base: &str, rev: &str, except: &[String]) -> Result<String, GitError> {
+    let range = format!("{base}...{rev}");
+    let mut args = vec!["diff", "--no-ext-diff", "--no-color", range.as_str()];
+    let excluded: Vec<String> = except
+        .iter()
+        .map(|glob| format!(":(exclude,glob){}", glob.trim().trim_start_matches("./")))
+        .collect();
+    if !excluded.is_empty() {
+        args.extend(["--", "."]);
+        args.extend(excluded.iter().map(String::as_str));
+    }
+    let diff = git.run(&args)?;
     Ok(normalize_patch(&diff))
 }
 

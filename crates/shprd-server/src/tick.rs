@@ -596,6 +596,32 @@ fn remember_coordinator_nudge(repo: &Path, cut: &str) {
     }
 }
 
+/// The base commit each running task was last trial-merged against, by
+/// repository and task, so a pass trial-merges a task once per landing.
+fn clash_checked() -> &'static std::sync::Mutex<BTreeMap<String, String>> {
+    static CHECKED: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, String>>> =
+        std::sync::OnceLock::new();
+    CHECKED.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+/// What a running worker is told when the base moved under it and now clashes.
+fn clash_warning(base: &str, files: &[String], landed: &[String]) -> String {
+    let mut text = format!(
+        "Heads up: work landed on {base} and your branch would now conflict with it in: {}.",
+        files.join(", ")
+    );
+    if !landed.is_empty() {
+        text.push_str(" Landed since you branched: ");
+        text.push_str(&landed.join("; "));
+        text.push('.');
+    }
+    text.push_str(&format!(
+        " Please merge {base} into your branch now, resolve the clash keeping both sides' work, \
+         commit, and carry on."
+    ));
+    text
+}
+
 /// A fallback host, shared with the pass that runs it.
 pub type FallbackSourceArc = Arc<dyn FallbackSource>;
 
@@ -729,6 +755,20 @@ struct Update<'a> {
     /// How long one landing check may run (`tasks.check_timeout_mins`); a limit of
     /// zero minutes is no limit.
     check_timeout: Duration,
+    /// `tasks.generated_paths`: globs of files a clash in may be rebuilt.
+    generated_paths: Vec<String>,
+    /// `tasks.generated_command`: what rebuilds them; empty never rebuilds.
+    generated_command: String,
+}
+
+/// How the checks that follow an update went.
+enum UpdateChecks {
+    /// Every check passed.
+    Passed,
+    /// A check failed; this is the last step that did.
+    Failed(shprd_core::event::GateStep),
+    /// A check ran out of disk space.
+    NoSpace,
 }
 
 /// The time limit for one landing check: `minutes` of `tasks.check_timeout_mins`,
@@ -855,6 +895,16 @@ pub type Starter = Arc<dyn Fn(&Path, &str) -> Result<String, String> + Send + Sy
 /// closure returns one line about the reviewer it opened.
 pub type Reviewer = Arc<dyn Fn(&Path, &str) -> Result<String, String> + Send + Sync>;
 
+/// What the tick needs to hand a landing clash back to the attempt's own worker.
+///
+/// The binary passes a closure that reaches the worker through the host: typed
+/// into its open session or, when the pane is gone, the program resumed on its
+/// own session. It takes the repository, the task and the message to deliver,
+/// and answers how the worker was reached (`Ok`, one plain phrase) or why no
+/// session could be (`Err`), which sends the task back for a fresh attempt as
+/// before.
+pub type ClashFixer = Arc<dyn Fn(&Path, &str, &str) -> Result<String, String> + Send + Sync>;
+
 /// What the tick needs to move a review off a reviewer that is out of quota.
 ///
 /// The binary passes its own `review::switch_exhausted`, which looks at every
@@ -941,6 +991,13 @@ pub struct Worker {
     pub local: bool,
     /// Starts an agent on a task.
     pub start: Starter,
+    /// Hands a landing clash back to the attempt's own worker, in the session it
+    /// still has.
+    ///
+    /// `None` when the caller has no host to reach a worker through (a test, a
+    /// record-only pass): a clash then goes back for a fresh attempt, as it
+    /// always did.
+    pub fix_clash: Option<ClashFixer>,
     /// Starts the engine's reviewer on a hand-in.
     ///
     /// `None` when the caller has no review path (a record-only pass): the
@@ -1097,6 +1154,7 @@ impl Worker {
         {
             state = fresh;
         }
+        self.warn_running_clashes(&state);
         if self.repin_unchanged(&state)
             && let Ok((fresh, _)) = ledger::load(&self.repo)
         {
@@ -1129,7 +1187,7 @@ impl Worker {
         let reading = reading.unwrap_or_default();
         let live = reading.live.clone();
         let (tips, moved) = self.tips_and_moved(&state);
-        let facts = Facts {
+        let mut facts = Facts {
             prs: self.state_prs(&state, &tips),
             live: live.clone(),
             live_unknown: !host_known,
@@ -1139,12 +1197,16 @@ impl Worker {
             protected: self.protected_tasks(&state),
             moved,
             tips,
+            overlaps: BTreeMap::new(),
             now_ms: SystemClock.now_ms(),
         };
         // The ladder's facts are read before the phases because a provider cut
         // is what makes a task read "Needs you" rather than "Working".
         let ladder = self.ladder_plan(&state);
         let phases = self.phases(&state, &facts, &reading, &ladder.retries);
+        // A queued task that shares files with a running one waits for it; this
+        // needs the phases, because a stalled or stopped task is not waited on.
+        facts.overlaps = self.file_overlaps(&state, &phases, &reading, facts.now_ms);
         crate::snapshot::remember_facts(&state, &facts);
         let steps = tick::plan(&Input {
             state: &state,
@@ -2696,6 +2758,102 @@ impl Worker {
         any
     }
 
+    /// Warns each running task whose branch would now clash with the base.
+    ///
+    /// When the base moves (a task landed), every task still being worked on is
+    /// trial-merged against it with no worktree touched and the result logged.
+    /// A clashing one gets one message in its live session naming the files and
+    /// the commits that landed, asking it to merge the base in and carry on,
+    /// and the warning is recorded so the board shows it. A clean one is left
+    /// alone, a task that already reported is left to the landing's own clash
+    /// handling, and a landing is warned about at most once per task.
+    fn warn_running_clashes(&self, state: &RunState) {
+        let (Some(run), Some(source)) = (state.run.as_ref(), self.fallback.as_ref()) else {
+            return;
+        };
+        let running: Vec<&Arc<Task>> = state
+            .tasks
+            .values()
+            .filter(|task| task.status == TaskStatus::Working)
+            .filter(|task| {
+                task.latest_attempt()
+                    .is_some_and(|a| a.report.is_none() && !a.stopped)
+            })
+            .collect();
+        if running.is_empty() {
+            return;
+        }
+        let base_name = self.update_target(run);
+        let base_ref = shprd_git::sync::freshest_base(&Git::new(&self.repo), &base_name);
+        let Ok(base_sha) = Git::new(&self.repo).rev_parse(&format!("{base_ref}^{{commit}}")) else {
+            return;
+        };
+        let events = ledger::load(&self.repo)
+            .map(|(_, events)| events)
+            .unwrap_or_default();
+        for task in running {
+            let Some(attempt) = task.latest_attempt() else {
+                continue;
+            };
+            let key = format!("{}|{}", self.repo.display(), task.id);
+            if clash_checked()
+                .lock()
+                .is_ok_and(|seen| seen.get(&key) == Some(&base_sha))
+            {
+                continue;
+            }
+            let warned = events.iter().any(|event| {
+                matches!(&event.kind, EventKind::BaseClashWarned { task: t, base_sha: b, .. }
+                    if *t == task.id && *b == base_sha)
+            });
+            let worktree = PathBuf::from(&attempt.worktree);
+            let outcome =
+                shprd_git::update::trial_clash(&self.repo, &worktree, &attempt.branch, &base_ref);
+            let remember = |done: bool| {
+                if done && let Ok(mut seen) = clash_checked().lock() {
+                    seen.insert(key.clone(), base_sha.clone());
+                }
+            };
+            let Some(outcome) = outcome else {
+                tracing::warn!(task = %task.id, base = %base_name, "could not trial-merge the running task; will try again");
+                continue;
+            };
+            let Some((files, landed)) = outcome else {
+                tracing::info!(task = %task.id, base = %base_name, "running task merges cleanly with the new base");
+                remember(true);
+                continue;
+            };
+            if warned {
+                remember(true);
+                continue;
+            }
+            let text = clash_warning(&base_ref, &files, &landed);
+            match source.nudge(&task.id, &attempt.agent, &text) {
+                Ok(_) => {
+                    tracing::info!(task = %task.id, base = %base_name, ?files, "running task would clash with the new base: warned");
+                    let recorded = self.commit(EventKind::BaseClashWarned {
+                        task: task.id.clone(),
+                        attempt: attempt.n,
+                        base_sha: base_sha.clone(),
+                        files,
+                    });
+                    match recorded {
+                        Ok(seq) => {
+                            self.notify(Some(seq));
+                            remember(true);
+                        }
+                        Err(err) => {
+                            tracing::warn!(task = %task.id, %err, "could not record the clash warning")
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(task = %task.id, %err, "could not warn the running task; will try again");
+                }
+            }
+        }
+    }
+
     /// The branch a task lands onto: the base on a forge; locally the branch
     /// the person's own checkout is on, else the run's integration branch.
     fn update_target(&self, run: &shprd_core::state::RunInfo) -> String {
@@ -2766,8 +2924,12 @@ impl Worker {
             return Err(DiskHeld);
         }
         let (config, _) = self.pass_config();
-        let check_timeout = shprd_core::settings::Loaded::read(&self.home, Some(&self.repo))
-            .map(|loaded| loaded.resolve(None).tasks().check_timeout_mins)
+        let tasks = shprd_core::settings::Loaded::read(&self.home, Some(&self.repo))
+            .map(|loaded| loaded.resolve(None).tasks())
+            .ok();
+        let check_timeout = tasks
+            .as_ref()
+            .map(|tasks| tasks.check_timeout_mins)
             .unwrap_or(shprd_core::settings::DEFAULT_CHECK_TIMEOUT_MINS);
         let one = Update {
             config: &config,
@@ -2778,6 +2940,13 @@ impl Worker {
             base_name,
             base_ref: &base_ref,
             check_timeout: check_timeout_limit(check_timeout),
+            generated_paths: tasks
+                .as_ref()
+                .map(|tasks| tasks.generated_paths.clone())
+                .unwrap_or_default(),
+            generated_command: tasks
+                .map(|tasks| tasks.generated_command)
+                .unwrap_or_default(),
         };
         match self.update_one(&one) {
             Ok(changed) => Ok(changed),
@@ -2820,12 +2989,24 @@ impl Worker {
             update_task_branch(worktree, one.branch, base_ref).map_err(|err| err.to_string())?;
         match outcome {
             TaskUpdate::UpToDate => Ok(false),
-            TaskUpdate::Conflict { files, landed } => self.record_update_clash(
-                one,
-                &files,
-                &landed,
-                "The base moved and now clashes with this task.",
-            ),
+            TaskUpdate::Conflict { files, landed } => {
+                let mut why = String::from("The base moved and now clashes with this task.");
+                match self.rebuild_generated_clash(one, &files) {
+                    // The clash was only in generated files: rebuilt, checked
+                    // and committed, so this task lands with no worker.
+                    Ok(true) => return Ok(true),
+                    Ok(false) => {}
+                    // Out of disk is no clash's fault: retried once there is room.
+                    Err(reason) if reason == NO_SPACE => return Err(reason),
+                    Err(reason) => {
+                        tracing::warn!(task = %task.id, %reason, "the clash in generated files could not be rebuilt; sending the task back");
+                        why = format!(
+                            "{why} The clash is only in generated files, but rebuilding them failed: {reason}"
+                        );
+                    }
+                }
+                self.record_update_clash(one, &files, &landed, &why)
+            }
             TaskUpdate::Merged { from, head, .. } => {
                 // The task's own lines changing under a clean merge is a change
                 // nobody reviewed: undo it and send the task back for just that.
@@ -2845,37 +3026,20 @@ impl Worker {
                         "Bringing the base in changed this task's own lines.",
                     );
                 }
-                let cache_env = match one.state.run.as_ref() {
-                    Some(run) => self.build_cache_env(&run.run_id, worktree, &task.id),
-                    None => Vec::new(),
+                let failed = match self.run_update_checks(one)? {
+                    UpdateChecks::Passed => return Ok(true),
+                    UpdateChecks::Failed(failed) => failed,
+                    // A check that ran out of disk failed for no code reason:
+                    // undo the merge so the update, and its checks, run again
+                    // once the space is back, and send nobody back for it.
+                    UpdateChecks::NoSpace => {
+                        tracing::warn!(task = %task.id, "the checks ran out of disk space; retrying once there is room");
+                        Git::new(worktree)
+                            .run(&["reset", "--hard", &from])
+                            .map_err(|err| err.to_string())?;
+                        return Err(String::from(NO_SPACE));
+                    }
                 };
-                // The gate commands, then the tests of each crate the task
-                // changed: a change that breaks its own crate's tests must not
-                // reach the base on fmt and lint alone.
-                let mut commands = one.config.gates.worker.clone();
-                let changed = shprd_git::changed::changed_paths(worktree, base_ref, "HEAD")
-                    .map_err(|err| format!("could not list the changed files: {err}"))?;
-                commands.extend(shprd_git::gate::changed_crate_tests(
-                    worktree, base_ref, &changed,
-                ));
-                let run =
-                    shprd_git::gate::run_gate(worktree, &commands, one.check_timeout, &cache_env);
-                if run.passed {
-                    return Ok(true);
-                }
-                let Some(failed) = run.steps.iter().rfind(|step| step.exit_code != Some(0)) else {
-                    return Ok(true);
-                };
-                // A check that ran out of disk failed for no code reason: undo
-                // the merge so the update, and its checks, run again once the
-                // space is back, and send nobody back for it.
-                if crate::disk::is_no_space(&failed.output_tail) {
-                    tracing::warn!(task = %task.id, "the checks ran out of disk space; retrying once there is room");
-                    Git::new(worktree)
-                        .run(&["reset", "--hard", &from])
-                        .map_err(|err| err.to_string())?;
-                    return Err(String::from(NO_SPACE));
-                }
                 let attempt = task.attempts.last().map(|attempt| attempt.n).unwrap_or(1);
                 let mut events = vec![EventKind::GateFailed {
                     task: task.id.clone(),
@@ -2887,7 +3051,7 @@ impl Worker {
                             "checks failed after bringing it up to date with {base_name}"
                         ),
                         location: None,
-                        detail: check_failure_detail(failed, base_name),
+                        detail: check_failure_detail(&failed, base_name),
                     }],
                     source: None,
                 }];
@@ -2906,6 +3070,117 @@ impl Worker {
                 Ok(true)
             }
         }
+    }
+
+    /// Resolves a clash that is only in generated files, when the repository
+    /// names them (`tasks.generated_paths`) and the command that rebuilds them
+    /// (`tasks.generated_command`): the base's side is taken, the command runs,
+    /// the result is committed and the repository's checks rerun on it.
+    ///
+    /// `Ok(false)` when it does not apply (nothing set, or the clash is also in
+    /// other files); `Ok(true)` when the branch was rebuilt, passed its checks
+    /// and its review is re-pinned to the new head; `Err(reason)` when the
+    /// rebuild or the checks failed (the branch is back where it was), and the
+    /// caller hands the clash to the normal handling with that reason. A check
+    /// that ran out of disk is `Err(NO_SPACE)`.
+    fn rebuild_generated_clash(&self, one: &Update<'_>, files: &[String]) -> Result<bool, String> {
+        use shprd_git::update::{GeneratedRebuild, GeneratedUpdate, rebuild_generated_clash};
+        let task = one.task;
+        let cache_env = match one.state.run.as_ref() {
+            Some(run) => self.build_cache_env(&run.run_id, one.worktree, &task.id),
+            None => Vec::new(),
+        };
+        let rebuild = GeneratedRebuild {
+            globs: &one.generated_paths,
+            command: &one.generated_command,
+            timeout: one.check_timeout,
+            env: &cache_env,
+        };
+        let outcome =
+            rebuild_generated_clash(one.worktree, one.branch, one.base_ref, files, &rebuild)
+                .map_err(|err| err.to_string())?;
+        let (from, head) = match outcome {
+            GeneratedUpdate::NotApplicable => return Ok(false),
+            GeneratedUpdate::Failed { reason } => return Err(reason),
+            GeneratedUpdate::Rebuilt { from, head } => (from, head),
+        };
+        let undo = |why: String| -> String {
+            match Git::new(one.worktree).run(&["reset", "--hard", &from]) {
+                Ok(_) => why,
+                Err(err) => format!("{why} (and the branch could not be put back: {err})"),
+            }
+        };
+        // The task's own lines must be what was reviewed: only generated files
+        // may differ from the review.
+        let except = one.generated_paths.clone();
+        let unchanged = shprd_git::changed::only_base_merged_since_except(
+            one.worktree,
+            one.base_ref,
+            &from,
+            &head,
+            &except,
+        )
+        .unwrap_or(false);
+        if !unchanged {
+            return Err(undo(String::from(
+                "bringing the base in changed lines of the task outside the generated files",
+            )));
+        }
+        match self.run_update_checks(one) {
+            Ok(UpdateChecks::Passed) => {}
+            Ok(UpdateChecks::NoSpace) => {
+                undo(String::new());
+                return Err(String::from(NO_SPACE));
+            }
+            Ok(UpdateChecks::Failed(failed)) => {
+                return Err(undo(format!(
+                    "the checks failed on the rebuilt result: `{}` failed:\n{}",
+                    failed.command, failed.output_tail
+                )));
+            }
+            Err(err) => return Err(undo(err)),
+        }
+        // The review saw the task's own lines and they are unchanged: it stands
+        // for the new head.
+        let attempt = task.attempts.last().map(|attempt| attempt.n).unwrap_or(1);
+        let seq = self
+            .commit(EventKind::ReviewRepinned {
+                task: task.id.clone(),
+                attempt,
+                from: from.clone(),
+                head: head.clone(),
+            })
+            .map_err(|err| undo(format!("could not record the new head: {err}")))?;
+        self.notify(Some(seq));
+        Ok(true)
+    }
+
+    /// Runs the repository's checks on the task's worktree as it is: the gate
+    /// commands, then the tests of each crate the task changed, so a change that
+    /// breaks its own crate's tests does not reach the base on fmt and lint alone.
+    fn run_update_checks(&self, one: &Update<'_>) -> Result<UpdateChecks, String> {
+        let (task, worktree, base_ref) = (one.task, one.worktree, one.base_ref);
+        let cache_env = match one.state.run.as_ref() {
+            Some(run) => self.build_cache_env(&run.run_id, worktree, &task.id),
+            None => Vec::new(),
+        };
+        let mut commands = one.config.gates.worker.clone();
+        let changed = shprd_git::changed::changed_paths(worktree, base_ref, "HEAD")
+            .map_err(|err| format!("could not list the changed files: {err}"))?;
+        commands.extend(shprd_git::gate::changed_crate_tests(
+            worktree, base_ref, &changed,
+        ));
+        let run = shprd_git::gate::run_gate(worktree, &commands, one.check_timeout, &cache_env);
+        if run.passed {
+            return Ok(UpdateChecks::Passed);
+        }
+        let Some(failed) = run.steps.iter().rfind(|step| step.exit_code != Some(0)) else {
+            return Ok(UpdateChecks::Passed);
+        };
+        if crate::disk::is_no_space(&failed.output_tail) {
+            return Ok(UpdateChecks::NoSpace);
+        }
+        Ok(UpdateChecks::Failed(failed.clone()))
     }
 
     /// Records an update that clashed as the landing-clash gate the planner
@@ -3012,6 +3287,126 @@ impl Worker {
                     "{task} is held from landing: its worktree's branch tip cannot be read ({reason}). It lands once the tip reads and matches the reviewed commit."
                 ),
             );
+        }
+    }
+
+    /// The queued tasks that wait for a running task because both are likely to
+    /// change the same files (`tasks.overlap_files`), each with the task and the
+    /// files, and one line of news per pair to the coordinator.
+    ///
+    /// A task waited on is one that is working, ready or merging and whose agent
+    /// has not been quiet for [`shprd_views::news::QUIET_MS`]: a task that is
+    /// stalled, stopped, failed, dropped or landed will not land soon, so nothing
+    /// waits on it.
+    fn file_overlaps(
+        &self,
+        state: &RunState,
+        phases: &BTreeMap<String, Phase>,
+        reading: &HostReading,
+        now_ms: u64,
+    ) -> BTreeMap<String, shprd_core::tick::FileOverlap> {
+        let mut found = BTreeMap::new();
+        let Some(run) = state.run.as_ref() else {
+            return found;
+        };
+        let threshold = shprd_core::settings::Loaded::read(&self.home, Some(&self.repo))
+            .map(|loaded| loaded.resolve(None).tasks().overlap_files)
+            .unwrap_or(shprd_core::settings::DEFAULT_OVERLAP_FILES)
+            as usize;
+        if threshold == 0 {
+            return found;
+        }
+        let waiting: Vec<&Task> = state
+            .tasks
+            .values()
+            .map(|task| &**task)
+            .filter(|task| {
+                task.status == TaskStatus::Queued
+                    && !task.held
+                    && matches!(
+                        phases.get(&task.id),
+                        None | Some(Phase::ToDo | Phase::Queued)
+                    )
+                    && task.deps.iter().all(|dep| {
+                        state
+                            .tasks
+                            .get(dep)
+                            .is_some_and(|found| found.status == TaskStatus::Integrated)
+                    })
+            })
+            .collect();
+        if waiting.is_empty() {
+            return found;
+        }
+        // What each running task has changed on its branch so far.
+        let mut running: Vec<(&Task, Vec<String>)> = Vec::new();
+        for task in state.tasks.values().map(|task| &**task) {
+            let Some(attempt) = task.latest_attempt() else {
+                continue;
+            };
+            let at_work = matches!(
+                phases.get(&task.id),
+                Some(Phase::Working | Phase::NeedsYou | Phase::Ready | Phase::Merging)
+            );
+            let stalled = reading
+                .idle
+                .get(&task.id)
+                .is_some_and(|since| now_ms.saturating_sub(*since) >= shprd_views::news::QUIET_MS);
+            if !at_work
+                || stalled
+                || matches!(task.status, TaskStatus::Integrated | TaskStatus::Dropped)
+                || (attempt.stopped && attempt.report.is_none())
+            {
+                continue;
+            }
+            let changed = shprd_git::changed::task_changes(
+                &self.repo,
+                &run.integration_branch,
+                &attempt.branch,
+            )
+            .unwrap_or_default();
+            running.push((task, changed));
+        }
+        for task in waiting {
+            let likely =
+                shprd_core::overlap::likely_files(&task.title, &task.scope, &task.acceptance);
+            if likely.is_empty() {
+                continue;
+            }
+            let best = running
+                .iter()
+                .filter(|(other, _)| other.id != task.id)
+                .map(|(other, changed)| {
+                    (other, shprd_core::overlap::shared_files(&likely, changed))
+                })
+                .filter(|(_, files)| files.len() >= threshold)
+                .max_by_key(|(_, files)| files.len());
+            if let Some((other, files)) = best {
+                self.tell_file_overlap(state, &task.id, &other.id, &files);
+                found.insert(
+                    task.id.clone(),
+                    shprd_core::tick::FileOverlap {
+                        on: other.id.clone(),
+                        files,
+                    },
+                );
+            }
+        }
+        found
+    }
+
+    /// Tells the coordinator, once per pair for this process, that a queued task
+    /// waits for a running one because they share files.
+    fn tell_file_overlap(&self, state: &RunState, task: &str, on: &str, files: &[String]) {
+        static TOLD: std::sync::OnceLock<std::sync::Mutex<BTreeSet<String>>> =
+            std::sync::OnceLock::new();
+        let told = TOLD.get_or_init(Default::default);
+        let first = told
+            .lock()
+            .map(|mut set| set.insert(format!("{}:{task}:{on}", self.repo.display())))
+            .unwrap_or(false);
+        if first {
+            self.tell_coordinator(state, &shprd_core::overlap::hold_line(task, on, files));
         }
     }
 
@@ -3760,8 +4155,42 @@ impl Worker {
             task: task.to_string(),
             attempt,
         };
+        // A landing clash goes to the worker that still has the work open before
+        // a new attempt is spent on it; the detail of whichever path was taken
+        // is what the pass reports.
+        let mut taken = None;
+        if let Some(fixer) = self.fix_clash.as_ref()
+            && let Some(found) = state.tasks.get(task)
+            && shprd_core::rules::clash_fix_in_session(found)
+        {
+            match self.fix_clash_in_session(state, fixer, task) {
+                Ok(detail) => {
+                    return Ok(StepReport::done(&step, detail, self.last_seq()));
+                }
+                Err(why) => {
+                    // The log says which path was taken: the fresh attempt that
+                    // follows is told apart from an ordinary send-back by this.
+                    if let Some(attempt) = found.latest_attempt() {
+                        let _ = self.commit(EventKind::ClashFixUnreached {
+                            task: task.to_string(),
+                            attempt: attempt.n,
+                            reason: why.clone(),
+                        });
+                    }
+                    taken = Some(format!(
+                        "{task}: no session to fix the clash in ({why}); starting a fresh attempt"
+                    ));
+                }
+            }
+        }
         match (self.start)(&self.repo, task) {
-            Ok(detail) => self.report_spawn(&step, detail),
+            Ok(detail) => self.report_spawn(
+                &step,
+                match taken {
+                    Some(note) => format!("{note}: {detail}"),
+                    None => detail,
+                },
+            ),
             Err(reason) => {
                 let told = self.escalate_send_back_failure(state, task, attempt, &reason);
                 match told {
@@ -3772,6 +4201,65 @@ impl Worker {
                 }
             }
         }
+    }
+
+    /// Sends a clash to the attempt's own worker and records that it went.
+    ///
+    /// The message names the files in conflict and the commits that landed in
+    /// between, and asks for the base to be merged with only the conflicts
+    /// resolved. The record is made after the message went (nothing is undone if
+    /// the worker cannot be reached), but the rules are asked first, so a clash
+    /// the log would refuse is never sent. `Err` says why no session could be
+    /// reached, and the caller falls back to a fresh attempt.
+    fn fix_clash_in_session(
+        &self,
+        state: &RunState,
+        fixer: &ClashFixer,
+        task: &str,
+    ) -> Result<String, String> {
+        let found = state
+            .tasks
+            .get(task)
+            .ok_or_else(|| format!("no task {task:?} in this run"))?;
+        let attempt = found
+            .latest_attempt()
+            .ok_or_else(|| format!("task {task:?} has no attempt"))?;
+        let run = state.run.as_ref().ok_or("the run has not started")?;
+        let base = if self.local {
+            run.review_base(true).to_string()
+        } else {
+            shprd_git::changed::landing_target(
+                self.forge(),
+                &attempt.branch,
+                run.review_base(false),
+            )
+        };
+        let brief = shprd_git::land::clash_brief(&self.repo, &base, &attempt.branch);
+        let kind = EventKind::ClashFixSent {
+            task: task.to_string(),
+            attempt: attempt.n,
+            files: brief.files.clone(),
+            how: String::new(),
+        };
+        state
+            .check_as(
+                &self.actor,
+                &kind,
+                shprd_core::log::Clock::now_ms(&shprd_core::log::SystemClock),
+            )
+            .map_err(|err| err.to_string())?;
+        let message = clash_message(task, attempt.n, &brief);
+        let how = fixer(&self.repo, task, &message)?;
+        let seq = self.commit(EventKind::ClashFixSent {
+            task: task.to_string(),
+            attempt: attempt.n,
+            files: brief.files,
+            how: how.clone(),
+        })?;
+        self.notify(Some(seq));
+        Ok(format!(
+            "{task}: clashed with {base}; sent to its own worker ({how}), no new attempt"
+        ))
     }
 
     /// Raises the card of a task whose review stalled (the same finding came
@@ -5619,6 +6107,32 @@ fn open_fail(task: &str, branch: &str, err: &integrate::IntegrateError) -> LandF
         )),
         cause: land::tail_lines(&format!("opening the integration worktree: {text}")),
     }
+}
+
+/// The one-paragraph message a worker gets when its landing clashed: the files
+/// in conflict, the commits that landed in between, and the only thing asked of
+/// it. One paragraph, because it is typed into the worker's prompt as one turn.
+pub fn clash_message(task: &str, attempt: u32, brief: &shprd_git::land::ClashBrief) -> String {
+    let files = if brief.files.is_empty() {
+        String::from("the files your change touches")
+    } else {
+        brief.files.join(", ")
+    };
+    let landed = if brief.landed.is_empty() {
+        String::from("work that landed after you branched")
+    } else {
+        brief.landed.join("; ")
+    };
+    format!(
+        "shprd: task {task} clashed with the base when it was about to land. Files in conflict: \
+         {files}. Commits that landed in between: {landed}. Merge `{base}` into your branch (do \
+         not rebase), resolve ONLY the conflicts keeping both sides' work, change nothing else, \
+         run the checks again, commit, and hand in again with `shprd agent report --task {task} \
+         --attempt {attempt} --status completed --summary <one line> --check \
+         <gate>|<command>|<exit code>` (plus `--commit <sha>`). The earlier review stands for the rest; only your resolution is \
+         reviewed again.",
+        base = brief.base_ref
+    )
 }
 
 /// What a clashing landing says: the plain sentence, then the files.

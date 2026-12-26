@@ -468,6 +468,36 @@ pub(crate) fn apply_going_back(
     }
 }
 
+/// Gives a queued task the last pass held back for sharing files with a running
+/// task the waited-on task and the files as its reason.
+///
+/// The hold is only ever the planner's: a Start from the row is not planned by
+/// the tick, so it goes ahead and the task is no longer queued.
+pub(crate) fn apply_overlaps(snapshot: &mut SnapshotDto, state: &RunState) {
+    let Some(facts) = last_facts(state) else {
+        return;
+    };
+    for task in &mut snapshot.tasks {
+        let Some(overlap) = facts.overlaps.get(&task.id) else {
+            continue;
+        };
+        if !matches!(
+            task.derived.status,
+            DerivedStatusDto::ToDo | DerivedStatusDto::Queued
+        ) {
+            continue;
+        }
+        // The status stays To do so the row still offers Start: a start from the row
+        // goes ahead of the hold.
+        task.derived.need = None;
+        task.derived.reason = Some(shprd_core::overlap::wait_reason(
+            &overlap.on,
+            &overlap.files,
+        ));
+        task.derived.for_you = false;
+    }
+}
+
 /// Sorts the tasks at the land gate into the engine's and the person's.
 ///
 /// It reads what a tick reads (the settings, then the repository's config; a
@@ -1246,6 +1276,7 @@ mod tests {
             spawn_seq: Some(1),
             stopped: false,
             reopened: false,
+            clash_fix: None,
             report: None,
             gates: Vec::new(),
             reviews: vec![
@@ -2032,6 +2063,7 @@ mod tests {
                 spawn_seq: Some(1),
                 stopped: false,
                 reopened: false,
+                clash_fix: None,
                 report: None,
                 gates: Vec::new(),
                 reviews: Vec::new(),
@@ -2086,6 +2118,7 @@ mod tests {
                 spawn_seq: Some(6),
                 stopped: false,
                 reopened: false,
+                clash_fix: None,
                 report: None,
                 gates: Vec::new(),
                 reviews: Vec::new(),
@@ -2117,6 +2150,7 @@ mod tests {
                 spawn_seq: Some(1),
                 stopped: false,
                 reopened: false,
+                clash_fix: None,
                 report: None,
                 gates: Vec::new(),
                 reviews: Vec::new(),
@@ -2148,6 +2182,7 @@ mod tests {
                 spawn_seq: Some(6),
                 stopped: false,
                 reopened: false,
+                clash_fix: None,
                 report: None,
                 gates: Vec::new(),
                 reviews: Vec::new(),
@@ -2177,6 +2212,7 @@ mod tests {
                 spawn_seq: Some(1),
                 stopped: false,
                 reopened: false,
+                clash_fix: None,
                 report: None,
                 gates: vec![shprd_core::state::GateResult {
                     gate: String::from(shprd_core::gate::REVIEW_GATE),

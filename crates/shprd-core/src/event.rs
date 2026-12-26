@@ -916,6 +916,41 @@ pub enum EventKind {
         /// The attempt that is open again.
         attempt: u32,
     },
+    /// A landing that clashed with the base was handed back to the attempt's own
+    /// worker, in the session it still has, instead of starting a fresh attempt.
+    ///
+    /// The worker was sent the files in conflict and the commits that landed in
+    /// between, and asked to merge the base and resolve only the conflicts. The
+    /// attempt, its worktree and its branch stay: the task is Working again,
+    /// its earlier review is remembered (not repeated) and the next review
+    /// covers the resolution alone. Recorded by the engine once the message
+    /// reached the worker.
+    ClashFixSent {
+        /// The task.
+        task: TaskId,
+        /// The attempt whose worker was sent the clash.
+        attempt: u32,
+        /// The files that were in conflict.
+        #[serde(default)]
+        files: Vec<String>,
+        /// How the worker was reached, in plain words: "typed into its open
+        /// session" or "resumed its claude session".
+        how: String,
+    },
+    /// A landing clash could not be handed back to its attempt's worker: no
+    /// session could be reached, so the engine starts a fresh attempt as it
+    /// always did.
+    ///
+    /// The record exists so the log says which path was taken. It changes no
+    /// task state; the fresh attempt follows as an ordinary send-back.
+    ClashFixUnreached {
+        /// The task.
+        task: TaskId,
+        /// The attempt whose worker could not be reached.
+        attempt: u32,
+        /// Why no session could be reached, in plain words.
+        reason: String,
+    },
     /// A review was handed to a reviewer for an attempt.
     ///
     /// `degraded` is the fact a landing decision needs: it records that the
@@ -1279,6 +1314,21 @@ pub enum EventKind {
         /// Which try this nudge is.
         tries: u32,
     },
+    /// A task still being worked on was told, in its live session, that the
+    /// base moved under it and now clashes with its branch.
+    ///
+    /// Recorded once per base commit per task, so a later pass reads it
+    /// instead of warning the same worker again for the same landing.
+    BaseClashWarned {
+        /// The task.
+        task: TaskId,
+        /// Attempt number.
+        attempt: u32,
+        /// The base commit the branch was trial-merged against.
+        base_sha: String,
+        /// The files that would conflict.
+        files: Vec<String>,
+    },
     /// The fallback ladder handed a task to another program, once.
     ///
     /// `started` is false when the handover was attempted and could not be
@@ -1422,6 +1472,8 @@ impl EventKind {
             | Self::ScopeWidened { task, .. }
             | Self::TaskStopped { task, .. }
             | Self::TaskReopened { task, .. }
+            | Self::ClashFixSent { task, .. }
+            | Self::ClashFixUnreached { task, .. }
             | Self::TaskHold { task, .. }
             | Self::TaskModeSet { task, .. }
             | Self::FindingsRecorded { task, .. }
@@ -1436,6 +1488,7 @@ impl EventKind {
             | Self::TaskApproved { task, .. }
             | Self::TaskLanded { task, .. }
             | Self::Nudged { task, .. }
+            | Self::BaseClashWarned { task, .. }
             | Self::Backup { task, .. }
             | Self::ProviderGaveUp { task, .. } => Some(task),
             Self::Escalated { task, .. } => task.as_deref(),
@@ -1632,6 +1685,17 @@ mod tests {
                 task: "M1.3".to_string(),
                 attempt: 1,
             },
+            EventKind::ClashFixSent {
+                task: "M1.3".to_string(),
+                attempt: 1,
+                files: vec!["src/lib.rs".to_string()],
+                how: "typed into its open session".to_string(),
+            },
+            EventKind::ClashFixUnreached {
+                task: "M1.3".to_string(),
+                attempt: 1,
+                reason: "its session has ended".to_string(),
+            },
             EventKind::ReviewRepinned {
                 task: "M1.1".to_string(),
                 attempt: 1,
@@ -1750,6 +1814,12 @@ mod tests {
                 reason: "Provider overloaded".to_string(),
                 tries: 1,
             },
+            EventKind::BaseClashWarned {
+                task: "M1.1".to_string(),
+                attempt: 1,
+                base_sha: "abc1234".to_string(),
+                files: vec!["src/lib.rs".to_string()],
+            },
             EventKind::Backup {
                 task: "M1.1".to_string(),
                 attempt: 1,
@@ -1784,7 +1854,7 @@ mod tests {
     #[test]
     fn every_kind_round_trips() {
         let kinds = every_kind();
-        assert_eq!(kinds.len(), 36, "one case per EventKind variant");
+        assert_eq!(kinds.len(), 39, "one case per EventKind variant");
 
         for (index, kind) in kinds.into_iter().enumerate() {
             let event = Event {
