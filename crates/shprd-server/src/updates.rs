@@ -53,8 +53,22 @@ pub const WAIT_WORKING: &str =
     "Not upgrading while a task is working. shprd will upgrade when none is.";
 
 /// What the page says when this install is not one shprd can upgrade.
-pub const NOT_HOMEBREW: &str = "shprd was not installed with Homebrew, so it cannot upgrade \
-     itself. Upgrade it the way you installed it.";
+pub const NOT_UPGRADABLE: &str = "shprd was not installed with Homebrew or from a release \
+     download, so it cannot upgrade itself. Upgrade it the way you installed it.";
+
+/// What the page says on a platform shprd cannot upgrade itself on yet.
+pub const NOT_ON_THIS_OS: &str = "shprd cannot upgrade itself on this system yet. \
+     Upgrade it the way you installed it.";
+
+/// Where a release's files are downloaded from, before the tag.
+pub const DOWNLOAD_URL_BASE: &str = "https://github.com/jmvbambico/shprd/releases/download/";
+
+/// The checksum file every release carries, listing each tarball.
+pub const SUMS_FILE: &str = "SHA256SUMS";
+
+/// The receipt's file name: written next to `shprd` by whatever installed it
+/// from a release download (the install script, or an earlier self-upgrade).
+pub const RECEIPT_FILE: &str = "shprd-install.json";
 
 /// One part of a pre-release tag: numbers sort below words, as semver says.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -194,7 +208,12 @@ pub fn is_newer(installed: &str, latest: &str) -> bool {
 pub enum Install {
     /// Homebrew's binary: `brew upgrade shprd` replaces it.
     Homebrew,
-    /// Anything else: shprd does not know how to upgrade it.
+    /// A release tarball unpacked by the install script (or by an earlier
+    /// self-upgrade): recognised by its [`Receipt`]; shprd replaces it from the
+    /// next release's tarball.
+    Download,
+    /// Anything else (a package manager, `cargo install`, a hand build): shprd
+    /// does not know how to upgrade it.
     Other,
 }
 
@@ -220,13 +239,112 @@ pub fn decide(auto: bool, newer: bool, install: Install, working: bool) -> Actio
         Action::Nothing
     } else if !auto {
         Action::Hint
-    } else if install != Install::Homebrew {
+    } else if install == Install::Other {
         Action::Cannot
     } else if working {
         Action::Wait
     } else {
         Action::Upgrade
     }
+}
+
+/// The receipt a download install keeps next to its binaries, as
+/// `shprd-install.json` (see [`RECEIPT_FILE`]). It is a JSON object:
+///
+/// ```json
+/// {"installer": "shprd-release", "version": "0.1.20", "target": "aarch64-apple-darwin"}
+/// ```
+///
+/// `installer` must be `shprd-release`; `target` is the Rust target triple of
+/// the tarball that was unpacked. The install script writes it after it has
+/// copied `shprd` and `shprd-tui` into the directory; self-upgrade rewrites
+/// `version`. A binary with no readable receipt next to it is never replaced.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    /// Always [`Receipt::INSTALLER`].
+    pub installer: String,
+    /// The version that was installed.
+    pub version: String,
+    /// The target triple of the tarball.
+    pub target: String,
+}
+
+impl Receipt {
+    /// The `installer` value of a release-download install.
+    pub const INSTALLER: &'static str = "shprd-release";
+
+    /// A receipt for `version` of `target`.
+    pub fn new(version: &str, target: &str) -> Self {
+        Self {
+            installer: Self::INSTALLER.to_owned(),
+            version: version.to_owned(),
+            target: target.to_owned(),
+        }
+    }
+
+    /// The receipt next to `exe`, when there is a valid one.
+    pub fn read_beside(exe: &Path) -> Option<Self> {
+        let text = fs::read_to_string(exe.parent()?.join(RECEIPT_FILE)).ok()?;
+        let receipt: Self = serde_json::from_str(&text).ok()?;
+        (receipt.installer == Self::INSTALLER && !receipt.target.is_empty()).then_some(receipt)
+    }
+}
+
+/// Whether `exe` sits where something else owns the files: cargo's bin folder
+/// or a system package path. A receipt there is not trusted.
+pub fn is_package_managed(exe: &Path) -> bool {
+    let parts: Vec<&str> = exe
+        .components()
+        .filter_map(|part| part.as_os_str().to_str())
+        .collect();
+    if parts.windows(2).any(|w| w == [".cargo", "bin"]) {
+        return true;
+    }
+    // parts[0] is the root; /usr/local is where a person installs by hand.
+    match (parts.get(1), parts.get(2)) {
+        (Some(&"usr"), Some(&"local")) => false,
+        (Some(first), _) => ["usr", "bin", "sbin", "snap", "nix", "lib"].contains(first),
+        _ => false,
+    }
+}
+
+/// How the binary at `exe` (symlinks resolved) was installed.
+pub fn detect_install(exe: &Path) -> Install {
+    if homebrew_prefix(exe).is_some() {
+        Install::Homebrew
+    } else if cfg!(unix) && !is_package_managed(exe) && Receipt::read_beside(exe).is_some() {
+        Install::Download
+    } else {
+        Install::Other
+    }
+}
+
+/// The release target triple for an OS and CPU (`std::env::consts` names),
+/// or `None` for a combination no release is built for.
+pub fn target_triple(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("macos", "aarch64") => Some("aarch64-apple-darwin"),
+        ("macos", "x86_64") => Some("x86_64-apple-darwin"),
+        ("linux", "aarch64") => Some("aarch64-unknown-linux-gnu"),
+        ("linux", "x86_64") => Some("x86_64-unknown-linux-gnu"),
+        _ => None,
+    }
+}
+
+/// The tarball a release publishes for `target`: `shprd-<version>-<target>.tar.gz`.
+pub fn asset_name(version: &str, target: &str) -> String {
+    format!("shprd-{version}-{target}.tar.gz")
+}
+
+/// The sha256 (lowercase hex) `sums` (a `shasum` listing) gives for `asset`.
+pub fn checksum_for(sums: &str, asset: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let (hash, name) = line.trim().split_once(char::is_whitespace)?;
+        let name = name.trim().trim_start_matches('*');
+        let name = name.strip_prefix("./").unwrap_or(name);
+        (name == asset && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| hash.to_ascii_lowercase())
+    })
 }
 
 /// The last check, as kept in `updates.json`.
@@ -389,8 +507,12 @@ pub trait Source: Send + Sync {
 pub trait Installer: Send + Sync {
     /// How this shprd was installed.
     fn install(&self) -> Install;
-    /// Upgrades it the way it was installed.
-    fn upgrade(&self) -> Result<(), String>;
+    /// Upgrades it the way it was installed, to the release `latest`.
+    fn upgrade(&self, latest: &Latest) -> Result<(), String>;
+    /// Why this install cannot be upgraded by shprd, for the page.
+    fn cannot_reason(&self) -> &'static str {
+        NOT_UPGRADABLE
+    }
     /// Restarts the service so it runs the new binary. The service may be gone
     /// when this returns.
     fn restart(&self);
@@ -532,14 +654,17 @@ impl Updates {
         );
         match action {
             Action::Nothing | Action::Hint => {}
-            Action::Cannot => record.note = Some(NOT_HOMEBREW.to_owned()),
+            Action::Cannot => record.note = Some(self.installer.cannot_reason().to_owned()),
             Action::Wait => record.note = Some(WAIT_WORKING.to_owned()),
             // The work check is asked again right before the upgrade starts.
             Action::Upgrade if working() => record.note = Some(WAIT_WORKING.to_owned()),
             Action::Upgrade => {
-                let version = latest.map(|l| l.version).unwrap_or_default();
+                let Some(latest) = latest else {
+                    return record;
+                };
+                let version = latest.version.clone();
                 record.attempted = Some(version.clone());
-                match self.installer.upgrade() {
+                match self.installer.upgrade(&latest) {
                     Ok(()) => {
                         record.note = Some(format!("Upgraded to shprd {version}; restarting."));
                         record.write(state_dir);
@@ -756,7 +881,7 @@ mod tests {
         fn install(&self) -> Install {
             self.install
         }
-        fn upgrade(&self) -> Result<(), String> {
+        fn upgrade(&self, _latest: &Latest) -> Result<(), String> {
             self.log.lock().unwrap().push("upgrade");
             self.upgrade.clone()
         }
@@ -957,7 +1082,7 @@ mod tests {
         assert!(machine.log.lock().unwrap().is_empty());
         let seen = updates.view(state.path(), Some(home.path()));
         assert!(seen.available);
-        assert_eq!(seen.note.as_deref(), Some(NOT_HOMEBREW));
+        assert_eq!(seen.note.as_deref(), Some(NOT_UPGRADABLE));
     }
 
     #[test]
@@ -968,7 +1093,7 @@ mod tests {
         updates.pass(state.path(), Some(home.path()), &|| false, 1);
         updates.check_now(state.path(), 2);
         let seen = updates.view(state.path(), Some(home.path()));
-        assert_eq!(seen.note.as_deref(), Some(NOT_HOMEBREW));
+        assert_eq!(seen.note.as_deref(), Some(NOT_UPGRADABLE));
         assert_eq!(seen.checked_at_ms, Some(2));
     }
 
@@ -1078,5 +1203,71 @@ mod tests {
         let pre = pick_latest(&json, &Version::parse("0.2.0-alpha.1").unwrap()).unwrap();
         assert_eq!(pre.unwrap().version, "0.3.0-alpha.1");
         assert!(releases_from_feed("<feed></feed>").is_err());
+    }
+
+    #[test]
+    fn the_three_kinds_of_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("shprd");
+        fs::write(&exe, "").unwrap();
+        assert_eq!(detect_install(&exe), Install::Other, "no receipt");
+        fs::write(
+            dir.path().join(RECEIPT_FILE),
+            r#"{"installer":"shprd-release","version":"0.1.0","target":"x86_64-unknown-linux-gnu"}"#,
+        )
+        .unwrap();
+        assert_eq!(detect_install(&exe), Install::Download);
+        fs::write(dir.path().join(RECEIPT_FILE), r#"{"installer":"other"}"#).unwrap();
+        assert_eq!(detect_install(&exe), Install::Other, "not ours");
+        assert_eq!(
+            detect_install(Path::new("/opt/homebrew/Cellar/shprd/0.1.0/bin/shprd")),
+            Install::Homebrew
+        );
+    }
+
+    #[test]
+    fn cargo_and_system_paths_are_never_download_installs() {
+        for path in [
+            "/home/me/.cargo/bin/shprd",
+            "/Users/me/.cargo/bin/shprd",
+            "/usr/bin/shprd",
+            "/usr/lib/shprd/shprd",
+            "/bin/shprd",
+            "/snap/shprd/1/bin/shprd",
+            "/nix/store/abc-shprd/bin/shprd",
+        ] {
+            assert!(is_package_managed(Path::new(path)), "{path}");
+        }
+        for path in [
+            "/usr/local/bin/shprd",
+            "/home/me/.local/bin/shprd",
+            "/opt/shprd/shprd",
+        ] {
+            assert!(!is_package_managed(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn checksums_are_found_by_asset_name() {
+        let h = "ab".repeat(32);
+        let sums = format!(
+            "{h}  shprd-0.2.0-x.tar.gz\n{}  *shprd-0.2.0-y.tar.gz\n",
+            "cd".repeat(32)
+        );
+        assert_eq!(checksum_for(&sums, "shprd-0.2.0-x.tar.gz"), Some(h));
+        assert!(checksum_for(&sums, "shprd-0.2.0-y.tar.gz").is_some());
+        assert_eq!(checksum_for(&sums, "shprd-0.2.0-z.tar.gz"), None);
+        assert_eq!(
+            checksum_for("short  shprd-0.2.0-x.tar.gz", "shprd-0.2.0-x.tar.gz"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_download_install_upgrades_like_homebrew() {
+        use Action::*;
+        assert_eq!(decide(true, true, Install::Download, true), Wait);
+        assert_eq!(decide(true, true, Install::Download, false), Upgrade);
+        assert_eq!(decide(false, true, Install::Download, false), Hint);
     }
 }
