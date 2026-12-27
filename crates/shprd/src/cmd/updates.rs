@@ -3,6 +3,12 @@
 //! follows. The rules are
 //! [`shprd_server::updates`]'s; this is only what they are allowed to do.
 //!
+//! Auto-update works for a Homebrew install (`brew upgrade shprd`) and for a
+//! release-tarball install (checksum-verified download). The tarball swap
+//! keeps a backup of each live binary and renames the staged one over the live
+//! path, so `shprd` and `shprd-tui` exist at their paths at every moment, even
+//! if the process is killed mid-swap.
+//!
 //! The request is a plain GET of the project's public release list. It carries
 //! no identity beyond a generic `User-Agent`, and `SHPRD_RELEASES_URL` and
 //! `SHPRD_RELEASES_FEED_URL` (test knobs) replace the addresses. When the API
@@ -301,48 +307,86 @@ impl Local {
         }
         // The new shprd must run before anything is replaced.
         check_version(&parts[0].1, &latest.version)?;
-        let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
-        let swapped = (|| {
-            for (name, staged) in &parts {
-                let dst = dir.join(name);
-                let mut backup = None;
-                if dst.symlink_metadata().is_ok() {
-                    let old = dir.join(format!("{}.old", name.to_string_lossy()));
-                    let _ = fs::remove_file(&old);
-                    fs::rename(&dst, &old).map_err(|err| {
-                        format!("{} could not be set aside: {err}", dst.display())
-                    })?;
-                    backup = Some(old);
-                }
-                done.push((dst.clone(), backup));
-                fs::rename(staged, &dst)
-                    .map_err(|err| format!("{} could not be replaced: {err}", dst.display()))?;
+        let targets: Vec<(PathBuf, PathBuf)> = parts
+            .iter()
+            .map(|(name, staged)| (dir.join(name), staged.clone()))
+            .collect();
+        // And it must still run from where it now lives.
+        replace_over(
+            &targets,
+            |_| Ok(()),
+            || check_version(&self.exe, &latest.version),
+        )
+    }
+}
+
+/// The backup name kept beside `dst` while it is being replaced.
+fn backup_path(dst: &Path) -> PathBuf {
+    let mut name = dst.file_name().unwrap_or_default().to_os_string();
+    name.push(".old");
+    dst.with_file_name(name)
+}
+
+/// Keeps a copy of `dst` at `backup`: a hard link (so `dst` is never touched),
+/// or a copy where links are not allowed.
+fn back_up(dst: &Path, backup: &Path) -> Result<(), String> {
+    let _ = fs::remove_file(backup);
+    if fs::hard_link(dst, backup).is_ok() {
+        return Ok(());
+    }
+    fs::copy(dst, backup)
+        .map(|_| ())
+        .map_err(|err| format!("{} could not be backed up: {err}", dst.display()))
+}
+
+/// Replaces each `(live, staged)` by renaming `staged` straight over `live`,
+/// so every live path exists at every moment; a backup of the old file is
+/// kept beside it until all are in and `finish` agrees. `after_each` runs after
+/// each rename (given how many are in). Any failure puts every backup back, by
+/// renaming it over the live path, and leaves the old version in place.
+fn replace_over(
+    targets: &[(PathBuf, PathBuf)],
+    after_each: impl Fn(usize) -> Result<(), String>,
+    finish: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    // (live path, its backup when it had a live file).
+    let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    let swapped = (|| {
+        for (dst, staged) in targets {
+            let mut backup = None;
+            if dst.symlink_metadata().is_ok() {
+                let old = backup_path(dst);
+                back_up(dst, &old)?;
+                backup = Some(old);
             }
-            // And it must still run from where it now lives.
-            check_version(&self.exe, &latest.version)
-        })();
-        match swapped {
-            Ok(()) => {
-                for (_, backup) in done {
-                    if let Some(backup) = backup {
-                        let _ = fs::remove_file(backup);
+            done.push((dst.clone(), backup));
+            fs::rename(staged, dst)
+                .map_err(|err| format!("{} could not be replaced: {err}", dst.display()))?;
+            after_each(done.len())?;
+        }
+        finish()
+    })();
+    match swapped {
+        Ok(()) => {
+            for (_, backup) in done {
+                if let Some(backup) = backup {
+                    let _ = fs::remove_file(backup);
+                }
+            }
+            Ok(())
+        }
+        Err(why) => {
+            for (dst, backup) in done.into_iter().rev() {
+                match backup {
+                    Some(old) => {
+                        let _ = fs::rename(&old, &dst);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&dst);
                     }
                 }
-                Ok(())
             }
-            Err(why) => {
-                for (dst, backup) in done.into_iter().rev() {
-                    match backup {
-                        Some(old) => {
-                            let _ = fs::rename(&old, &dst);
-                        }
-                        None => {
-                            let _ = fs::remove_file(&dst);
-                        }
-                    }
-                }
-                Err(format!("{why}; the old version is still in place"))
-            }
+            Err(format!("{why}; the old version is still in place"))
         }
     }
 }
@@ -928,6 +972,77 @@ mod tests {
             updates::Receipt::read_beside(&rig.bin).unwrap().version,
             "0.1.0"
         );
+    }
+
+    /// Runs `replace_over` on two fake binaries, failing after `fail_after`
+    /// of them are in; the live paths must exist at every step.
+    #[cfg(unix)]
+    fn swap_failing_after(fail_after: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut targets = Vec::new();
+        for name in ["shprd", "shprd-tui"] {
+            let live = dir.path().join(name);
+            let staged = dir.path().join(format!("new-{name}"));
+            fs::write(&live, format!("old {name}")).unwrap();
+            fs::write(&staged, format!("new {name}")).unwrap();
+            targets.push((live, staged));
+        }
+        let live: Vec<PathBuf> = targets.iter().map(|(l, _)| l.clone()).collect();
+        let why = replace_over(
+            &targets,
+            |n| {
+                assert!(live.iter().all(|p| p.is_file()), "a live path vanished");
+                if n == fail_after {
+                    Err("killed".to_owned())
+                } else {
+                    Ok(())
+                }
+            },
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert!(why.contains("old version is still in place"), "{why}");
+        assert_eq!(fs::read_to_string(&live[0]).unwrap(), "old shprd");
+        assert_eq!(fs::read_to_string(&live[1]).unwrap(), "old shprd-tui");
+        assert!(!dir.path().join("shprd.old").exists());
+        assert!(!dir.path().join("shprd-tui.old").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_after_the_first_binary_restores_both() {
+        swap_failing_after(1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_after_the_second_binary_restores_both() {
+        swap_failing_after(2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_swap_keeps_a_backup_until_it_is_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("shprd");
+        let staged = dir.path().join("new");
+        fs::write(&live, "old").unwrap();
+        fs::write(&staged, "new").unwrap();
+        replace_over(
+            &[(live.clone(), staged)],
+            |_| {
+                assert_eq!(
+                    fs::read_to_string(dir.path().join("shprd.old")).unwrap(),
+                    "old"
+                );
+                assert_eq!(fs::read_to_string(&live).unwrap(), "new");
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&live).unwrap(), "new");
+        assert!(!dir.path().join("shprd.old").exists());
     }
 
     #[cfg(unix)]
