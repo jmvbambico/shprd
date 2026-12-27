@@ -586,6 +586,16 @@ const ASSISTANT_M14_PRE_APPROVE_MERGE: &str =
 const ASSISTANT_M14_PRE_APPROVE_MERGE_DIGEST: &str =
     "35c2df7e2a1cc66dcf84dc037d64ead21da8ecae07c96ae1dd0bd51d61d06046";
 
+/// The coordinator wording before the prompt audit: Accept-era examples, a
+/// `POST` for answering a card, and no word on overlap holds.
+#[cfg(test)]
+const ASSISTANT_M14_PRE_PROMPT_AUDIT: &str =
+    include_str!("../../../data/templates/history/assistant-m14-pre-prompt-audit.md");
+
+/// The SHA-256 of [`ASSISTANT_M14_PRE_PROMPT_AUDIT`].
+const ASSISTANT_M14_PRE_PROMPT_AUDIT_DIGEST: &str =
+    "3f3b933cd2455bfb238faf977907784ae910bb93aa4f607a96daca0478f418b5";
+
 /// The coordinator's retired defaults.
 #[cfg(test)]
 const ASSISTANT_OLD: &[&str] = &[
@@ -616,6 +626,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_READY_ACCEPT_DIGEST,
     ASSISTANT_M14_PRE_NEEDS_PERSON_DIGEST,
     ASSISTANT_M14_PRE_APPROVE_MERGE_DIGEST,
+    ASSISTANT_M14_PRE_PROMPT_AUDIT_DIGEST,
 ];
 
 /// Only the wording a release shipped (since `v0.1.0-alpha.1`); older retired
@@ -637,6 +648,7 @@ const ASSISTANT_OLD: &[&str] = &[
     ASSISTANT_M14_PRE_READY_ACCEPT_DIGEST,
     ASSISTANT_M14_PRE_NEEDS_PERSON_DIGEST,
     ASSISTANT_M14_PRE_APPROVE_MERGE_DIGEST,
+    ASSISTANT_M14_PRE_PROMPT_AUDIT_DIGEST,
 ];
 
 /// The reviewer wording M9.6 shipped, which did not name the asks the packet
