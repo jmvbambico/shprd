@@ -165,7 +165,7 @@ shprd doctor                 # CLIs, sign-ins, git, gh; says what to fix
 
 #### Updating
 
-- **Upgrade the program:** both install ways update themselves (below); by
+- **Upgrade the program:** Homebrew and script installs update themselves (below); by
   hand, `brew upgrade shprd`, or run the install script again.
 - **The layout follows by itself.** After an upgrade the Herdr layout and mods
   are brought up to the running version, keeping your edits; you do not need to
