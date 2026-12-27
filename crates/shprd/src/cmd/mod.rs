@@ -145,6 +145,7 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
         Some(Command::Task { cmd }) => match cmd {
             TaskVerb::Status(args) => agent::task_status(&ctx, &args),
             TaskVerb::Reopen(args) => task::reopen(&ctx, &args),
+            TaskVerb::Findings(args) => task::findings(&ctx, &args),
         },
         Some(Command::Ask { cmd }) => match cmd {
             AskCommand::Hook(args) => ask::hook(&args, cli.global.repo.as_deref()),
