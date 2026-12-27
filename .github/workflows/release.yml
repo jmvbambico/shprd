@@ -34,23 +34,7 @@ jobs:
   # Alpine too, but the bundled SQLite and the process/PTY code are less
   # exercised there, and a static musl build needs a cross toolchain for aarch64.
   #
-  # Windows is not built: shprd does not compile there, so no Windows asset
-  # ships. Reasoned from the code (not a CI run): `std::os::unix` is used in
-  # about 60 files across 12 crates (shprd, shprd-agents, shprd-core,
-  # shprd-git, shprd-mux-hc, shprd-mux-herdr, shprd-remote, shprd-server,
-  # shprd-views, shprd-watch), and only part of it sits behind #[cfg(unix)]
-  # (some code in shprd-core, shprd-git and shprd-remote does). The blockers
-  # in library code include shprd-mux-herdr (the herdr Unix socket in
-  # socket.rs, events.rs, probe.rs, panes.rs, cli.rs and OpenOptionsExt::mode
-  # in shell.rs), shprd-server (roster.rs, graph.rs, service.rs, after_land.rs,
-  # repos.rs, tunnels.rs), shprd-agents (detect.rs, asks.rs, scripted.rs),
-  # shprd-remote (tunnel/*, session.rs, password.rs) and the shprd binary
-  # (host.rs, cmd/*). Test code uses it too, so `cargo test` and
-  # `cargo clippy --all-targets` would also fail (for example
-  # crates/shprd/tests/self_update_script.rs). Beyond the compile errors the
-  # code assumes a POSIX shell (`sh -c` hooks), process groups, Unix file
-  # modes and Unix sockets. Making it build needs those gated or replaced
-  # first, then a Windows smoke test.
+  # Windows is not built: shprd does not compile there; see docs/release.md.
   linux:
     name: linux (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
