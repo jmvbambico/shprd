@@ -1069,6 +1069,16 @@ pub enum TaskVerb {
     /// Move a handed-in (Reported or Passed) task back to Working, for the same
     /// attempt and worktree, so its worker can hand in again. A human's verb.
     Reopen(TaskReopenArgs),
+    /// Print a research task's recorded findings.
+    Findings(TaskFindingsArgs),
+}
+
+/// Arguments for `task findings`.
+#[derive(Debug, Args)]
+pub struct TaskFindingsArgs {
+    /// The research task whose findings to print.
+    #[arg(value_name = "TASK")]
+    pub task: String,
 }
 
 /// Arguments for `task reopen`.
