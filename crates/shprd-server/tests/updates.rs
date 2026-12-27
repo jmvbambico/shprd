@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use shprd_core::event::Actor;
 use shprd_remote::PasswordStore;
 use shprd_server::App;
-use shprd_server::updates::{Install, Installer, Source, Updates};
+use shprd_server::updates::{Install, Installer, Latest, Source, Updates};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
@@ -36,7 +36,7 @@ impl Installer for Idle {
     fn install(&self) -> Install {
         Install::Other
     }
-    fn upgrade(&self) -> Result<(), String> {
+    fn upgrade(&self, _latest: &Latest) -> Result<(), String> {
         Err("not in a route test".to_owned())
     }
     fn restart(&self) {}

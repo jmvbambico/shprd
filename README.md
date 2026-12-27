@@ -43,6 +43,18 @@ shprd is one program, `shprd`, plus a small set of files for the app you run it
 in. The current release supports the **Herdr desktop app**; the other hosts are listed
 below with where they stand.
 
+### Platform support
+
+| Platform | Release build | Homebrew | Install script | Download | Auto-update | Hosts that work there |
+|---|---|---|---|---|---|---|
+| macOS, Apple silicon | yes (`aarch64-apple-darwin`) | yes | yes | yes (tarball + `SHA256SUMS`) | yes (Homebrew and script installs; a hand-unpacked download does not; off by default) | Herdr desktop (supported); herdr TUI (built, not released) |
+| macOS, Intel | yes (`x86_64-apple-darwin`) | yes | yes | yes | yes (same) | Herdr desktop (supported); herdr TUI (built, not released) |
+| Linux, x86_64 | yes (`x86_64-unknown-linux-gnu`, glibc 2.35+) | no (formula is macOS only) | yes | yes | yes for script installs (a hand-unpacked download does not); Homebrew on Linux is not supported | herdr TUI (built, not released); Herdr desktop on Linux: not confirmed |
+| Linux, aarch64 | yes (`aarch64-unknown-linux-gnu`, glibc 2.35+) | no (formula is macOS only) | yes | yes | yes for script installs (a hand-unpacked download does not); Homebrew on Linux is not supported | herdr TUI (built, not released); Herdr desktop on Linux: not confirmed |
+| Windows | **not supported yet** | no | no | no | no | none |
+
+Windows: shprd does not build there yet (C dependencies and Unix-only code; see [docs/release.md](docs/release.md#windows) for the blockers). Rex and tuios are planned hosts with no release on any platform. A `cargo install` or source build works wherever the code builds but never updates itself.
+
 | Host | Status | Jump to |
 |---|---|---|
 | Herdr desktop | **supported** | [Herdr desktop](#herdr-desktop) |
@@ -52,7 +64,7 @@ below with where they stand.
 
 ### Before you start (every host)
 
-- **macOS** (Apple silicon or Intel). Linux builds come with the herdr TUI release.
+- **A supported platform** from the [table above](#platform-support): macOS (Apple silicon or Intel) for the Herdr desktop app; Linux (x86_64, aarch64) installs the program with the install script.
 - **git**, and the **GitHub CLI** (`gh`) signed in with `gh auth login`: shprd
   opens and merges pull requests through it.
 - **At least two agent CLIs from different vendors**, installed and signed in,
@@ -63,8 +75,10 @@ below with where they stand.
 
 ### 1. Get `shprd`
 
-With Homebrew (the first way). The formula lives in this repo, so tap it by
-URL:
+There are three ways to install. Homebrew and the install script update
+themselves (see [Updating](#updating)); a manual download does not.
+
+**1. Homebrew.** The formula lives in this repo, so tap it by URL:
 
 ```
 brew tap jmvbambico/shprd https://github.com/jmvbambico/shprd
@@ -75,8 +89,22 @@ brew install shprd
 Current Homebrew asks before it loads formulae from taps it does not ship, so
 `brew trust` is needed once; without it `brew install` refuses with "untrusted tap".
 
-From source (the second way). You need [rustup](https://rustup.rs) and
-Node 24 (what CI builds the web app with; Vite 7 needs at least 20.19):
+**2. The install script** (macOS and Linux, no root). It picks the build for
+your OS and CPU, checks it against the release's `SHA256SUMS`, and installs
+`shprd` and `shprd-tui` into `~/.local/bin` (set `SHPRD_INSTALL_DIR` to change
+it; add that folder to your `PATH` if it is not there):
+
+```
+curl -fsSL https://github.com/jmvbambico/shprd/releases/latest/download/install.sh | sh
+```
+
+It refuses to replace a `shprd` it did not install (from Homebrew or `cargo
+install`) and tells you how to remove that one first. To read it before you run
+it, open [`scripts/install.sh`](scripts/install.sh); `SHPRD_VERSION=0.1.20`
+installs a given version.
+
+Building from source is for contributors: you need [rustup](https://rustup.rs)
+and Node 24 (what CI builds the web app with; Vite 7 needs at least 20.19):
 
 ```
 git clone https://github.com/jmvbambico/shprd
@@ -85,9 +113,13 @@ cd shprd
 cargo install --path crates/shprd --locked   # rust-toolchain.toml picks the Rust version
 ```
 
-Or from the release page: download the macOS archive for your chip from
-[Releases](https://github.com/jmvbambico/shprd/releases), check it against
-`SHA256SUMS`, and put `shprd` on your `PATH`.
+**3. Download.** Take the tarball for your platform from the
+[releases page](https://github.com/jmvbambico/shprd/releases), check it against
+`SHA256SUMS`, and unpack `shprd` and `shprd-tui` onto your `PATH`. It has no
+install receipt, so it never updates itself: download the next release to
+upgrade.
+
+A source build does not update itself: pull and run the `cargo install` step again.
 
 Then check the machine:
 
@@ -133,8 +165,8 @@ shprd doctor                 # CLIs, sign-ins, git, gh; says what to fix
 
 #### Updating
 
-- **Upgrade the program:** `brew upgrade shprd`. (From source, pull and run
-  the `cargo install` step again.)
+- **Upgrade the program:** Homebrew and script installs update themselves (below); by
+  hand, `brew upgrade shprd`, or run the install script again.
 - **The layout follows by itself.** After an upgrade the Herdr layout and mods
   are brought up to the running version, keeping your edits; you do not need to
   run `shprd install herdr-desktop` again. If it ever looks stale, running it
@@ -142,7 +174,7 @@ shprd doctor                 # CLIs, sign-ins, git, gh; says what to fix
 - **Settings › Updates** shows the installed version, what is new and **Check
   now**. **Auto-update** is **off by default**: while it is off, shprd only tells
   you a release is waiting. Turn it on and shprd upgrades itself (Homebrew
-  installs only) when no task is working. It is set on the desktop, not from
+  and install-script installs) when no task is working. It is set on the desktop, not from
   the web app.
 
 #### Phone and browser (optional)
