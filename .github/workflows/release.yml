@@ -34,26 +34,23 @@ jobs:
   # Alpine too, but the bundled SQLite and the process/PTY code are less
   # exercised there, and a static musl build needs a cross toolchain for aarch64.
   #
-  # Windows is not built: shprd does not compile there. `cargo check --target
-  # x86_64-pc-windows-msvc` fails in shprd-mux-herdr (std::os::unix::net in
-  # socket.rs, events.rs, probe.rs and shell.rs, plus OpenOptionsExt::mode in
-  # shell.rs). A search of every crate for std::os::unix (no libc or nix is
-  # used) without a nearby #[cfg(unix)] finds, per crate (T = test code only,
-  # which breaks `cargo test` but not `cargo build`):
-  #   shprd-mux-herdr: src/socket.rs, events.rs, probe.rs, shell.rs; T: tests
-  #     modules in socket.rs and events.rs
-  #   shprd-server: src/after_land.rs, repos.rs; T: tests/clean.rs, tests/repos.rs
-  #   shprd: src/cmd/updates.rs, cmd/service.rs, cmd/setup.rs; T: test modules in
-  #     cmd/{doctor,handoff,review,service,set,setup,spawn}.rs and host.rs,
-  #     tests/{setup,spawn_repo_worker,web_tunnel}.rs, tests/support/mod.rs
-  #   shprd-remote: src/tunnel/process.rs; T: test modules in tunnel/{child,
-  #     manager,process,providers,state,tailscale}.rs
-  #   shprd-watch: src/records/mod.rs; T: records/locate.rs and mod.rs tests
-  #   shprd-agents: T: src/skills.rs, tests/transcript_readers.rs
-  #   shprd-git: T: src/forge.rs, tests/janitor.rs, tests/push.rs
-  # (a line-proximity search, so a few entries may be misfiled between src and
-  # test.) The code also assumes a POSIX shell, `sh -c` hooks, process groups,
-  # Unix file modes and the herdr Unix socket. No Windows asset ships.
+  # Windows is not built: shprd does not compile there, so no Windows asset
+  # ships. Reasoned from the code (not a CI run): `std::os::unix` is used in
+  # about 60 files across 12 crates (shprd, shprd-agents, shprd-core,
+  # shprd-git, shprd-mux-hc, shprd-mux-herdr, shprd-remote, shprd-server,
+  # shprd-views, shprd-watch), and only part of it sits behind #[cfg(unix)]
+  # (some code in shprd-core, shprd-git and shprd-remote does). The blockers
+  # in library code include shprd-mux-herdr (the herdr Unix socket in
+  # socket.rs, events.rs, probe.rs, panes.rs, cli.rs and OpenOptionsExt::mode
+  # in shell.rs), shprd-server (roster.rs, graph.rs, service.rs, after_land.rs,
+  # repos.rs, tunnels.rs), shprd-agents (detect.rs, asks.rs, scripted.rs),
+  # shprd-remote (tunnel/*, session.rs, password.rs) and the shprd binary
+  # (host.rs, cmd/*). Test code uses it too, so `cargo test` and
+  # `cargo clippy --all-targets` would also fail (for example
+  # crates/shprd/tests/self_update_script.rs). Beyond the compile errors the
+  # code assumes a POSIX shell (`sh -c` hooks), process groups, Unix file
+  # modes and Unix sockets. Making it build needs those gated or replaced
+  # first, then a Windows smoke test.
   linux:
     name: linux (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}

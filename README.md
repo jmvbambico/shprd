@@ -52,7 +52,7 @@ below with where they stand.
 
 ### Before you start (every host)
 
-- **macOS** (Apple silicon or Intel). Linux builds come with the herdr TUI release.
+- **macOS** (Apple silicon or Intel) or **Linux** (x86_64 or aarch64, glibc 2.35 or newer). Windows is not supported.
 - **git**, and the **GitHub CLI** (`gh`) signed in with `gh auth login`: shprd
   opens and merges pull requests through it.
 - **At least two agent CLIs from different vendors**, installed and signed in,
@@ -85,7 +85,7 @@ cd shprd
 cargo install --path crates/shprd --locked   # rust-toolchain.toml picks the Rust version
 ```
 
-Or from the release page: download the macOS archive for your chip from
+Or from the release page: download the macOS or Linux archive for your system from
 [Releases](https://github.com/jmvbambico/shprd/releases), check it against
 `SHA256SUMS`, and put `shprd` on your `PATH`.
 
