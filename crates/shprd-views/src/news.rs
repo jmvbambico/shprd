@@ -1078,10 +1078,14 @@ fn settle_choices(task: &str, reading: &Reading, event: NewsEvent) -> Option<Str
         let original = reading.reason.as_deref().unwrap_or_default();
         let answer = match shprd_core::gate::card_attempt(task, original) {
             Some(attempt) => format!(
-                "Answer the card `{}` on {task} (`POST /api/asks/answer`)",
-                shprd_core::gate::rounds_spent_ask(attempt)
+                "Answer the card `{ask}` on {task} (`shprd agent answer --task {task} --ask {ask} \"{choice}\"`)",
+                ask = shprd_core::gate::rounds_spent_ask(attempt),
+                choice = shprd_core::gate::RETRY_CHOICE
             ),
-            None => format!("Answer the review card on {task} (`POST /api/asks/answer`)"),
+            None => format!(
+                "Answer the review card on {task} (`shprd agent answer --task {task} --ask <card id> \"{}\"`)",
+                shprd_core::gate::RETRY_CHOICE
+            ),
         };
         return Some(format!(
             "Choices: {answer} with `{}` to send it back for one more round; or propose dropping it with `shprd agent propose drop {task} --reason \"<why>\"`.",

@@ -6126,11 +6126,11 @@ pub fn clash_message(task: &str, attempt: u32, brief: &shprd_git::land::ClashBri
     format!(
         "shprd: task {task} clashed with the base when it was about to land. Files in conflict: \
          {files}. Commits that landed in between: {landed}. Merge `{base}` into your branch (do \
-         not rebase), resolve ONLY the conflicts keeping both sides' work, change nothing else, \
-         run the checks again, commit, and hand in again with `shprd agent report --task {task} \
-         --attempt {attempt} --status completed --summary <one line> --check \
-         <gate>|<command>|<exit code>` (plus `--commit <sha>`). The earlier review stands for the rest; only your resolution is \
-         reviewed again.",
+         not rebase), resolve the conflicts keeping both sides' work, change nothing else, run the checks \
+         again, commit, and hand in again with `shprd agent report --task {task} --attempt \
+         {attempt} --status completed --summary <one line>` as your brief says. Rebasing would \
+         rewrite commits the review already read, so merge instead. The earlier review stands \
+         for the rest; only your resolution is reviewed again.",
         base = brief.base_ref
     )
 }
@@ -7082,5 +7082,23 @@ mod check_finding_tests {
         assert_eq!(check_timeout_limit(60), Duration::from_secs(3600));
         assert!(check_timeout_limit(0) > Duration::from_secs(10 * 365 * 24 * 3600));
         assert_eq!(shprd_core::settings::DEFAULT_CHECK_TIMEOUT_MINS, 60);
+    }
+
+    /// The clash message keeps "do not rebase" and its reason, points the
+    /// worker back to its brief for the hand-in, and does not hard-code a
+    /// `--check` hand-in or shout.
+    #[test]
+    fn the_clash_message_defers_to_the_brief() {
+        let brief = shprd_git::land::ClashBrief {
+            base_ref: "main".to_string(),
+            files: vec!["a.rs".to_string()],
+            landed: vec!["abc1234 other work".to_string()],
+        };
+        let message = clash_message("T1", 2, &brief);
+        assert!(message.contains("do not rebase"), "{message}");
+        assert!(message.contains("Rebasing would rewrite"), "{message}");
+        assert!(message.contains("as your brief says"), "{message}");
+        assert!(!message.contains("--check"), "{message}");
+        assert!(!message.contains("ONLY"), "{message}");
     }
 }
