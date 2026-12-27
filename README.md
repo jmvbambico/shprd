@@ -47,10 +47,10 @@ below with where they stand.
 
 | Platform | Release build | Homebrew | Install script | Download | Auto-update | Hosts that work there |
 |---|---|---|---|---|---|---|
-| macOS, Apple silicon | yes (`aarch64-apple-darwin`) | yes | yes | yes (tarball + `SHA256SUMS`) | yes (Homebrew and script installs; off by default) | Herdr desktop (supported); herdr TUI (built, not released) |
+| macOS, Apple silicon | yes (`aarch64-apple-darwin`) | yes | yes | yes (tarball + `SHA256SUMS`) | yes (Homebrew and script installs; a hand-unpacked download does not; off by default) | Herdr desktop (supported); herdr TUI (built, not released) |
 | macOS, Intel | yes (`x86_64-apple-darwin`) | yes | yes | yes | yes (same) | Herdr desktop (supported); herdr TUI (built, not released) |
-| Linux, x86_64 | yes (`x86_64-unknown-linux-gnu`, glibc 2.35+) | no (formula is macOS only) | yes | yes | yes for script installs and downloads; Homebrew on Linux is not supported | herdr TUI (built, not released); Herdr desktop on Linux: not confirmed |
-| Linux, aarch64 | yes (`aarch64-unknown-linux-gnu`, glibc 2.35+) | no (formula is macOS only) | yes | yes | yes for script installs and downloads; Homebrew on Linux is not supported | herdr TUI (built, not released); Herdr desktop on Linux: not confirmed |
+| Linux, x86_64 | yes (`x86_64-unknown-linux-gnu`, glibc 2.35+) | no (formula is macOS only) | yes | yes | yes for script installs (a hand-unpacked download does not); Homebrew on Linux is not supported | herdr TUI (built, not released); Herdr desktop on Linux: not confirmed |
+| Linux, aarch64 | yes (`aarch64-unknown-linux-gnu`, glibc 2.35+) | no (formula is macOS only) | yes | yes | yes for script installs (a hand-unpacked download does not); Homebrew on Linux is not supported | herdr TUI (built, not released); Herdr desktop on Linux: not confirmed |
 | Windows | **not supported yet** | no | no | no | no | none |
 
 Windows: shprd does not build there yet (C dependencies and Unix-only code; see [docs/release.md](docs/release.md#windows) for the blockers). Rex and tuios are planned hosts with no release on any platform. A `cargo install` or source build works wherever the code builds but never updates itself.
@@ -75,8 +75,8 @@ Windows: shprd does not build there yet (C dependencies and Unix-only code; see 
 
 ### 1. Get `shprd`
 
-There are two ways to install, and each one updates itself (see
-[Updating](#updating)).
+There are three ways to install. Homebrew and the install script update
+themselves (see [Updating](#updating)); a manual download does not.
 
 **1. Homebrew.** The formula lives in this repo, so tap it by URL:
 
@@ -112,6 +112,12 @@ cd shprd
 (cd web && npm ci && npm run build)          # the web app the binary embeds
 cargo install --path crates/shprd --locked   # rust-toolchain.toml picks the Rust version
 ```
+
+**3. Download.** Take the tarball for your platform from the
+[releases page](https://github.com/jmvbambico/shprd/releases), check it against
+`SHA256SUMS`, and unpack `shprd` and `shprd-tui` onto your `PATH`. It has no
+install receipt, so it never updates itself: download the next release to
+upgrade.
 
 A source build does not update itself: pull and run the `cargo install` step again.
 
