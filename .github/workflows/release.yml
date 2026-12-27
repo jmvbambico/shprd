@@ -37,11 +37,23 @@ jobs:
   # Windows is not built: shprd does not compile there. `cargo check --target
   # x86_64-pc-windows-msvc` fails in shprd-mux-herdr (std::os::unix::net in
   # socket.rs, events.rs, probe.rs and shell.rs, plus OpenOptionsExt::mode in
-  # shell.rs). More unconditional Unix-only std use sits in shprd-server
-  # (after_land.rs, repos.rs) and shprd (cmd/updates.rs, cmd/service.rs); those
-  # crates could not be checked locally behind the C build of ring and SQLite.
-  # The code also assumes a POSIX shell, `sh -c` hooks, process groups, Unix file
-  # modes and the herdr Unix socket. No Windows asset ships.
+  # shell.rs). A search of every crate for std::os::unix (no libc or nix is
+  # used) without a nearby #[cfg(unix)] finds, per crate (T = test code only,
+  # which breaks `cargo test` but not `cargo build`):
+  #   shprd-mux-herdr: src/socket.rs, events.rs, probe.rs, shell.rs; T: tests
+  #     modules in socket.rs and events.rs
+  #   shprd-server: src/after_land.rs, repos.rs; T: tests/clean.rs, tests/repos.rs
+  #   shprd: src/cmd/updates.rs, cmd/service.rs, cmd/setup.rs; T: test modules in
+  #     cmd/{doctor,handoff,review,service,set,setup,spawn}.rs and host.rs,
+  #     tests/{setup,spawn_repo_worker,web_tunnel}.rs, tests/support/mod.rs
+  #   shprd-remote: src/tunnel/process.rs; T: test modules in tunnel/{child,
+  #     manager,process,providers,state,tailscale}.rs
+  #   shprd-watch: src/records/mod.rs; T: records/locate.rs and mod.rs tests
+  #   shprd-agents: T: src/skills.rs, tests/transcript_readers.rs
+  #   shprd-git: T: src/forge.rs, tests/janitor.rs, tests/push.rs
+  # (a line-proximity search, so a few entries may be misfiled between src and
+  # test.) The code also assumes a POSIX shell, `sh -c` hooks, process groups,
+  # Unix file modes and the herdr Unix socket. No Windows asset ships.
   linux:
     name: linux (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
