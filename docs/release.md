@@ -9,7 +9,7 @@ A version tag is the release. Pushing it runs `.github/workflows/release.yml`.
 
 ## What the workflow produces
 
-It builds `web/dist`, then `cargo build --release -p shprd -p shprd-tui` for `aarch64-apple-darwin` and `x86_64-apple-darwin` with `SHPRD_VERSION` set to the tag without the `v`. Each target is packed as `shprd-<version>-<target>.tar.gz` holding `shprd`, `shprd-tui`, `LICENSE` and `THIRD_PARTY_NOTICES.md`. A `SHA256SUMS` file covers the tarballs.
+It builds `web/dist`, then `cargo build --release -p shprd -p shprd-tui` for `aarch64-apple-darwin` and `x86_64-apple-darwin`, and on native runners for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (glibc 2.35, built on Ubuntu 22.04), with `SHPRD_VERSION` set to the tag without the `v`. Each target is packed as `shprd-<version>-<target>.tar.gz` holding `shprd`, `shprd-tui`, `LICENSE` and `THIRD_PARTY_NOTICES.md`. A `SHA256SUMS` file covers all four tarballs. Windows is not built: shprd does not compile there yet (see [Windows](#windows)).
 
 A step checks that `shprd --version` prints `shprd <version>` and that the web app is inside the binary; a mismatch fails the run before anything is uploaded. The tarballs and `SHA256SUMS` are attached to the release for the tag, created as a pre-release when the tag has a `-` suffix. Re-running replaces the assets. The workflow uses only `GITHUB_TOKEN` and never pushes to a branch.
 
@@ -21,7 +21,7 @@ The release is created with GitHub's generated notes (`--generate-notes`), which
 
 Do not announce a release on the workflow's green tick alone.
 
-1. Download the tarball for your Mac from the release page (and `SHA256SUMS`), then run `shasum -a 256 -c SHA256SUMS`.
+1. Download the tarball for your machine from the release page (and `SHA256SUMS`), then run `shasum -a 256 -c SHA256SUMS`.
 2. Run the scripted check on the downloaded tarball: `scripts/clean-machine-check.sh ~/Downloads/shprd-<version>-<target>.tar.gz`. It unpacks into a temp folder, runs with a private `HOME`, XDG folders and `HERDR_APP_HOME` (it refuses to start if any equals the real one) with every `HERDR_*` and `HC_*` variable stripped, and prints one line per step: `shprd --version`, `shprd doctor`, `shprd install herdr-desktop` into the private app home (files present, keys merged), then `shprd serve` on a temp repo answering `/api/health` with the same version and serving the web app at `/`. It stops what it started and removes its temp folders. Exit 0 means every step passed.
 3. Then the maintainer's own check: on a fresh macOS user account with Herdr installed, unpack the same tarball, run `shprd install herdr-desktop` and open the shprd layout in Herdr. The script cannot stand in for this: it never runs a real Herdr window.
 4. After the formula pull request is merged, check the Homebrew way on a Mac: `brew tap jmvbambico/shprd https://github.com/jmvbambico/shprd`, `brew trust jmvbambico/shprd`, then `brew install shprd` (or `brew fetch shprd` to only verify the archives) and `shprd --version` shows the new version.
@@ -43,3 +43,40 @@ After the binaries are attached, the `formula` job renders `Formula/shprd.rb` fr
 One-time setting only the maintainer can change: **Settings › Actions › General › Workflow permissions › Allow GitHub Actions to create and approve pull requests**. Until it is ticked, the job pushes the branch, prints the rendered formula and ends with a notice telling you to tick it (then open the pull request from the branch by hand); it never fails the release.
 
 `brew upgrade shprd` and Settings › Updates keep working for this tap: shprd decides it was installed with Homebrew from the binary living in a `Cellar`, not from a tap name.
+
+## Windows
+
+No Windows asset ships: shprd does not build there. Result of
+`cargo check --workspace --all-targets --target x86_64-pc-windows-gnu --keep-going`
+(pinned toolchain, run on macOS, 2026-12-27):
+
+**Stopped by C dependencies.** `ring v0.17.14` and `libsqlite3-sys v0.35.0`
+failed in their build scripts (`cc-rs: failed to find tool
+"x86_64-w64-mingw32-gcc"`; no MinGW compiler on the checking machine). Crates
+that depend on them (shprd-server, shprd-remote, shprd and others) were
+therefore not type-checked, so their Unix-only code is not in the list below
+and the list is a lower bound. A real check needs a MinGW toolchain, or a
+Windows runner with the msvc target.
+
+**Rust errors the compiler did report**, by crate and target (all
+`std::os::unix` / Unix-only std API; errors are E0433 "cannot find `unix` in
+`os`" or E0599 for `Permissions::from_mode` and `OpenOptions::mode`):
+
+- `shprd-mux-herdr`, lib (5 errors): `src/socket.rs` (line 13 `mode`),
+  `src/probe.rs:11`, `src/shell.rs` (lines 86, 100), `src/events.rs:22`.
+- `shprd-mux-herdr`, lib test (16 errors): the above plus test modules in
+  `src/socket.rs` (lines 252, 333, 340, 375, 378) and `src/events.rs` (lines
+  547, 553, 555, 660, 672, 674).
+- `shprd-git`, lib test (1 error): `src/forge.rs:1858` (`from_mode`).
+- `shprd-git`, test `janitor` (2 errors): `tests/janitor.rs:934, 942`.
+- `shprd-git`, test `push` (2 errors): `tests/push.rs:6, 29`.
+- `shprd-core` compiled, with one warning near `src/spawn.rs:209`.
+
+Full log: not kept in the repo; rerun the command above.
+
+**Runtime POSIX assumptions** (from reading the code, not the compiler): hooks
+and gates run through `sh -c`; agents are started in process groups; the herdr
+multiplexer is reached over a Unix socket; files are written with Unix modes
+(`0600`/`0700`) for secrets and scripts; `std::os::unix` is used in about 60
+files across 12 crates, so more blockers are expected once the C dependencies
+get past their build scripts.
