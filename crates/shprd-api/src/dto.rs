@@ -786,7 +786,7 @@ pub struct ReviewDto {
     /// True when the reviewer shares the author's vendor.
     pub degraded: bool,
     /// True when the reviewer's model cannot read images, so no reviewer saw
-    /// the screenshots the worker named and the person checks them at Accept.
+    /// the screenshots the worker named; the person can open them on the board.
     #[serde(default)]
     pub screenshots_unseen: bool,
 }

@@ -607,7 +607,6 @@ fn the_coordinator_turns_described_work_into_tasks() {
         "**Development work**",
         "\"just fix this typo\"",
         "add no task",
-        "\"Add a login page\" becomes a task",
         "a drafted reply in chat",
         "one task per item",
         "`--dep <ID>`",
@@ -1250,8 +1249,6 @@ fn the_coordinator_prompt_does_plain_asks_and_splits_queue_from_start() {
     let text = shipped_prompt("assistant").expect("shipped").text;
     for needed in [
         "plainly ask you to make the change yourself",
-        "\"Fix the typo in the readme, you do it\" you do yourself",
-        "\"Add a login page\" becomes a task",
         "A task you add starts by default",
         "\"queue it\"",
         "\"don't start yet\"",
@@ -1601,4 +1598,21 @@ fn the_coordinator_prompt_maps_each_needs_person_code_to_a_button() {
     .expect("an old install");
     let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
     assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+    assert_eq!(
+        digest(ASSISTANT_M14_PRE_PROMPT_AUDIT.as_bytes()),
+        ASSISTANT_M14_PRE_PROMPT_AUDIT_DIGEST
+    );
+    assert!(shipped.old.contains(&ASSISTANT_M14_PRE_PROMPT_AUDIT_DIGEST));
+    std::fs::write(
+        temp.path().join("assistant.md"),
+        ASSISTANT_M14_PRE_PROMPT_AUDIT,
+    )
+    .expect("an old install");
+    let installed = ensure(temp.path(), "assistant").expect("the upgrade runs");
+    assert_eq!(installed.change, Change::Upgraded, "{installed:?}");
+    assert!(
+        std::fs::read_to_string(temp.path().join("assistant.md"))
+            .expect("read")
+            .contains("shprd agent answer --task <ID> --ask <card id>")
+    );
 }

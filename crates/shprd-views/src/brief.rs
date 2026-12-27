@@ -662,7 +662,10 @@ fn task_sections(input: &BriefInput<'_>, asks: &[AskRecord]) -> String {
         "- `.shprd/` and `.dagr/` are shprd's own and git ignores them: never commit them or add \
          them to `.gitignore`\n",
     );
-    out.push_str(&gate_rule(input.gates));
+    let check_set = input
+        .settings
+        .is_some_and(|resolved| !resolved.tasks().check_command.trim().is_empty());
+    out.push_str(&gate_rule(input.gates, check_set));
     out.push_str(
         "- before you hand in, review your own diff as the section below says, and fix what it finds\n",
     );
@@ -816,7 +819,7 @@ fn asking_section(route: AskRoute) -> String {
 /// repository that configures none says so instead of borrowing another
 /// project's commands, and the agent is asked to find the repository's own test
 /// command and name what it ran.
-fn gate_rule(gates: &[String]) -> String {
+fn gate_rule(gates: &[String], check_set: bool) -> String {
     if gates.is_empty() {
         return "- this repository configures no worker gates: run the repository's own test command \
                 if you can find one, and say which command you ran\n"
@@ -828,7 +831,13 @@ fn gate_rule(gates: &[String]) -> String {
         .map(|gate| format!("`{gate}`"))
         .collect();
     if commands.is_empty() {
-        return gate_rule(&[]);
+        return gate_rule(&[], check_set);
+    }
+    if check_set {
+        return format!(
+            "- gates to run before you hand in: {}; shprd runs the Check command itself after you hand in, so pass no `--check`\n",
+            commands.join(", ")
+        );
     }
     format!(
         "- gates to run before you hand in, each passed with `--check`: {}\n",
@@ -1250,6 +1259,23 @@ mod tests {
         assert!(
             !rules.contains("cargo") && !rules.contains("pytest"),
             "a repository with no gates must not be given anyone else's: {rules}"
+        );
+    }
+
+    /// With a Check command set the gate line says shprd runs it after the
+    /// hand-in instead of asking for `--check`; without one it is unchanged.
+    #[test]
+    fn the_gate_line_follows_the_check_command() {
+        let gates = vec!["cargo fmt --all --check".to_string()];
+        let with = gate_rule(&gates, true);
+        assert!(
+            with.contains("shprd runs the Check command itself after you hand in"),
+            "{with}"
+        );
+        assert!(!with.contains("each passed with"), "{with}");
+        assert_eq!(
+            gate_rule(&gates, false),
+            "- gates to run before you hand in, each passed with `--check`: `cargo fmt --all --check`\n"
         );
     }
 

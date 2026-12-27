@@ -89,6 +89,9 @@ pub enum NewsEvent {
     /// It is done: its work merged, had nothing to merge, or a person dropped
     /// it.
     Landed,
+    /// A research task recorded its findings and finished: the coordinator is
+    /// told where to read them.
+    Findings,
     /// Its agent stopped, could not start, or its provider kept failing.
     Failed,
     /// It is Working with nothing happening.
@@ -111,6 +114,7 @@ impl NewsEvent {
             Self::HandedIn => "handed-in",
             Self::ReviewFailed => "review-failed",
             Self::Landed => "landed",
+            Self::Findings => "findings",
             Self::Failed => "failed",
             Self::Stalled => "stalled",
             Self::WorkingAgain => "working-again",
@@ -121,12 +125,13 @@ impl NewsEvent {
 
     /// Every kind of news, the one list [`NewsEvent::reaches_coordinator`] is
     /// tested against.
-    pub const ALL: [NewsEvent; 10] = [
+    pub const ALL: [NewsEvent; 11] = [
         Self::Started,
         Self::NeedsYou,
         Self::HandedIn,
         Self::ReviewFailed,
         Self::Landed,
+        Self::Findings,
         Self::Failed,
         Self::Stalled,
         Self::WorkingAgain,
@@ -143,7 +148,7 @@ impl NewsEvent {
     /// a review round the tick answers itself) stays on the board and in the log.
     pub fn reaches_coordinator(self) -> bool {
         match self {
-            Self::NeedsYou | Self::Failed | Self::Stalled | Self::Question => true,
+            Self::NeedsYou | Self::Failed | Self::Stalled | Self::Question | Self::Findings => true,
             Self::Started
             | Self::HandedIn
             | Self::ReviewFailed
@@ -161,6 +166,7 @@ impl NewsEvent {
             Self::HandedIn => "ready",
             Self::ReviewFailed => "the review found problems",
             Self::Landed => "done",
+            Self::Findings => "research finished",
             Self::Failed => "its agent stopped",
             Self::Stalled => "went quiet",
             Self::WorkingAgain => "its agent is at work again",
@@ -201,6 +207,9 @@ pub struct Reading {
     pub summary: Option<String>,
     /// Why its attempt failed, when the fold says it did.
     pub failed: Option<String>,
+    /// Whether this is a finished research task that recorded findings: its
+    /// done is told to the coordinator with how to read them.
+    pub findings_ready: bool,
     /// How it ended, for a done task: `merged`, `nothing to merge` or
     /// `dropped`.
     pub outcome: Option<String>,
@@ -252,6 +261,7 @@ impl Reading {
             reason: None,
             summary: None,
             failed: None,
+            findings_ready: false,
             outcome: None,
             review_failed: None,
             backup: None,
@@ -946,6 +956,7 @@ fn event_of(prev: &Seen, now: &Reading) -> Option<NewsEvent> {
             })
         }
         DerivedStatus::Ready => Some(NewsEvent::HandedIn),
+        DerivedStatus::Done if now.findings_ready => Some(NewsEvent::Findings),
         DerivedStatus::Done => Some(NewsEvent::Landed),
         // A task back in the queue, or a merge under way, is nobody's news.
         DerivedStatus::ToDo
@@ -986,6 +997,16 @@ fn line(task: &str, reading: &Reading, event: NewsEvent, words: Option<&str>) ->
                 .map(|outcome| format!(": {}", one_line(outcome)))
                 .unwrap_or_default();
             format!("{task} is done{how} ({title})")
+        }
+        NewsEvent::Findings => {
+            let said = reading.summary.as_deref().map(one_line).unwrap_or_default();
+            let said = match said.is_empty() {
+                true => String::new(),
+                false => format!(" · {said}"),
+            };
+            format!(
+                "{task} research finished: {title}{said} · read the full findings with `shprd task findings {task}`"
+            )
         }
         NewsEvent::Failed => format!("{task} failed: {} ({title})", why()),
         NewsEvent::Stalled => format!("{task} {} ({title})", why()),
@@ -1057,10 +1078,14 @@ fn settle_choices(task: &str, reading: &Reading, event: NewsEvent) -> Option<Str
         let original = reading.reason.as_deref().unwrap_or_default();
         let answer = match shprd_core::gate::card_attempt(task, original) {
             Some(attempt) => format!(
-                "Answer the card `{}` on {task} (`POST /api/asks/answer`)",
-                shprd_core::gate::rounds_spent_ask(attempt)
+                "Answer the card `{ask}` on {task} (`shprd agent answer --task {task} --ask {ask} \"{choice}\"`)",
+                ask = shprd_core::gate::rounds_spent_ask(attempt),
+                choice = shprd_core::gate::RETRY_CHOICE
             ),
-            None => format!("Answer the review card on {task} (`POST /api/asks/answer`)"),
+            None => format!(
+                "Answer the review card on {task} (`shprd agent answer --task {task} --ask <card id> \"{}\"`)",
+                shprd_core::gate::RETRY_CHOICE
+            ),
         };
         return Some(format!(
             "Choices: {answer} with `{}` to send it back for one more round; or propose dropping it with `shprd agent propose drop {task} --reason \"<why>\"`.",
@@ -2122,10 +2147,43 @@ mod tests {
     }
 
     #[test]
+    fn a_finished_research_task_is_told_to_the_coordinator() {
+        assert!(NewsEvent::Findings.reaches_coordinator());
+    }
+
+    /// A done research task with findings is one line with the summary and the
+    /// read verb; without findings (or in any other mode) it stays a plain done.
+    #[test]
+    fn a_done_research_task_names_its_summary_and_how_to_read_the_findings() {
+        let mut before = reading("repo", DerivedStatus::Working);
+        before.title = String::from("Why is boot slow");
+        let mut after = before.clone();
+        after.status = DerivedStatus::Done;
+        after.summary = Some(String::from("the cache is cold"));
+        after.findings_ready = true;
+        let mut news = after_first_look(snapshot(vec![("R1", before.clone())]));
+        news.observe(NOW + 1, &snapshot(vec![("R1", after.clone())]));
+        let item = news.waiting().first().expect("a line is queued").clone();
+        assert_eq!(item.event, NewsEvent::Findings);
+        assert!(item.text.contains("R1 research finished: Why is boot slow"));
+        assert!(item.text.contains("the cache is cold"), "{}", item.text);
+        assert!(
+            item.text.contains("`shprd task findings R1`"),
+            "{}",
+            item.text
+        );
+
+        after.findings_ready = false;
+        let mut news = after_first_look(snapshot(vec![("R1", before)]));
+        news.observe(NOW + 1, &snapshot(vec![("R1", after)]));
+        assert_eq!(news.waiting()[0].event, NewsEvent::Landed);
+    }
+
+    #[test]
     fn every_kind_is_in_the_list() {
-        assert_eq!(NewsEvent::ALL.len(), 10);
+        assert_eq!(NewsEvent::ALL.len(), 11);
         let names: std::collections::BTreeSet<_> =
             NewsEvent::ALL.iter().map(|kind| kind.name()).collect();
-        assert_eq!(names.len(), 10);
+        assert_eq!(names.len(), 11);
     }
 }

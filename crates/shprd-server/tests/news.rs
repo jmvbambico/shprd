@@ -875,3 +875,93 @@ fn routine_news_is_not_typed_into_the_chat() {
     assert!(host.told().is_empty(), "told: {:?}", host.told());
     assert!(report.news.is_empty());
 }
+
+/// Hands in `task` the way a worker does: a completed report, with findings
+/// first when it has them.
+fn hand_in(fixture: &Fixture, task: &str, findings: Option<&str>) {
+    if let Some(text) = findings {
+        fixture.append(EventKind::FindingsRecorded {
+            task: task.to_string(),
+            attempt: 1,
+            text: text.to_string(),
+        });
+    }
+    fixture.append(EventKind::Reported {
+        task: task.to_string(),
+        attempt: 1,
+        status: shprd_core::event::ReportStatus::Completed,
+        summary: String::from("the cache is the slow part"),
+        tests: Vec::new(),
+        checks: Vec::new(),
+        changed_paths: Vec::new(),
+        commit: None,
+        skills_used: Vec::new(),
+        proofs: Vec::new(),
+    });
+}
+
+/// One finished-task scenario: the task starts, the pass notes it, `finish`
+/// runs, and the text the coordinator was told is returned.
+fn told_after_done(mode: Option<shprd_core::event::TaskMode>, finish: fn(&Fixture)) -> String {
+    let fixture = Fixture::new();
+    fixture.plan(&["A"]);
+    fixture.coordinator("pane-1");
+    if let Some(mode) = mode {
+        fixture.append(EventKind::TaskModeSet {
+            task: String::from("A"),
+            mode,
+        });
+    }
+    let host = FakeHost::new();
+    let clock = HandClock::at(NOW);
+    let worker = fixture.worker(&["A"], Some(desk(host.clone(), clock.clone(), 0)));
+    fixture.spawn("A");
+    fixture.pass(&worker);
+    finish(&fixture);
+    clock.set(NOW + 1_000);
+    worker.tick().expect("the pass ran");
+    // A later pass must not tell it again.
+    clock.set(NOW + 2_000);
+    worker.tick().expect("the pass ran");
+    host.told()
+        .iter()
+        .map(|(_, text)| text.clone())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A finished research task tells the coordinator its summary and how to read
+/// the findings, once.
+#[test]
+fn a_finished_research_task_tells_the_coordinator_where_to_read_the_findings() {
+    let told = told_after_done(Some(shprd_core::event::TaskMode::Research), |fixture| {
+        hand_in(fixture, "A", Some("the cache is cold on boot"));
+    });
+    assert_eq!(told.lines().count(), 1, "one line, once: {told:?}");
+    assert!(told.contains("event=\"findings\""), "{told}");
+    assert!(told.contains("A research finished: task A"), "{told}");
+    assert!(told.contains("the cache is the slow part"), "{told}");
+    assert!(told.contains("shprd task findings A"), "{told}");
+}
+
+/// A code task's done line stays on the board: the coordinator hears nothing.
+#[test]
+fn a_finished_code_task_tells_the_coordinator_nothing() {
+    let told = told_after_done(None, |fixture| {
+        hand_in(fixture, "A", None);
+        fixture.append(EventKind::Integrated {
+            task: String::from("A"),
+            commits: vec![String::from("abc")],
+        });
+    });
+    assert!(told.is_empty(), "told: {told:?}");
+}
+
+/// A chat task records no findings and sends no such line.
+#[test]
+fn a_finished_chat_task_tells_the_coordinator_nothing() {
+    let told = told_after_done(Some(shprd_core::event::TaskMode::Chat), |fixture| {
+        hand_in(fixture, "A", None);
+    });
+    assert!(told.is_empty(), "told: {told:?}");
+}

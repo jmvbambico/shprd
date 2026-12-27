@@ -3043,6 +3043,13 @@ fn a_research_task_hands_in_findings_with_no_checks_and_is_finished_not_landed()
     assert!(log.contains("\"findings_recorded\""), "{log}");
     assert!(log.contains("never cleared on restart"));
     assert!(!log.contains("\"review_requested\"") && !log.contains("\"task_landed\""));
+    // The coordinator's news names this verb to read the findings.
+    let printed = ok(root, &["task", "findings", "R1"]);
+    assert_eq!(printed.trim(), "The cache is never cleared on restart.");
+    // A code task has no findings to print.
+    add_task(root, "C1", "crates/shprd");
+    let none = run(root, &["task", "findings", "C1"]);
+    assert!(!none.status.success(), "a code task has no findings");
 }
 
 #[test]

@@ -1894,7 +1894,7 @@ pub fn render_review_brief(input: &ReviewBrief<'_>) -> String {
     out.push_str("Write `findings.json` in this folder once: a JSON array of `{severity, title, location, detail, pre_existing, proof}` (the last two optional), where severity is one of `critical`, `major`, `minor` or `trivial`. Write nothing else, and nothing outside this folder.\n");
     out.push_str("If you have no tool that writes a file, end your last message with that same JSON array in one fenced `json` block and nothing after it: the engine reads it from there and writes `findings.json` itself.\n");
     if input.images_withheld {
-        out.push_str("\nYour model cannot read images, so the screenshots the worker named are not in this folder: you cannot see them. `contract.md` lists them. Their being present is enough: raise no finding for screenshots you could not open, the person checks them at Accept. A proof that is missing altogether is still a finding.\n");
+        out.push_str("\nYour model cannot read images, so the screenshots the worker named are not in this folder: you cannot see them. `contract.md` lists them. Their being present is enough: raise no finding for screenshots you could not open, the person can open them on the board. A proof that is missing altogether is still a finding.\n");
     }
     out
 }
