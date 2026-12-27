@@ -52,7 +52,7 @@ below with where they stand.
 
 ### Before you start (every host)
 
-- **macOS** (Apple silicon or Intel). Linux builds come with the herdr TUI release.
+- **macOS** (Apple silicon or Intel) for the Herdr desktop app. The program alone also installs on Linux (x86_64, aarch64) with the install script.
 - **git**, and the **GitHub CLI** (`gh`) signed in with `gh auth login`: shprd
   opens and merges pull requests through it.
 - **At least two agent CLIs from different vendors**, installed and signed in,
@@ -63,8 +63,10 @@ below with where they stand.
 
 ### 1. Get `shprd`
 
-With Homebrew (the first way). The formula lives in this repo, so tap it by
-URL:
+There are two ways to install, and each one updates itself (see
+[Updating](#updating)).
+
+**1. Homebrew.** The formula lives in this repo, so tap it by URL:
 
 ```
 brew tap jmvbambico/shprd https://github.com/jmvbambico/shprd
@@ -75,8 +77,22 @@ brew install shprd
 Current Homebrew asks before it loads formulae from taps it does not ship, so
 `brew trust` is needed once; without it `brew install` refuses with "untrusted tap".
 
-From source (the second way). You need [rustup](https://rustup.rs) and
-Node 24 (what CI builds the web app with; Vite 7 needs at least 20.19):
+**2. The install script** (macOS and Linux, no root). It picks the build for
+your OS and CPU, checks it against the release's `SHA256SUMS`, and installs
+`shprd` and `shprd-tui` into `~/.local/bin` (set `SHPRD_INSTALL_DIR` to change
+it; add that folder to your `PATH` if it is not there):
+
+```
+curl -fsSL https://github.com/jmvbambico/shprd/releases/latest/download/install.sh | sh
+```
+
+It refuses to replace a `shprd` it did not install (from Homebrew or `cargo
+install`) and tells you how to remove that one first. To read it before you run
+it, open [`scripts/install.sh`](scripts/install.sh); `SHPRD_VERSION=0.1.20`
+installs a given version.
+
+Building from source is for contributors: you need [rustup](https://rustup.rs)
+and Node 24 (what CI builds the web app with; Vite 7 needs at least 20.19):
 
 ```
 git clone https://github.com/jmvbambico/shprd
@@ -85,9 +101,7 @@ cd shprd
 cargo install --path crates/shprd --locked   # rust-toolchain.toml picks the Rust version
 ```
 
-Or from the release page: download the macOS archive for your chip from
-[Releases](https://github.com/jmvbambico/shprd/releases), check it against
-`SHA256SUMS`, and put `shprd` on your `PATH`.
+A source build does not update itself: pull and run the `cargo install` step again.
 
 Then check the machine:
 
@@ -133,8 +147,8 @@ shprd doctor                 # CLIs, sign-ins, git, gh; says what to fix
 
 #### Updating
 
-- **Upgrade the program:** `brew upgrade shprd`. (From source, pull and run
-  the `cargo install` step again.)
+- **Upgrade the program:** both install ways update themselves (below); by
+  hand, `brew upgrade shprd`, or run the install script again.
 - **The layout follows by itself.** After an upgrade the Herdr layout and mods
   are brought up to the running version, keeping your edits; you do not need to
   run `shprd install herdr-desktop` again. If it ever looks stale, running it
@@ -142,7 +156,7 @@ shprd doctor                 # CLIs, sign-ins, git, gh; says what to fix
 - **Settings › Updates** shows the installed version, what is new and **Check
   now**. **Auto-update** is **off by default**: while it is off, shprd only tells
   you a release is waiting. Turn it on and shprd upgrades itself (Homebrew
-  installs only) when no task is working. It is set on the desktop, not from
+  and install-script installs) when no task is working. It is set on the desktop, not from
   the web app.
 
 #### Phone and browser (optional)

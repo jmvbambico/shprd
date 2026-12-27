@@ -15,6 +15,8 @@ A step checks that `shprd --version` prints `shprd <version>` and that the web a
 
 Verify a download with `shasum -a 256 -c SHA256SUMS`.
 
+`scripts/install.sh` is attached to the release too, so `https://github.com/jmvbambico/shprd/releases/latest/download/install.sh` is always the latest one (see [The install script](#the-install-script)). Before the upload, a step runs it on the just-built tarballs.
+
 The release is created with GitHub's generated notes (`--generate-notes`), which list merged pull request titles. They are a starting point: the workflow does not depend on any repository's pull request titles being good, and the maintainer replaces them with written release notes (edit the release on GitHub) before announcing it. No workflow change is needed.
 
 ## Before announcing a release
@@ -53,6 +55,12 @@ A binary unpacked from a release tarball upgrades itself (Settings › Updates, 
 ```
 
 `target` is the tarball's target triple. A binary under `~/.cargo/bin` or a system package path (`/usr`, `/bin`, `/nix`, `/snap`, except `/usr/local`) is never replaced, receipt or not, and a binary with no receipt only gets the "upgrade it the way you installed it" notice. Windows has no self-upgrade yet.
+
+### The install script
+
+`scripts/install.sh` is the one-line install for macOS and Linux (the README's install section has the command). It needs no root. It detects the OS and CPU, downloads `shprd-<version>-<target>.tar.gz` and `SHA256SUMS` (the latest release unless `SHPRD_VERSION` is set), refuses a tarball that does not match, installs `shprd` and `shprd-tui` into `~/.local/bin` (`SHPRD_INSTALL_DIR` overrides it) and writes the receipt above. It never replaces a `shprd` that has no receipt beside it, nor installs next to a `shprd` elsewhere on `PATH` (Homebrew, cargo); it names the `brew uninstall shprd` / `cargo uninstall shprd` to run first.
+
+`scripts/test-install.sh` tests it against a fixture release (fake binaries, real tarball layout and checksums) and runs in CI on Linux and macOS (the `installer` jobs); with a releases folder as its argument it installs real assets instead, which is how the release workflow checks the tarballs it just built.
 
 ## Windows
 

@@ -187,6 +187,15 @@ jobs:
         run: |
           shasum -a 256 ./*.tar.gz | sed 's# \./# #' > SHA256SUMS && cat SHA256SUMS
 
+      - name: The install script installs these tarballs
+        run: |
+          # Lay dist out like GitHub's release URLs and install from it.
+          rel="$RUNNER_TEMP/releases"
+          mkdir -p "$rel/latest/download" "$rel/download/$TAG"
+          cp dist/*.tar.gz dist/SHA256SUMS "$rel/download/$TAG/"
+          cp dist/SHA256SUMS "$rel/latest/download/"
+          scripts/test-install.sh "$rel"
+
       - name: Attach to the release
         run: |
           flags=()
@@ -194,7 +203,7 @@ jobs:
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes "${flags[@]}"
           fi
-          gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS --clobber
+          gh release upload "$TAG" dist/*.tar.gz dist/SHA256SUMS scripts/install.sh --clobber
 
   # After the binaries are uploaded, render Formula/shprd.rb for the tag and open a
   # pull request to main (branch formula/<version>), using GITHUB_TOKEN only.
