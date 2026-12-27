@@ -127,6 +127,26 @@ jobs:
             exit 1
           fi
 
+  # The install script (scripts/install.sh) against a fixture release, on Linux
+  # and macOS: detection, checksum, receipt, refusal to replace a Homebrew or
+  # cargo shprd. The release workflow also runs it on the just-built tarballs.
+  installer:
+    name: installer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Test the install script
+        run: |
+          sh -n scripts/install.sh
+          scripts/test-install.sh
+
   web:
     runs-on: ubuntu-latest
     steps:
