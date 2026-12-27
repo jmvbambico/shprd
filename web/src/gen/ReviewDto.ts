@@ -14,6 +14,6 @@ reviewer: string,
 degraded: boolean, 
 /**
  * True when the reviewer's model cannot read images, so no reviewer saw
- * the screenshots the worker named and the person checks them at Accept.
+ * the screenshots the worker named; the person can open them on the board.
  */
 screenshots_unseen: boolean, };
