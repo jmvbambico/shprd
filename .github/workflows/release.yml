@@ -1,7 +1,7 @@
 name: Release
 
-# A version tag builds the macOS binaries (with the web app inside) and attaches
-# them to the GitHub release for that tag. See docs/release.md.
+# A version tag builds the macOS and Linux binaries (with the web app inside) and
+# attaches them to the GitHub release for that tag. See docs/release.md.
 on:
   push:
     tags: ["v*"]
@@ -25,7 +25,91 @@ env:
   GH_TOKEN: ${{ github.token }}
 
 jobs:
+  # Linux tarballs, built natively on each architecture (glibc, no cross
+  # toolchain) and handed to the `release` job, which lists them in SHA256SUMS
+  # and uploads them with the macOS ones. Built on Ubuntu 22.04 (glibc 2.35) on
+  # purpose: a binary needs at least the glibc it was linked against, so the
+  # oldest runner image gives the widest reach (Debian 12, Ubuntu 22.04+, Fedora,
+  # RHEL 9+). musl would run on Alpine too, but the bundled SQLite and the
+  # process/PTY code are less exercised there, and a static musl build needs a
+  # cross toolchain for aarch64.
+  linux:
+    name: linux (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+    steps:
+      - name: Check the tag
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$TAG' is not a version tag like v1.2.3 or v1.2.3-rc.1"
+            exit 1
+          fi
+          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: 1.99.1
+          targets: ${{ matrix.target }}
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Install Node LTS
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build the web app
+        working-directory: web
+        run: npm ci && npm run build
+
+      - name: Build and pack
+        env:
+          SHPRD_VERSION: ${{ env.VERSION }}
+        run: |
+          cargo build --release --target "${{ matrix.target }}" -p shprd -p shprd-tui
+          .github/scripts/pack-release.sh "$VERSION" "${{ matrix.target }}" dist
+
+      - name: The binary prints the tag's version
+        run: |
+          target="${{ matrix.target }}"
+          dir="$(mktemp -d)"
+          tar -C "$dir" -xzf "dist/shprd-${VERSION}-${target}.tar.gz"
+          bin="$dir/shprd-${VERSION}-${target}/shprd"
+          out="$("$bin" --version)"
+          echo "$target: $out"
+          [ "$out" = "shprd $VERSION" ] || { echo "::error::$target prints '$out', want 'shprd $VERSION'"; exit 1; }
+          # The web app is inside the binary.
+          bundle="$(ls web/dist/assets/index-*.js | head -n1 | xargs basename)"
+          grep -q "$bundle" "$bin"
+          # shprd-tui is in the tarball.
+          test -x "$dir/shprd-${VERSION}-${target}/shprd-tui"
+
+      - name: Hand the tarball to the release job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tarball-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
   release:
+    needs: linux
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -88,6 +172,13 @@ jobs:
             bundle="$(ls web/dist/assets/index-*.js | head -n1 | xargs basename)"
             grep -q "$bundle" "$bin"
           done
+
+      - name: Collect the Linux tarballs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: tarball-*
+          path: dist
+          merge-multiple: true
 
       - name: Write SHA256SUMS
         working-directory: dist
