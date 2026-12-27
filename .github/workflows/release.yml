@@ -29,10 +29,19 @@ jobs:
   # toolchain) and handed to the `release` job, which lists them in SHA256SUMS
   # and uploads them with the macOS ones. Built on Ubuntu 22.04 (glibc 2.35) on
   # purpose: a binary needs at least the glibc it was linked against, so the
-  # oldest runner image gives the widest reach (Debian 12, Ubuntu 22.04+, Fedora,
-  # RHEL 9+). musl would run on Alpine too, but the bundled SQLite and the
-  # process/PTY code are less exercised there, and a static musl build needs a
-  # cross toolchain for aarch64.
+  # oldest runner image gives the widest reach (Debian 12, Ubuntu 22.04+,
+  # Fedora 36+, RHEL 10+; not RHEL 9, whose glibc is 2.34). musl would run on
+  # Alpine too, but the bundled SQLite and the process/PTY code are less
+  # exercised there, and a static musl build needs a cross toolchain for aarch64.
+  #
+  # Windows is not built: shprd does not compile there. `cargo check --target
+  # x86_64-pc-windows-msvc` fails in shprd-mux-herdr (std::os::unix::net in
+  # socket.rs, events.rs, probe.rs and shell.rs, plus OpenOptionsExt::mode in
+  # shell.rs). More unconditional Unix-only std use sits in shprd-server
+  # (after_land.rs, repos.rs) and shprd (cmd/updates.rs, cmd/service.rs); those
+  # crates could not be checked locally behind the C build of ring and SQLite.
+  # The code also assumes a POSIX shell, `sh -c` hooks, process groups, Unix file
+  # modes and the herdr Unix socket. No Windows asset ships.
   linux:
     name: linux (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
