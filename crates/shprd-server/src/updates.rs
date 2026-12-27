@@ -1,7 +1,7 @@
 //! shprd's own updates: is a newer release out, and may shprd upgrade itself.
 //!
 //! Everything that decides is pure and tested here; what touches the machine
-//! (the request to GitHub, `brew upgrade`, the restart) comes in through the
+//! (the request to GitHub, `brew upgrade` or the release-tarball swap, the restart) comes in through the
 //! [`Source`] and [`Installer`] seams the binary supplies.
 //!
 //! - **The check** reads the releases of the project's GitHub repository, picks
@@ -12,8 +12,10 @@
 //!   is never read as "up to date". Nothing is sent beyond the request itself.
 //! - **Auto-update** is `updates.auto`, off unless the person turned it on.
 //!   [`decide`] is its whole rule: off only tells; on upgrades when a newer
-//!   release exists, the install is one shprd knows how to upgrade (Homebrew's)
-//!   and no task is working; a non-Homebrew install only notifies, saying why,
+//!   release exists, the install is one shprd knows how to upgrade (Homebrew's, or a
+//!   release download it replaces from the next release's tarball, renaming
+//!   each staged binary over the live one so shprd is never missing from its
+//!   path) and no task is working; any other install only notifies, saying why,
 //!   and work running defers the upgrade, saying so.
 //!
 //! The last check is kept in `updates.json` in the state directory, so the page
