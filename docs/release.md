@@ -44,6 +44,16 @@ One-time setting only the maintainer can change: **Settings › Actions › Gene
 
 `brew upgrade shprd` and Settings › Updates keep working for this tap: shprd decides it was installed with Homebrew from the binary living in a `Cellar`, not from a tap name.
 
+### Download installs and the receipt
+
+A binary unpacked from a release tarball upgrades itself (Settings › Updates, auto-update): it downloads the tarball for its OS and CPU, checks it against the release's `SHA256SUMS`, runs the new `shprd --version`, swaps `shprd` and `shprd-tui` in place (rolling back if anything fails) and restarts. shprd only replaces a binary that has a **receipt** next to it: `shprd-install.json` in the same folder, written by the install script after it copies the binaries:
+
+```json
+{"installer": "shprd-release", "version": "0.1.20", "target": "aarch64-apple-darwin"}
+```
+
+`target` is the tarball's target triple. A binary under `~/.cargo/bin` or a system package path (`/usr`, `/bin`, `/nix`, `/snap`, except `/usr/local`) is never replaced, receipt or not, and a binary with no receipt only gets the "upgrade it the way you installed it" notice. Windows has no self-upgrade yet.
+
 ## Windows
 
 No Windows asset ships: shprd does not build there. Result of
