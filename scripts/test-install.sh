@@ -89,6 +89,15 @@ for pair in "Cellar/shprd/0.1.0/bin:brew uninstall shprd" ".cargo/bin:cargo unin
   fi
 done
 
+# 4b. Homebrew's bin link (/usr/local/bin or linuxbrew) points into the Cellar
+o="$root/brew/Cellar/shprd/0.1.0/bin"; mkdir -p "$o" "$root/brew/bin"
+printf '#!/bin/sh\necho other\n' > "$o/shprd"; chmod +x "$o/shprd"; ln -s "$o/shprd" "$root/brew/bin/shprd"
+TESTPATH="$root/brew/bin:$cleanpath"; run_status=0; run "$root/c2/bin" || run_status=$?; unset TESTPATH
+if [ "$run_status" = 0 ]; then bad "refuses a symlinked Homebrew shprd"; else
+  grep -q "brew uninstall shprd" "$root/out" && ! grep -q "SHPRD_INSTALL_DIR" "$root/out" && [ ! -e "$root/c2/bin/shprd" ] \
+    && ok "a Homebrew bin symlink says 'brew uninstall shprd'" || { cat "$root/out"; bad "symlink refusal"; }
+fi
+
 # 5. checksum mismatch installs nothing
 mkdir_release 0.3.0
 printf '%s  shprd-0.3.0-%s.tar.gz\n' "1111111111111111111111111111111111111111111111111111111111111111" "$target" > "$releases/download/v0.3.0/SHA256SUMS"

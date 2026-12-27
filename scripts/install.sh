@@ -49,15 +49,31 @@ target="$arch-$os"
 # A folder's shprd is ours only when the receipt sits next to it.
 ours() { [ -f "$1/$RECEIPT" ] && grep -q '"installer": *"shprd-release"' "$1/$RECEIPT"; }
 
+# Follow symlinks so Homebrew's bin link (/usr/local/bin/shprd on Intel macOS,
+# /home/linuxbrew/.linuxbrew/bin/shprd on Linux) shows its Cellar target.
+resolve() {
+  p="$1"
+  n=0
+  while [ -L "$p" ] && [ "$n" -lt 20 ]; do
+    t="$(readlink "$p")"
+    case "$t" in /*) p="$t" ;; *) p="$(dirname "$p")/$t" ;; esac
+    n=$((n + 1))
+  done
+  printf '%s\n' "$p"
+}
+
 refuse() {
-  # $1 = path of the other shprd
-  case "$1" in
-    */Cellar/* | /opt/homebrew/* | /usr/local/Homebrew/*)
+  # $1 = path of the other shprd; $2 = "path" when it was found on PATH, where
+  # installing elsewhere would not help.
+  real="$(resolve "$1")"
+  case "$real:$1" in
+    */Cellar/* | */Homebrew/* | */.linuxbrew/* | */linuxbrew/* | /opt/homebrew/*)
       how="remove it first with: brew uninstall shprd" ;;
     */.cargo/bin/*)
       how="remove it first with: cargo uninstall shprd" ;;
     *)
-      how="remove it first (delete $1), or install somewhere else with SHPRD_INSTALL_DIR" ;;
+      how="remove it first (delete $1)"
+      [ "${2:-}" = path ] || how="$how, or install somewhere else with SHPRD_INSTALL_DIR" ;;
   esac
   die "found a shprd that this installer did not install: $1
   Replacing it could break its own updates, so nothing was changed.
@@ -75,7 +91,7 @@ if [ -n "$other" ] && [ -f "$other" ]; then
   odir="$(cd "$(dirname "$other")" && pwd -P)"
   mine="$(mkdir -p "$dir" && cd "$dir" && pwd -P)"
   if [ "$odir" != "$mine" ]; then
-    refuse "$other"
+    refuse "$other" path
   fi
 fi
 
@@ -124,6 +140,12 @@ printf '{"installer": "shprd-release", "version": "%s", "target": "%s"}\n' "$ver
 say "Installed shprd $version. It upgrades itself from now on (Settings > Updates)."
 case ":$PATH:" in
   *":$dir:"*) ;;
-  *) say "Add $dir to your PATH to run it, for example:
-  echo 'export PATH=\"$dir:\$PATH\"' >> ~/.profile" ;;
+  *)
+    case "${SHELL:-}" in
+      */zsh) rc="~/.zshrc" ;;
+      */bash) if [ "$(uname -s)" = Darwin ]; then rc="~/.bash_profile"; else rc="~/.bashrc"; fi ;;
+      *) rc="~/.profile" ;;
+    esac
+    say "Add $dir to your PATH to run it, for example:
+  echo 'export PATH=\"$dir:\$PATH\"' >> $rc" ;;
 esac
