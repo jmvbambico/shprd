@@ -186,6 +186,14 @@ export function useChat(client: ApiClient, space: string): ChatState {
           // Held, not lost: the password is asked beside the composer and the line goes after it.
           heldLine.current = body;
           setNeedsPassword(true);
+        } else if (err instanceof ApiError && err.code === "network") {
+          // No answer is not a refusal: the service may have taken the line. Say so, and read
+          // the chat now so a line that did arrive shows before anyone presses send again. The
+          // composer empties (true) so a second press cannot send the line twice.
+          setRefusal(`${wording(err)}. Your message may have gone through: check the chat above before sending it again.`);
+          void refresh();
+          setSending(false);
+          return true;
         } else {
           // The words stay in the composer: a refused line is retyped, not lost.
           setRefusal(wording(err));

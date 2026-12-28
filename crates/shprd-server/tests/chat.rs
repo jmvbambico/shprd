@@ -820,6 +820,69 @@ async fn the_first_message_to_the_coordinator_opens_the_run_by_itself() {
     assert_eq!(runs_started(fixture.repo.path()), 1);
 }
 
+/// A start's baseline gates take tens of seconds, so a send that finds no run
+/// answers and types at once, and the start finishes behind it.
+#[tokio::test]
+async fn a_slow_run_start_never_holds_the_chat_send() {
+    let repo = tempfile::tempdir().expect("repo dir");
+    for args in [
+        vec!["init", "-q"],
+        vec![
+            "-c",
+            "user.name=shprd test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "shprd test 2099",
+        ],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let home = tempfile::tempdir().expect("home dir");
+    write_settings(home.path(), "claude");
+    let mut fixture = Fixture::prepared(repo, home);
+    let started: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = Arc::clone(&started);
+    let run: shprd_server::RunVerb = Arc::new(move |_repo: &Path, verb: &str| {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        seen.lock().expect("lock").push(verb.to_string());
+        Ok(())
+    });
+    fixture.app = fixture.app.with_engine(
+        shprd_server::Engine::new(Arc::new(|_, _| Ok(String::new()))).with_run_verb(run),
+    );
+    let began = std::time::Instant::now();
+    let reply = fixture.send(chat_call(&fixture)).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(2),
+        "the send waited for the run start: {:?}",
+        began.elapsed()
+    );
+    assert!(
+        started.lock().expect("lock").is_empty(),
+        "the start is still running behind the send"
+    );
+    // The line reaches the coordinator while the start is still going.
+    for _ in 0..50 {
+        if !fixture.recorder.lines().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(fixture.recorder.lines().len(), 1, "the line was typed");
+}
+
 #[tokio::test]
 async fn a_message_to_a_space_with_an_open_run_opens_no_other() {
     let fixture = Fixture::new("claude");
