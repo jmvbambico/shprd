@@ -33,7 +33,7 @@ import { Input, InputState, ScrollHandle, Textarea, TextareaState, TextView, h_f
 import { closeOverlay, exec, knownAgents, nextCommand, openOverlay, panes, props, setShared, shared, spaces, terminals, theme } from "herdr";
 
 import { everyVisible } from "./lib/visible.js";
-import { RepoCache, SEND_PROBLEM, UNCHANGED, activeFolder, after, attach, downNotice, ensureClient, onReadError, press, reason, singleFlight } from "./lib/client.js";
+import { RepoCache, SEND_PROBLEM, UNCHANGED, WRITE_UNKNOWN, activeFolder, after, attach, downNotice, ensureClient, onReadError, press, reason, singleFlight } from "./lib/client.js";
 import * as files from "./attach.js";
 import { Dictation, available as dictationAvailable } from "./dictate.js";
 import { FocusPool } from "./lib/focuspool.js";
@@ -192,6 +192,9 @@ const ROUND = 28;
 
 /** What the send box says while a question waits above it. */
 const QUESTION_WAITING = "A question is waiting above: answer it, and your message is sent after. Your text is kept.";
+
+/** What the send box says when a send ran out of time: it may well have gone. */
+const MAY_HAVE_SENT = "shprd did not answer in time, but your message may have gone through. It shows above once the agent takes it; if it does not, send it again.";
 
 /** What a card says when its answer is turned away because the task still has an answer going out. */
 const ANSWER_BUSY = "Your last answer on this task is still being sent. Wait a moment and press again. Your text is kept.";
@@ -1256,6 +1259,19 @@ export default class Chat extends View {
       if (typeof reply?.notice === "string" && reply.notice !== "") this.notice = reply.notice;
       setShared(SEND_PROBLEM, null);
     } catch (err) {
+      // The send ran out of time, so whether it went through is unknown: the service often took
+      // it. The echo stays (the transcript's own copy replaces it once the agent shows it) and
+      // the box stays empty, so a second press cannot send it twice; the person is told.
+      if (err?.code === "no-answer" && err?.message === WRITE_UNKNOWN) {
+        echo.sent = true;
+        this.refusal = MAY_HAVE_SENT;
+        this.inflight -= 1;
+        this.sending = this.inflight > 0;
+        this.cx.notify();
+        this.follow_up();
+        this.refresh();
+        return;
+      }
       // The echo goes, and the words stay in the composer: a refused line is retyped, not lost.
       this.echoes = (this.echoes ?? []).filter((held) => held !== echo);
       if (slot === this.slot) {

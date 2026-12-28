@@ -475,7 +475,36 @@ pub(crate) fn ensure_run(ctx: &Context<'_>) -> Result<(), ApiReject> {
 ///
 /// A refusal is also put on the board as a notice, so the person reads why no
 /// run opened where they look next, not only in the chat.
+///
+/// With a host the start runs the binary's `run start`, which records the
+/// base's gate baseline before it returns (tens of seconds). A chat send must
+/// never wait for that, so the cheap checks (a run already open, a repository
+/// that cannot hold one) answer here and the start itself runs on its own
+/// thread; its refusal lands on the board as a notice. Without a host the
+/// start is only ledger writes and stays inline.
 pub(crate) fn open_run_for_chat(state: &crate::api::AppState) -> Result<(), ApiReject> {
+    if state.engine.is_none() {
+        return open_run_now(state);
+    }
+    let (folded, _) = ledger::load(&state.repo).map_err(read_error)?;
+    if folded.run.is_some() {
+        return Ok(());
+    }
+    if let Some(why) = base_problem(&state.repo) {
+        let refused = ApiReject::refused(why);
+        notice_refusal(state, &refused);
+        return Err(refused);
+    }
+    let state = state.clone();
+    std::thread::spawn(move || {
+        // The failure is already a board notice; nobody waits on the result.
+        let _ = open_run_now(&state);
+    });
+    Ok(())
+}
+
+/// [`ensure_run`] for the chat, with its refusal put on the board.
+fn open_run_now(state: &crate::api::AppState) -> Result<(), ApiReject> {
     let ctx = Context {
         repo: &state.repo,
         actor: &state.actor,
@@ -488,16 +517,21 @@ pub(crate) fn open_run_for_chat(state: &crate::api::AppState) -> Result<(), ApiR
     };
     let result = ensure_run(&ctx);
     if let Err(err) = &result {
-        let kind = EventKind::Escalated {
-            task: None,
-            body: err.body.message.clone(),
-            default_action: "none".to_string(),
-        };
-        if let Ok(event) = ledger::commit(ctx.repo, ctx.actor, kind) {
-            ctx.hub.publish(event.seq);
-        }
+        notice_refusal(state, err);
     }
     result
+}
+
+/// Puts a refused run start on the board as an escalation.
+fn notice_refusal(state: &crate::api::AppState, err: &ApiReject) {
+    let kind = EventKind::Escalated {
+        task: None,
+        body: err.body.message.clone(),
+        default_action: "none".to_string(),
+    };
+    if let Ok(event) = ledger::commit(&state.repo, &state.actor, kind) {
+        state.hub.publish(event.seq);
+    }
 }
 
 /// Why a repository cannot hold a run (it has no checked-out branch with a
