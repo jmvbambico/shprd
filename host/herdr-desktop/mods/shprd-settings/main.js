@@ -138,9 +138,8 @@ import {
   segmented,
   selectButton,
   addNew,
-  SETTINGS_ACK,
+  SETTINGS_BEAT,
   SETTINGS_GOTO,
-  SETTINGS_PING,
   settingsWindowClosed,
   settingsWindowOpened,
   toggleSwitch,
@@ -332,6 +331,7 @@ export default class Settings extends View {
     // in the Login password row's first box (`readRemote`).
     this.focusPassword = p.focus === "password";
     this.openedAt = Date.now();
+    this.answerPing();
     this.refresh();
     this.schedule();
     this.listen(cx);
@@ -358,26 +358,16 @@ export default class Settings extends View {
   }
 
   /**
-   * Answers an opener's ping: `openSettings` found this window's record and asks
-   * whether the window is really up. The ack names the ping's own stamp, and the
-   * page asked for is taken as a goto would be (nothing asked keeps the page).
+   * Says the window is up: `openSettings` keeps a record whose beat is fresh and
+   * puts away one that is not. A goto asked meanwhile is taken at once.
    */
   answerPing() {
-    if (this.closed) return;
-    let ping = null;
-    try {
-      ping = shared(SETTINGS_PING);
-      if (typeof ping === "string") ping = JSON.parse(ping);
-    } catch {
-      return;
-    }
-    if (!ping || ping.id !== this.window_ || !Number.isFinite(ping.at) || ping.at === this.pingAt) return;
-    this.pingAt = ping.at;
-    setShared(SETTINGS_ACK, { id: ping.id, at: ping.at });
+    if (this.closed || !this.window_) return;
+    setShared(SETTINGS_BEAT, { id: this.window_, at: Date.now() });
     this.takeGoto();
   }
 
-  /** Listens for pings on a short beat, so an opener's wait is a few hundred ms at most. */
+  /** Beats on a short timer and takes a goto asked of the open window. */
   listen(cx = this.cx) {
     if (this.closed || !cx?.timer?.after) return;
     cx.timer.after(PING_BEAT_MS, (next) => {

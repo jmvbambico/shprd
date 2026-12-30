@@ -448,25 +448,22 @@ export function settingsWindowClosed(id) {
   setShared(SETTINGS_WINDOW, null);
 }
 
-/** The question an opener puts to the Settings window it knows of (`{ id, at, page, focus }`). */
-export const SETTINGS_PING = "shprd.settings.ping";
+/** The live window's heartbeat (`{ id, at }`), written on a short timer while it is up. */
+export const SETTINGS_BEAT = "shprd.settings.beat";
 
-/** The open window's answer (`{ id, at }`, the ping's own `at`). */
-export const SETTINGS_ACK = "shprd.settings.ack";
+/** How old a heartbeat may be and the window still count as up, in ms. */
+export const BEAT_FRESH_MS = 3000;
 
-/** How long an opener waits for the window to answer, in ms of the shared clock. */
-const PING_WAIT_MS = 600;
-
-/** The answer a live window gave to the ping `ping`, or null. */
-function settingsAck(ping) {
-  let ack = null;
+/** True when the window `id` beat within `BEAT_FRESH_MS`. */
+function settingsBeating(id) {
+  let beat = null;
   try {
-    ack = shared(SETTINGS_ACK);
-    if (typeof ack === "string") ack = JSON.parse(ack);
+    beat = shared(SETTINGS_BEAT);
+    if (typeof beat === "string") beat = JSON.parse(beat);
   } catch {
-    return null;
+    return false;
   }
-  return ack && ack.id === ping.id && ack.at === ping.at ? ack : null;
+  return !!beat && beat.id === id && Number.isFinite(beat.at) && Date.now() - beat.at < BEAT_FRESH_MS;
 }
 
 /**
@@ -478,10 +475,11 @@ function settingsAck(ping) {
  *
  * **Every click shows Settings.** The app gives mods no way to list open
  * overlays, and a record can outlive its window (closed by the app, failed to
- * load, a crashed mod), so the record is never trusted on its own. A click that
- * finds one *pings* it: a live window answers on its next beat (and moves to the
- * page asked), so it is kept as it is, with what was typed. No answer within
- * `PING_WAIT_MS` means it is gone: the record is cleared and a fresh one opens.
+ * load, a crashed mod), so the record is never trusted on its own. A live window
+ * writes a heartbeat every few hundred ms; a click that finds a record with a
+ * fresh beat moves that window to the page asked and keeps it as it is, with what
+ * was typed. No fresh beat means it is gone: the record is cleared and a fresh
+ * one opens. Nothing here waits (a mod has no timer to wait with).
  *
  * `p` is `{ page, focus }`, the page it opens on: `agents`, `tasks` or `prompts`.
  * It resolves to the window's overlay id.
@@ -489,15 +487,10 @@ function settingsAck(ping) {
 export async function openSettings(p = {}) {
   const open = settingsWindow();
   if (open !== null) {
-    const at = Date.now();
-    const ping = { id: open.id, at, page: p.page ?? null, focus: p.focus ?? null };
-    if (p.page) setShared(SETTINGS_GOTO, { page: p.page, focus: p.focus ?? null, at });
-    setShared(SETTINGS_PING, ping);
-    while (Date.now() - at < PING_WAIT_MS) {
-      if (settingsAck(ping) !== null) return open.id;
-      await Promise.resolve();
+    if (settingsBeating(open.id)) {
+      if (p.page) setShared(SETTINGS_GOTO, { page: p.page, focus: p.focus ?? null, at: Date.now() });
+      return open.id;
     }
-    if (settingsAck(ping) !== null) return open.id;
     // Gone without a word: forget it (a copy that is somehow still there is put away
     // first, so there is one) and open afresh on the page asked or the one it was on.
     if (!p.page && open.page) p = { ...p, page: open.page };

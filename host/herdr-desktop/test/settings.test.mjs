@@ -738,11 +738,12 @@ test("opening the window again leaves one copy up: a live one answers and is kep
   const { view } = window_({ overlay: "ov-1" });
   const first = settingsWindow().id;
   assert.equal(first, "ov-1");
-  const asked = openSettings({ page: "prompts" });
   view.answerPing();
+  const asked = openSettings({ page: "prompts" });
   assert.equal(await asked, first, "the window that answered is the one returned");
   assert.equal(herdr.OVERLAYS.length, 0, "no second copy");
   assert.deepEqual(herdr.CLOSED, [], "the live copy is not closed");
+  view.answerPing(); // the window's next timer beat takes the goto
   assert.equal(view.page, "prompts", "it moved to the page asked");
 });
 
@@ -762,7 +763,7 @@ test("SHP-2: a vanished window that left a young record does not make a click a 
   herdr.setShared("shprd.settings.window", { id: "ghost-1", page: "prompts", at: Date.now() - 200 });
   const t0 = Date.now();
   const id = await openSettings();
-  assert.ok(Date.now() - t0 < 2_000, "the wait is bounded");
+  assert.ok(Date.now() - t0 < 100, "nothing is waited for");
   assert.equal(herdr.OVERLAYS.length, 1, "no answer: a fresh window opened");
   assert.notEqual(id, "ghost-1");
   assert.deepEqual(herdr.CLOSED, ["ghost-1"], "the dead copy is put away first");
@@ -869,8 +870,8 @@ test("a window whose service is down still renews its place", async () => {
   await view.refresh();
   assert.ok(Date.now() - settingsWindow().at < 1_000, "the failed read renewed it anyway");
 
-  const asked = openSettings();
   view.answerPing();
+  const asked = openSettings();
   assert.equal(await asked, "ov-1");
   assert.equal(herdr.OVERLAYS.length, 0, "the live window answered, so none is opened");
   assert.deepEqual(herdr.CLOSED, []);
@@ -2006,4 +2007,15 @@ test("SHP-265: Reveal, Copy and Show QR are icon buttons with their old word as 
   assert.equal(view.qrOpen, true);
   assert.equal(by("tunnel-qr").tip, "Hide QR");
   assert.ok(!card().some((n) => n.idv === "tunnel-stop"), "Stop stays a text button outside the card");
+});
+
+test("SHP-2: a window whose beat went stale is put away and a fresh one opens", async () => {
+  herdr.reset();
+  const { view } = window_({ overlay: "ov-5" });
+  view.answerPing();
+  herdr.setShared("shprd.settings.beat", { id: "ov-5", at: Date.now() - 10_000 });
+  const id = await openSettings();
+  assert.notEqual(id, "ov-5");
+  assert.deepEqual(herdr.CLOSED, ["ov-5"]);
+  assert.equal(herdr.OVERLAYS.length, 1);
 });
