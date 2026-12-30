@@ -45,29 +45,114 @@ pub fn marker(state_dir: &Path) -> PathBuf {
     state_dir.join("disk-held")
 }
 
-/// What the worktree root holds: its largest folders, biggest first.
+/// One folder that uses the disk, and whether shprd made it.
+struct Holding {
+    bytes: u64,
+    path: PathBuf,
+    own: bool,
+}
+
+/// The folders of `dir` that are real folders, never a link.
+fn child_dirs(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()))
+        .collect()
+}
+
+/// The device a path is on, when it can be told.
+fn device(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|meta| meta.dev())
+}
+
+/// What uses the disk holding `root` (the worktree root, `<home>/.shprd/wt`):
+/// the biggest folders first, named with their size and marked when they are not
+/// shprd's own.
+///
+/// It looks where space really goes: shprd's own worktrees, review folders and
+/// archive under the state directory, and the system temp folders (an agent's
+/// scratch under `/private/tmp/claude-*` is one) when they sit on the same
+/// volume. shprd deletes only its own; the others are named so the person can.
 pub fn holdings(root: &Path) -> String {
-    let mut found: Vec<(u64, String)> = Vec::new();
-    for outer in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        let path = outer.path();
-        if !path.is_dir() {
-            continue;
+    let temps: Vec<PathBuf> = [
+        PathBuf::from("/private/tmp"),
+        PathBuf::from("/tmp"),
+        std::env::temp_dir(),
+    ]
+    .into_iter()
+    .collect();
+    holdings_in(root, &temps)
+}
+
+/// [`holdings`] with the temp folders to look in given.
+pub fn holdings_in(root: &Path, temps: &[PathBuf]) -> String {
+    let mut found: Vec<Holding> = Vec::new();
+    let mut seen: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    let mut take = |path: PathBuf, own: bool| {
+        let key = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if seen.insert(key) {
+            found.push(Holding {
+                bytes: dir_size(&path),
+                path,
+                own,
+            });
         }
-        for inner in std::fs::read_dir(&path).into_iter().flatten().flatten() {
-            let inner = inner.path();
-            if inner.is_dir() {
-                found.push((dir_size(&inner), inner.display().to_string()));
+    };
+    // Two levels under the worktree root: `<repo>/<run>`.
+    for outer in child_dirs(root) {
+        for inner in child_dirs(&outer) {
+            take(inner, true);
+        }
+    }
+    if let Some(state) = root.parent() {
+        // `<reviews>/<repo key>/<run>`, kept and archived.
+        for folder in [state.join("reviews"), state.join("archive").join("reviews")] {
+            for outer in child_dirs(&folder) {
+                for inner in child_dirs(&outer) {
+                    take(inner, true);
+                }
             }
         }
     }
-    found.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    let disk = device(root);
+    for temp in temps {
+        if device(temp) != disk || disk.is_none() {
+            continue;
+        }
+        for outer in child_dirs(temp) {
+            let named = outer
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("claude-"));
+            if named {
+                // An agent's scratch: one folder per task inside.
+                for inner in child_dirs(&outer) {
+                    take(inner, false);
+                }
+            } else {
+                take(outer, false);
+            }
+        }
+    }
+    found.sort_by_key(|entry| std::cmp::Reverse(entry.bytes));
     if found.is_empty() {
-        return String::from("nothing shprd made");
+        return String::from("nothing it could measure");
     }
     found
         .iter()
-        .take(5)
-        .map(|(bytes, path)| format!("{path} {}", human_size(*bytes)))
+        .take(6)
+        .map(|entry| {
+            format!(
+                "{} {}{}",
+                entry.path.display(),
+                human_size(entry.bytes),
+                if entry.own { "" } else { " (not shprd's)" }
+            )
+        })
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -114,7 +199,7 @@ pub fn wait_for_space(
 /// The card's words: how much is free, the floor, and what the root holds.
 pub fn card_body(free: u64, floor_gb: u32, root: &Path, holds: &str) -> String {
     format!(
-        "Only {} is free on the disk holding {} (the floor is {floor_gb} GB), so shprd started no new workers. Running workers were left alone. It holds: {holds}",
+        "Only {} is free on the disk holding {} (the floor is {floor_gb} GB), so shprd started no new workers. Running workers were left alone. The biggest users of that disk are: {holds}. shprd deletes only its own folders; free the others yourself",
         human_size(free),
         root.display(),
     )
@@ -187,6 +272,44 @@ mod tests {
             pattern: None,
             repo: None,
         }
+    }
+
+    #[test]
+    fn holdings_name_the_biggest_users_including_ones_outside_shprd() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join(".shprd").join("wt");
+        let small = root.join("repo").join("r1");
+        std::fs::create_dir_all(&small).unwrap();
+        std::fs::write(small.join("a"), vec![0u8; 10]).unwrap();
+        let review = home
+            .path()
+            .join(".shprd")
+            .join("reviews")
+            .join("key")
+            .join("r0");
+        std::fs::create_dir_all(&review).unwrap();
+        std::fs::write(review.join("a"), vec![0u8; 5000]).unwrap();
+        let temp = home.path().join("tmp");
+        let scratch = temp.join("claude-501").join("SHP-9");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("big"), vec![0u8; 90_000]).unwrap();
+        let text = holdings_in(&root, std::slice::from_ref(&temp));
+        let scratch_at = text.find("SHP-9").unwrap_or_else(|| panic!("{text}"));
+        let review_at = text.find("r0").unwrap_or_else(|| panic!("{text}"));
+        let run_at = text.find("r1").unwrap_or_else(|| panic!("{text}"));
+        // Biggest first, and what is not shprd's is marked.
+        assert!(scratch_at < review_at && review_at < run_at, "{text}");
+        assert!(
+            text.contains("SHP-9 87.9 KB (not shprd's)") || text.contains("(not shprd's)"),
+            "{text}"
+        );
+        assert!(!text.contains("r0 4.9 KB (not"), "{text}");
+        let card = card_body(GIB, 5, &root, &text);
+        assert!(
+            card.contains("SHP-9") && card.contains("deletes only its own"),
+            "{card}"
+        );
+        assert!(is_card(&card));
     }
 
     #[test]

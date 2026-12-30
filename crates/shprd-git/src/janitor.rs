@@ -39,6 +39,17 @@ pub const MILLIS_PER_DAY: u64 = 86_400_000;
 /// task id starts with `_`, so the two cannot collide.
 const INTEGRATION_TASK: &str = "_int";
 
+/// What a [`Action::RemoveStaleFolder`] removes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleKind {
+    /// `<worktree root>/<repo>/<run>/<task>`: a task's copy of the code.
+    TaskCopy,
+    /// `<reviews>/<run>`: a run's review packets, archived then deleted.
+    ReviewPackets,
+    /// A run folder with nothing in it.
+    Empty,
+}
+
 /// One step the janitor would take.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -138,6 +149,21 @@ pub enum Action {
         /// Its size in bytes when it was planned.
         bytes: u64,
     },
+    /// Remove a folder of a run that is closed or that no log names, found on
+    /// disk: a task copy, a review folder, or an empty run folder.
+    ///
+    /// Never planned for the open run, a dotted folder (the build seed and cache)
+    /// or a link. The branches and archive refs are not touched.
+    RemoveStaleFolder {
+        /// The run folder's name.
+        run: String,
+        /// The folder.
+        path: PathBuf,
+        /// Its size in bytes when it was planned.
+        bytes: u64,
+        /// What the folder is.
+        kind: StaleKind,
+    },
     /// Remove the `target/` build output of a task whose attempt has handed in.
     RemoveBuildOutput {
         /// The task.
@@ -190,6 +216,15 @@ impl Action {
             Self::RemoveReviewCopy { task, path, bytes } => {
                 format!(
                     "remove review copy {task}: {} ({})",
+                    path.display(),
+                    human_size(*bytes)
+                )
+            }
+            Self::RemoveStaleFolder {
+                run, path, bytes, ..
+            } => {
+                format!(
+                    "remove folder of closed or unknown run {run}: {} ({})",
                     path.display(),
                     human_size(*bytes)
                 )
@@ -276,6 +311,7 @@ impl Action {
             Self::RemovePastWorktree { .. }
             | Self::KeepDirtyWorktree { .. }
             | Self::RemoveReviewCopy { .. }
+            | Self::RemoveStaleFolder { .. }
             | Self::RemoveBuildOutput { .. }
             | Self::RemoveBuildCache { .. } => Vec::new(),
         }
@@ -297,6 +333,7 @@ impl Action {
             | Self::ArchiveReviewPackets { .. }
             | Self::RemovePastWorktree { .. }
             | Self::KeepDirtyWorktree { .. }
+            | Self::RemoveStaleFolder { .. }
             | Self::RemoveBuildCache { .. } => None,
         }
     }
@@ -729,6 +766,9 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
                     }
                 }
             }
+            Action::RemoveStaleFolder {
+                path, kind, run, ..
+            } => remove_stale_folder(repo, layout, run, path, *kind),
             Action::RemoveBuildCache { path, .. } => crate::build_cache::remove_dir(layout, path)
                 .map(|_| Vec::new())
                 .map_err(|err| format!("{}: could not be removed: {err}", path.display())),
@@ -786,7 +826,14 @@ pub fn scan(
     free_on_pass: bool,
 ) -> Vec<Action> {
     let Some(run) = &state.run else {
-        return Vec::new();
+        return plan_stale_folders(
+            layout,
+            repo_name,
+            state,
+            &known_runs(repo),
+            &[],
+            STALE_GRACE,
+        );
     };
     let base = layout.root.join(repo_name);
     // Git reports resolved paths (`/private/var`), the layout may not.
@@ -899,8 +946,263 @@ pub fn scan(
             });
         }
     }
+    actions.extend(plan_stale_folders(
+        layout,
+        repo_name,
+        state,
+        &known_runs(repo),
+        &past,
+        STALE_GRACE,
+    ));
     actions.extend(plan_build_cache(layout, repo_name, state, false));
     actions
+}
+
+/// How long a folder of a run no log names must have sat untouched before it is
+/// swept: two checkouts of one repository name share a worktree folder, so the
+/// other one's live run looks unknown from here.
+pub const STALE_GRACE: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// The runs this repository's logs name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KnownRuns {
+    /// Runs of the archived logs (`.shprd/runs/*.jsonl`): closed.
+    pub closed: std::collections::BTreeSet<String>,
+    /// False when a log could not be read: then no run is called unknown.
+    pub complete: bool,
+}
+
+/// Reads the run ids of `<repo>/.shprd/runs/*.jsonl`.
+pub fn known_runs(repo: &Path) -> KnownRuns {
+    use shprd_core::log::EventLog;
+
+    let mut known = KnownRuns {
+        closed: Default::default(),
+        complete: true,
+    };
+    let dir = repo.join(".shprd").join("runs");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return known,
+        Err(_) => {
+            known.complete = false;
+            return known;
+        }
+    };
+    for path in entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+    {
+        let loaded = EventLog::load(&path);
+        match loaded
+            .as_ref()
+            .ok()
+            .and_then(|snapshot| snapshot.state().ok())
+        {
+            Some(state) => {
+                if let Some(run) = &state.run {
+                    known.closed.insert(run.run_id.clone());
+                }
+            }
+            None => known.complete = false,
+        }
+    }
+    known
+}
+
+/// How a folder named `name` under the worktree root or the review folder is
+/// seen: `None` when it must not be touched.
+fn stale_run(
+    name: &str,
+    state: &RunState,
+    known: &KnownRuns,
+    path: &Path,
+    grace: std::time::Duration,
+) -> Option<bool> {
+    if name.starts_with('.') || !worktree::valid_id(name) {
+        return None;
+    }
+    // The open run is live; a finished current run is the ledger plan's.
+    if state.run.as_ref().is_some_and(|run| run.run_id == name) {
+        return None;
+    }
+    if known.closed.contains(name) {
+        return Some(true);
+    }
+    if !known.complete {
+        return None;
+    }
+    // Unknown: only once nothing has touched it for the grace period.
+    let newest = std::iter::once(path.to_path_buf())
+        .chain(
+            std::fs::read_dir(path)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path()),
+        )
+        .filter_map(|entry| std::fs::symlink_metadata(entry).ok()?.modified().ok())
+        .max();
+    let quiet = newest.is_none_or(|at| at.elapsed().is_ok_and(|age| age >= grace));
+    quiet.then_some(false)
+}
+
+/// The sub-folders of `dir` that are plain folders (never a link).
+fn plain_subdirs(dir: &Path) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| std::fs::symlink_metadata(entry.path()).is_ok_and(|meta| meta.is_dir()))
+        .filter_map(|entry| Some((entry.file_name().to_str()?.to_string(), entry.path())))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Plans the sweep of run folders on disk that belong to a closed run or to no
+/// run any log names, under `<root>/<repo>/` and `<reviews>/<repo key>/`.
+///
+/// Never planned: the open run's folders, dotted folders (`.build-seed`,
+/// `.build-cache`), links, and anything while a log could not be read (for a run
+/// no log names). `past` are worktrees [`scan`] already plans. A run folder with
+/// nothing in it is removed whatever its run. `grace` is how long a folder of an
+/// unknown run must have sat untouched.
+pub fn plan_stale_folders(
+    layout: &Layout,
+    repo_name: &str,
+    state: &RunState,
+    known: &KnownRuns,
+    past: &[PathBuf],
+    grace: std::time::Duration,
+) -> Vec<Action> {
+    let mut actions = Vec::new();
+    let tasks_base = layout.root.join(repo_name);
+    if worktree::inside_root(&layout.root, &tasks_base) {
+        for (run, dir) in plain_subdirs(&tasks_base) {
+            let live = state.run.as_ref().is_some_and(|open| open.run_id == run)
+                || run.starts_with('.')
+                || !worktree::valid_id(&run);
+            if live {
+                continue;
+            }
+            let children = plain_subdirs(&dir);
+            let empty = std::fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_none());
+            if empty {
+                actions.push(Action::RemoveStaleFolder {
+                    run,
+                    path: dir,
+                    bytes: 0,
+                    kind: StaleKind::Empty,
+                });
+                continue;
+            }
+            if stale_run(&run, state, known, &dir, grace).is_none() {
+                continue;
+            }
+            for (name, child) in children {
+                if !worktree::valid_id(&name) || past.contains(&child) {
+                    continue;
+                }
+                actions.push(Action::RemoveStaleFolder {
+                    run: run.clone(),
+                    bytes: dir_size(&child),
+                    path: child,
+                    kind: StaleKind::TaskCopy,
+                });
+            }
+        }
+    }
+    // The review folders are keyed on the repository; without a key the root
+    // holds every repository's, so nothing there is a run.
+    if layout.repo_key().is_some() {
+        let reviews = layout.reviews_root();
+        for (run, dir) in plain_subdirs(&reviews) {
+            if run.starts_with('.')
+                || !worktree::valid_id(&run)
+                || state.run.as_ref().is_some_and(|open| open.run_id == run)
+            {
+                continue;
+            }
+            let empty = std::fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_none());
+            if empty {
+                actions.push(Action::RemoveStaleFolder {
+                    run,
+                    path: dir,
+                    bytes: 0,
+                    kind: StaleKind::Empty,
+                });
+            } else if stale_run(&run, state, known, &dir, grace).is_some() {
+                actions.push(Action::RemoveStaleFolder {
+                    run,
+                    bytes: dir_size(&dir),
+                    path: dir,
+                    kind: StaleKind::ReviewPackets,
+                });
+            }
+        }
+    }
+    actions
+}
+
+/// Removes one planned stale folder, after checking again that it is shprd's own
+/// and sits where the plan said.
+fn remove_stale_folder(
+    repo: &Path,
+    layout: &Layout,
+    run: &str,
+    path: &Path,
+    kind: StaleKind,
+) -> Result<Vec<EventKind>, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("{}: could not be read: {err}", path.display())),
+    };
+    if !meta.is_dir() {
+        return Err(format!("{}: not a folder", path.display()));
+    }
+    let reviews = layout.reviews_root();
+    let under = |root: &Path| worktree::inside_root(root, path) && path != root;
+    let name_ok = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| !name.starts_with('.') && worktree::valid_id(name));
+    if !name_ok || !(under(&layout.root) || under(&reviews)) {
+        return Err(format!("{}: not a run folder of shprd's", path.display()));
+    }
+    match kind {
+        StaleKind::Empty => match std::fs::remove_dir(path) {
+            Ok(()) => Ok(Vec::new()),
+            // Something arrived since the plan: left for a later pass.
+            Err(_) => Ok(Vec::new()),
+        },
+        StaleKind::ReviewPackets => {
+            archive_review_packets(repo, layout, run, path).map(|_| Vec::new())
+        }
+        StaleKind::TaskCopy => {
+            // A worktree git still lists, with an uncommitted change, is kept.
+            let git_file = path.join(".git");
+            if git_file.exists() && has_uncommitted(path) != Ok(false) {
+                return Err(format!(
+                    "{}: kept, it has uncommitted changes or git cannot inspect it",
+                    path.display()
+                ));
+            }
+            remove_review_copy(repo, path);
+            if std::fs::symlink_metadata(path).is_ok() {
+                std::fs::remove_dir_all(path)
+                    .map_err(|err| format!("{}: could not be removed: {err}", path.display()))?;
+            }
+            let _ = Git::new(repo).run(&["worktree", "prune"]);
+            // The run folder goes once its last task copy has.
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+            Ok(Vec::new())
+        }
+    }
 }
 
 /// The shared build caches (`tasks.build_cache`) that can go: every past run's,
@@ -937,6 +1239,7 @@ pub fn freed_bytes(outcomes: &[Outcome]) -> u64 {
         .filter_map(|outcome| match &outcome.action {
             Action::RemoveBuildOutput { bytes, .. }
             | Action::RemoveReviewCopy { bytes, .. }
+            | Action::RemoveStaleFolder { bytes, .. }
             | Action::RemoveBuildCache { bytes, .. } => Some(*bytes),
             _ => None,
         })
@@ -1122,8 +1425,13 @@ fn archive_review_packets(
         .ok_or_else(|| format!("{run}: not a usable run id for an archive path"))?;
     // A reviewer's disposable copy of the code (with its build output) is not
     // part of the packet: it is dropped, never archived.
+    // Its proof copies go the same way: a review's verdict is long recorded.
     for packet in review_packet_folders(dir) {
         remove_review_copy(repo, &packet.join(REVIEW_COPY_DIR));
+        let proof = packet.join("proof");
+        if std::fs::symlink_metadata(&proof).is_ok_and(|meta| meta.is_dir()) {
+            let _ = std::fs::remove_dir_all(&proof);
+        }
     }
     archive::archive_dir(dir, &archived).map_err(|err| err.to_string())?;
     std::fs::remove_dir_all(dir)
