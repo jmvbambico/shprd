@@ -733,38 +733,42 @@ test("a refused write keeps the service's sentence, and writes nothing twice", a
   assert.equal(view.writing, null, "the window is free to try another write");
 });
 
-test("opening the window again keeps the one copy that is up", async () => {
+test("opening the window again leaves one copy up: a live one answers and is kept", async () => {
+  // A live window, recorded the way its own init records it.
+  const { view } = window_({ overlay: "ov-1" });
+  const first = settingsWindow().id;
+  assert.equal(first, "ov-1");
+  view.answerPing();
+  const asked = openSettings({ page: "prompts" });
+  assert.equal(await asked, first, "the window that answered is the one returned");
+  assert.equal(herdr.OVERLAYS.length, 0, "no second copy");
+  assert.deepEqual(herdr.CLOSED, [], "the live copy is not closed");
+  view.answerPing(); // the window's next timer beat takes the goto
+  assert.equal(view.page, "prompts", "it moved to the page asked");
+});
+
+test("a window that stopped saying it is open is believed for a few minutes only", async () => {
   herdr.reset();
-  const first = openSettings({ page: "tasks" });
-  assert.equal(herdr.OVERLAYS.length, 1, "one window");
-  assert.equal(herdr.OVERLAYS[0].mod, "shprd-settings");
-  assert.equal(settingsWindow().id, first);
-
-  const again = openSettings();
-  assert.equal(herdr.OVERLAYS.length, 1, "a second ask opens no second window");
-  assert.equal(again, first);
-
-  // A window that is gone — closed by the app, not by our own button — is
-  // forgotten, and the next ask opens it again.
-  settingsWindowClosed(first);
+  const id = await openSettings();
+  assert.equal(settingsWindow().id, id);
+  // One older than 150 s is a window that went away without saying so.
+  herdr.setShared("shprd.settings.window", { id: "overlay-9", at: Date.now() - 151_000 });
   assert.equal(settingsWindow(), null);
-  openSettings();
+  await openSettings();
   assert.equal(herdr.OVERLAYS.length, 2);
 });
 
-test("a window that stopped saying it is open is believed for a few minutes only", () => {
+test("SHP-2: a vanished window that left a young record does not make a click a no-op", async () => {
   herdr.reset();
-  const id = openSettings();
+  herdr.setShared("shprd.settings.window", { id: "ghost-1", page: "prompts", at: Date.now() - 200 });
+  const t0 = Date.now();
+  const id = await openSettings();
+  assert.ok(Date.now() - t0 < 100, "nothing is waited for");
+  assert.equal(herdr.OVERLAYS.length, 1, "no answer: a fresh window opened");
+  assert.notEqual(id, "ghost-1");
+  assert.deepEqual(herdr.CLOSED, ["ghost-1"], "the dead copy is put away first");
+  assert.equal(herdr.OVERLAYS[0].props.page, "prompts", "on the page it was on");
   assert.equal(settingsWindow().id, id);
-  // The record the dialog renews on every read is stamped: one older than half a
-  // minute is a window that went away without saying so, and it does not shut the
-  // settings out of the rest of the app's run.
-  // It is renewed once a minute (each renewal repaints every mod, D45), so it is
-  // believed for two and a half.
-  herdr.setShared("shprd.settings.window", { id: "overlay-9", at: Date.now() - 151_000 });
-  assert.equal(settingsWindow(), null);
-  openSettings();
-  assert.equal(herdr.OVERLAYS.length, 2);
 });
 
 test("closing the window gives its place back at once", async () => {
@@ -866,8 +870,11 @@ test("a window whose service is down still renews its place", async () => {
   await view.refresh();
   assert.ok(Date.now() - settingsWindow().at < 1_000, "the failed read renewed it anyway");
 
-  openSettings();
-  assert.equal(herdr.OVERLAYS.length, 0, "so a click keeps the one copy instead of stacking one");
+  view.answerPing();
+  const asked = openSettings();
+  assert.equal(await asked, "ov-1");
+  assert.equal(herdr.OVERLAYS.length, 0, "the live window answered, so none is opened");
+  assert.deepEqual(herdr.CLOSED, []);
 });
 
 // -- words typed while the window cannot write -----------------------------
@@ -1575,13 +1582,16 @@ test("ND18: words refused in This repo are sent again after a switch to Everywhe
 
 // -- SHP-148: ND7 ND17 ---------------------------------------------------------------
 
-test("ND7: opening Settings while it is up moves the open window to the asked page, once", async () => {
+test("ND7: opening Settings while one is up opens it on the asked page; the window still honours a goto once", async () => {
   const { openSettings, settingsWindowOpened, settingsWindowClosed, SETTINGS_GOTO } = await import("../mods/lib/panel.js");
   const { view } = await settled();
   settingsWindowOpened("win-1", "agents");
-  const id = openSettings({ page: "remote", focus: "password" });
-  assert.equal(id, "win-1", "the open window is returned, no second one opened");
-  assert.equal(herdr.shared(SETTINGS_GOTO)?.page, "remote");
+  const id = await openSettings({ page: "remote", focus: "password" });
+  assert.notEqual(id, "win-1", "win-1 never answered, so it is put away and one opened on the asked page");
+  assert.ok(herdr.CLOSED.includes("win-1"));
+  assert.equal(herdr.OVERLAYS.at(-1).props.page, "remote");
+  assert.equal(herdr.OVERLAYS.at(-1).props.focus, "password");
+  herdr.setShared(SETTINGS_GOTO, { page: "remote", focus: "password", at: Date.now() + 5 });
   view.openedAt = 0;
   view.takeGoto();
   assert.equal(view.page, "remote");
@@ -1589,7 +1599,7 @@ test("ND7: opening Settings while it is up moves the open window to the asked pa
   view.page = "agents";
   view.takeGoto();
   assert.equal(view.page, "agents", "the same stamp is not honoured twice");
-  settingsWindowClosed("win-1");
+  settingsWindowClosed(id);
 });
 
 test("ND7: the locked line says what is missing, from GET /api/password", async () => {
@@ -1997,4 +2007,15 @@ test("SHP-265: Reveal, Copy and Show QR are icon buttons with their old word as 
   assert.equal(view.qrOpen, true);
   assert.equal(by("tunnel-qr").tip, "Hide QR");
   assert.ok(!card().some((n) => n.idv === "tunnel-stop"), "Stop stays a text button outside the card");
+});
+
+test("SHP-2: a window whose beat went stale is put away and a fresh one opens", async () => {
+  herdr.reset();
+  const { view } = window_({ overlay: "ov-5" });
+  view.answerPing();
+  herdr.setShared("shprd.settings.beat", { id: "ov-5", at: Date.now() - 10_000 });
+  const id = await openSettings();
+  assert.notEqual(id, "ov-5");
+  assert.deepEqual(herdr.CLOSED, ["ov-5"]);
+  assert.equal(herdr.OVERLAYS.length, 1);
 });

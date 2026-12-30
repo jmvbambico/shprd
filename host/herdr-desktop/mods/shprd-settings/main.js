@@ -46,6 +46,7 @@ import {
   run,
   settings as herdrSettings,
   shared,
+  setShared,
   theme,
   writeTextFile,
 } from "herdr";
@@ -137,6 +138,7 @@ import {
   segmented,
   selectButton,
   addNew,
+  SETTINGS_BEAT,
   SETTINGS_GOTO,
   settingsWindowClosed,
   settingsWindowOpened,
@@ -163,6 +165,9 @@ const LINE_W = GUTTER_W + BTN_W + X_SLOT;
 
 /** How often the window re-reads the service, so another window's write shows. */
 const FLOOR_MS = 10_000;
+
+/** How often an open window beats and takes a goto, in ms: every shared write repaints every mod, so no faster. */
+const PING_BEAT_MS = 1000;
 /** How long "Saved" stays beside a row that just wrote. */
 const SAVED_MS = 2100;
 /** How long a note waits after the last key before it saves itself. */
@@ -326,8 +331,10 @@ export default class Settings extends View {
     // in the Login password row's first box (`readRemote`).
     this.focusPassword = p.focus === "password";
     this.openedAt = Date.now();
+    this.answerPing();
     this.refresh();
     this.schedule();
+    this.listen(cx);
     // No `nextCommand()` loop: a window has no key of its own. Shepherdr's settings
     // are opened from its sidebar's row and from nothing else — its `keys.json`
     // binds no key to them and its palette registers no entry — and this window is
@@ -350,6 +357,26 @@ export default class Settings extends View {
     return singleFlight(this, () => this.readOnce(cx));
   }
 
+  /**
+   * Says the window is up: `openSettings` keeps a record whose beat is fresh and
+   * puts away one that is not. A goto asked meanwhile is taken at once.
+   */
+  answerPing() {
+    if (this.closed || !this.window_) return;
+    setShared(SETTINGS_BEAT, { id: this.window_, at: Date.now() });
+    this.takeGoto();
+  }
+
+  /** Beats on a short timer and takes a goto asked of the open window. */
+  listen(cx = this.cx) {
+    if (this.closed || !cx?.timer?.after) return;
+    cx.timer.after(PING_BEAT_MS, (next) => {
+      if (this.closed) return;
+      this.answerPing();
+      this.listen(next);
+    });
+  }
+
   /** Moves to the page another caller asked this open window for (`openSettings` while it is up). */
   takeGoto() {
     let ask = null;
@@ -359,7 +386,7 @@ export default class Settings extends View {
     } catch {
       return;
     }
-    if (!ask || typeof ask.page !== "string" || !Number.isFinite(ask.at) || ask.at <= (this.gotoAt ?? this.openedAt ?? 0)) return;
+    if (!ask || typeof ask.page !== "string" || !Number.isFinite(ask.at) || (this.gotoAt !== undefined ? ask.at <= this.gotoAt : ask.at < (this.openedAt ?? 0))) return;
     this.gotoAt = ask.at;
     this.page = pageOf(ask.page).id;
     if (this.page === "updates") this.readUpdates();
@@ -399,6 +426,7 @@ export default class Settings extends View {
     // record go stale — a window that says downNotice() is still a
     // window, and the footer's next click must keep it rather than stack another.
     settingsWindowOpened(this.window_, this.page);
+    this.answerPing();
     this.takeGoto();
     try {
       const next = await attach(this.client, { wait: (ms) => cx.sleep(ms) });
