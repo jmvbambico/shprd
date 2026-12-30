@@ -411,9 +411,6 @@ export const SETTINGS_GOTO = "shprd.settings.goto";
  */
 const ALIVE_MS = 150_000;
 
-/** A second ask this soon after a window was opened is a double press, not a retry. */
-const REOPEN_MS = 1_500;
-
 /** How stale the record may be before a read of the service renews it. */
 const RENEW_MS = 60_000;
 
@@ -459,9 +456,8 @@ export function settingsWindowClosed(id) {
  * panel inside it. A click beside the panel and `Esc` close it.
  *
  * **One copy.** Herdr opens a second dialog of the same mod when it is asked
- * twice, and two settings windows over one another is not what a click means, so
- * a copy that is already up keeps its place and this asks for nothing (the mod
- * puts it away again in its own `close(cx)`).
+ * twice, so a copy this knows of is closed before the new one opens: a click
+ * opens Settings every time, even when the old copy is gone without a word.
  *
  * `p` is `{ page }`, the page it opens on: `agents`, `tasks` or `prompts`.
  */
@@ -471,14 +467,11 @@ export function openSettings(p = {}) {
     // The record is the window's own word, and the app gives no way to ask whether
     // the dialog is still on screen: one closed by the app, one that failed to
     // load or one whose mod crashed never says so and leaves the record up to
-    // ALIVE_MS, so trusting it made every click a no-op. A live dialog is modal, so
-    // a second ask is either a double press (just opened: keep it) or a window that
-    // is not really there. Anything older is put away and opened afresh, which
-    // also brings a live one forward.
-    if (Date.now() - open.at < REOPEN_MS) {
-      if (p.page) setShared(SETTINGS_GOTO, { page: p.page, focus: p.focus ?? null, at: Date.now() });
-      return open.id;
-    }
+    // ALIVE_MS, so trusting it made every click a no-op. So a click never trusts
+    // it: the copy it names is put away (a live one flushes what was typed and
+    // closes itself) and one is opened afresh, on the page asked for or else the
+    // page the old one was on. That always shows Settings, and is the one copy.
+    if (!p.page && open.page) p = { ...p, page: open.page };
     try {
       closeOverlay(open.id);
     } catch {
