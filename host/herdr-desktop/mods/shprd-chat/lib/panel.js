@@ -448,6 +448,27 @@ export function settingsWindowClosed(id) {
   setShared(SETTINGS_WINDOW, null);
 }
 
+/** The question an opener puts to the Settings window it knows of (`{ id, at, page, focus }`). */
+export const SETTINGS_PING = "shprd.settings.ping";
+
+/** The open window's answer (`{ id, at }`, the ping's own `at`). */
+export const SETTINGS_ACK = "shprd.settings.ack";
+
+/** How long an opener waits for the window to answer, in ms of the shared clock. */
+const PING_WAIT_MS = 600;
+
+/** The answer a live window gave to the ping `ping`, or null. */
+function settingsAck(ping) {
+  let ack = null;
+  try {
+    ack = shared(SETTINGS_ACK);
+    if (typeof ack === "string") ack = JSON.parse(ack);
+  } catch {
+    return null;
+  }
+  return ack && ack.id === ping.id && ack.at === ping.at ? ack : null;
+}
+
 /**
  * The one Settings window (`mods/shprd-settings`), opened over the window.
  *
@@ -455,22 +476,30 @@ export function settingsWindowClosed(id) {
  * height, at most 900 px, with `frame: "none"` so the mod draws its own rounded
  * panel inside it. A click beside the panel and `Esc` close it.
  *
- * **One copy.** Herdr opens a second dialog of the same mod when it is asked
- * twice, so a copy this knows of is closed before the new one opens: a click
- * opens Settings every time, even when the old copy is gone without a word.
+ * **Every click shows Settings.** The app gives mods no way to list open
+ * overlays, and a record can outlive its window (closed by the app, failed to
+ * load, a crashed mod), so the record is never trusted on its own. A click that
+ * finds one *pings* it: a live window answers on its next beat (and moves to the
+ * page asked), so it is kept as it is, with what was typed. No answer within
+ * `PING_WAIT_MS` means it is gone: the record is cleared and a fresh one opens.
  *
- * `p` is `{ page }`, the page it opens on: `agents`, `tasks` or `prompts`.
+ * `p` is `{ page, focus }`, the page it opens on: `agents`, `tasks` or `prompts`.
+ * It resolves to the window's overlay id.
  */
-export function openSettings(p = {}) {
+export async function openSettings(p = {}) {
   const open = settingsWindow();
   if (open !== null) {
-    // The record is the window's own word, and the app gives no way to ask whether
-    // the dialog is still on screen: one closed by the app, one that failed to
-    // load or one whose mod crashed never says so and leaves the record up to
-    // ALIVE_MS, so trusting it made every click a no-op. So a click never trusts
-    // it: the copy it names is put away (a live one flushes what was typed and
-    // closes itself) and one is opened afresh, on the page asked for or else the
-    // page the old one was on. That always shows Settings, and is the one copy.
+    const at = Date.now();
+    const ping = { id: open.id, at, page: p.page ?? null, focus: p.focus ?? null };
+    if (p.page) setShared(SETTINGS_GOTO, { page: p.page, focus: p.focus ?? null, at });
+    setShared(SETTINGS_PING, ping);
+    while (Date.now() - at < PING_WAIT_MS) {
+      if (settingsAck(ping) !== null) return open.id;
+      await Promise.resolve();
+    }
+    if (settingsAck(ping) !== null) return open.id;
+    // Gone without a word: forget it (a copy that is somehow still there is put away
+    // first, so there is one) and open afresh on the page asked or the one it was on.
     if (!p.page && open.page) p = { ...p, page: open.page };
     try {
       closeOverlay(open.id);
