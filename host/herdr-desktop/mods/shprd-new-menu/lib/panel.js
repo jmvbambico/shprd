@@ -17,7 +17,7 @@
 
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { layoutOptions, openOverlay, panes, run, setShared, shared, spaces } from "herdr";
+import { closeOverlay, layoutOptions, openOverlay, panes, run, setShared, shared, spaces } from "herdr";
 
 import { H, RADIUS, SPACE, TEXT, isOver, onStatus, red } from "./tokens.js";
 
@@ -448,6 +448,24 @@ export function settingsWindowClosed(id) {
   setShared(SETTINGS_WINDOW, null);
 }
 
+/** The live window's heartbeat (`{ id, at }`), written on a short timer while it is up. */
+export const SETTINGS_BEAT = "shprd.settings.beat";
+
+/** How old a heartbeat may be and the window still count as up, in ms. */
+export const BEAT_FRESH_MS = 3000;
+
+/** True when the window `id` beat within `BEAT_FRESH_MS`. */
+function settingsBeating(id) {
+  let beat = null;
+  try {
+    beat = shared(SETTINGS_BEAT);
+    if (typeof beat === "string") beat = JSON.parse(beat);
+  } catch {
+    return false;
+  }
+  return !!beat && beat.id === id && Number.isFinite(beat.at) && Date.now() - beat.at < BEAT_FRESH_MS;
+}
+
 /**
  * The one Settings window (`mods/shprd-settings`), opened over the window.
  *
@@ -455,20 +473,33 @@ export function settingsWindowClosed(id) {
  * height, at most 900 px, with `frame: "none"` so the mod draws its own rounded
  * panel inside it. A click beside the panel and `Esc` close it.
  *
- * **One copy.** Herdr opens a second dialog of the same mod when it is asked
- * twice, and two settings windows over one another is not what a click means, so
- * a copy that is already up keeps its place and this asks for nothing (the mod
- * puts it away again in its own `close(cx)`).
+ * **Every click shows Settings.** The app gives mods no way to list open
+ * overlays, and a record can outlive its window (closed by the app, failed to
+ * load, a crashed mod), so the record is never trusted on its own. A live window
+ * writes a heartbeat every few hundred ms; a click that finds a record with a
+ * fresh beat moves that window to the page asked and keeps it as it is, with what
+ * was typed. No fresh beat means it is gone: the record is cleared and a fresh
+ * one opens. Nothing here waits (a mod has no timer to wait with).
  *
- * `p` is `{ page }`, the page it opens on: `agents`, `tasks` or `prompts`.
+ * `p` is `{ page, focus }`, the page it opens on: `agents`, `tasks` or `prompts`.
+ * It resolves to the window's overlay id.
  */
-export function openSettings(p = {}) {
+export async function openSettings(p = {}) {
   const open = settingsWindow();
   if (open !== null) {
-    // The open window is not opened again: it is asked to move to the page and
-    // the box the caller wants (it reads this on its next beat) (ND7).
-    if (p.page) setShared(SETTINGS_GOTO, { page: p.page, focus: p.focus ?? null, at: Date.now() });
-    return open.id;
+    if (settingsBeating(open.id)) {
+      if (p.page) setShared(SETTINGS_GOTO, { page: p.page, focus: p.focus ?? null, at: Date.now() });
+      return open.id;
+    }
+    // Gone without a word: forget it (a copy that is somehow still there is put away
+    // first, so there is one) and open afresh on the page asked or the one it was on.
+    if (!p.page && open.page) p = { ...p, page: open.page };
+    try {
+      closeOverlay(open.id);
+    } catch {
+      // already gone: that is the case this handles
+    }
+    setShared(SETTINGS_WINDOW, null);
   }
   const id = openOverlay({
     mod: "shprd-settings",
@@ -478,7 +509,7 @@ export function openSettings(p = {}) {
     height: 0.92,
     props: p,
   });
-  settingsWindowOpened(id, p.page ?? null);
+  setShared(SETTINGS_WINDOW, { id, page: p.page ?? null, at: Date.now() });
   return id;
 }
 

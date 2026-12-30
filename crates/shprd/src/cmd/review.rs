@@ -443,6 +443,17 @@ pub fn discard_copy(repo: &Path, packet: &Path) {
     let _ = Git::new(repo).run(&["worktree", "prune"]);
 }
 
+/// Removes a packet's `proof/` copies once its verdict is recorded.
+///
+/// Only the small files the board reads (findings, contract, diff) stay. A
+/// folder that is gone is fine; a link is never followed.
+pub fn discard_proof(packet: &Path) {
+    let proof = packet.join("proof");
+    if std::fs::symlink_metadata(&proof).is_ok_and(|meta| meta.is_dir()) {
+        let _ = std::fs::remove_dir_all(&proof);
+    }
+}
+
 /// The checks the hand-in named: gate, command, exit code and, when one was
 /// given, the output tail in a fenced block.
 ///

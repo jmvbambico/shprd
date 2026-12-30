@@ -426,10 +426,9 @@ fn close_reviewer_and_copy(
     let closed = crate::cmd::review::close_reviewer(host, &briefs, &run, task, attempt)
         .map_err(|err| err.to_string());
     if let Ok(layout) = crate::ctx::resolve_layout(Some(home), repo) {
-        crate::cmd::review::discard_copy(
-            repo,
-            &crate::cmd::review::packet_dir(&layout.reviews_root(), &run, task, attempt),
-        );
+        let packet = crate::cmd::review::packet_dir(&layout.reviews_root(), &run, task, attempt);
+        crate::cmd::review::discard_copy(repo, &packet);
+        crate::cmd::review::discard_proof(&packet);
     }
     closed
 }
@@ -645,12 +644,21 @@ mod tests {
         std::fs::create_dir_all(&build).unwrap_or_default();
         std::fs::write(build.join("artifact"), "built").unwrap_or_default();
         assert!(build.join("artifact").is_file());
+        // The proof copies and the small files the board reads.
+        std::fs::create_dir_all(packet.join("proof")).unwrap_or_default();
+        std::fs::write(packet.join("proof").join("0-shot.png"), "png").unwrap_or_default();
+        std::fs::write(packet.join("findings.json"), "[]").unwrap_or_default();
 
         close_reviewer_and_copy(&FakeMux::default(), root, home.path(), "T1", 1)
             .unwrap_or_else(|err| panic!("{err}"));
 
         assert!(!build.exists(), "the build output is deleted");
         assert!(!copy.exists(), "the review copy is deleted");
+        assert!(
+            !packet.join("proof").exists(),
+            "the proof copies are deleted"
+        );
+        assert!(packet.join("findings.json").is_file(), "findings stay");
         let listed = shprd_git::git::Git::new(root)
             .run(&["worktree", "list"])
             .unwrap_or_default();
