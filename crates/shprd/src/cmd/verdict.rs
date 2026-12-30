@@ -117,6 +117,7 @@ pub fn submit_verdict(
         // decided, so this caller has nothing left to record.
         Err(CliError::Refused(RuleError::ReviewAlreadyDecided { .. })) => {
             close_reviewer(mux, ctx, &home, task, attempt);
+            drop_proof(ctx, &home, task, attempt);
             return Ok(Outcome::AlreadyDecided);
         }
         Err(err) => return Err(err),
@@ -127,8 +128,10 @@ pub fn submit_verdict(
     close_reviewer(mux, ctx, &home, task, attempt);
     if decided.passed {
         note_unjudged_images(ctx, &home, &reviewed, task, attempt, &reviewer);
+        drop_proof(ctx, &home, task, attempt);
         return Ok(Outcome::Passed);
     }
+    drop_proof(ctx, &home, task, attempt);
     if escalated {
         Ok(Outcome::Escalated {
             blocking: decided.blocking,
@@ -197,6 +200,19 @@ fn close_reviewer(mux: &dyn Host, ctx: &Ctx, home: &Path, task: &str, attempt: u
         &review::packet_dir(&reviews, &run, task, attempt),
     );
     clear_reviewer_history(ctx, home, &run, task, attempt);
+}
+
+/// Deletes the packet's `proof/` copies once the verdict is recorded (the
+/// findings, contract and diff stay). Runs after the unjudged-image note, which
+/// reads them.
+fn drop_proof(ctx: &Ctx, home: &Path, task: &str, attempt: u32) {
+    let Some(run) = active_run(ctx) else {
+        return;
+    };
+    let reviews = crate::ctx::resolve_layout(Some(home), &ctx.root)
+        .map(|layout| layout.reviews_root())
+        .unwrap_or_else(|_| home.join(".shprd").join("reviews"));
+    review::discard_proof(&review::packet_dir(&reviews, &run, task, attempt));
 }
 
 /// Deletes the session history the agent programs kept for one reviewer
