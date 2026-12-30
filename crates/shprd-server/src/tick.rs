@@ -1603,6 +1603,34 @@ impl Worker {
         }
     }
 
+    /// With no open run, sweeps the stale run folders of closed or unknown runs:
+    /// they are not the ledger's, so the open-run passes never reach them.
+    fn sweep_stale_without_run(&self, layout: &Layout, state: &RunState) {
+        let Some(name) = self
+            .repo
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+        else {
+            return;
+        };
+        let Ok(Some(lock)) = integrate::try_lock_run_in(layout, &name, "stale-sweep") else {
+            return;
+        };
+        let actions = shprd_git::janitor::scan(&self.repo, layout, &name, state, true);
+        for outcome in shprd_git::janitor::execute(&self.repo, layout, &actions) {
+            match outcome.result {
+                Ok(kinds) => self.record_cleanup(kinds, ""),
+                Err(error) if outcome.kept => {
+                    tracing::info!(step = %outcome.action.describe(), %error, "a cleanup kept work in place");
+                }
+                Err(error) => {
+                    tracing::warn!(step = %outcome.action.describe(), %error, "a stale folder cleanup failed")
+                }
+            }
+        }
+        drop(lock);
+    }
+
     /// The janitor's disk cleanup, for a start that found the disk below its
     /// floor: past runs' worktrees and handed-in tasks' build output.
     fn clean_for_space(&self, layout: &Layout) {
@@ -1613,6 +1641,7 @@ impl Worker {
             .map(|loaded| loaded.resolve(None).tasks().free_build)
             .unwrap_or(true);
         let Some(run) = state.run.clone() else {
+            self.sweep_stale_without_run(layout, &state);
             return;
         };
         let Some(name) = self
@@ -1676,6 +1705,8 @@ impl Worker {
             return;
         };
         let Some(run) = state.run.clone() else {
+            let layout = Layout::from_settings(&self.home, &self.repo);
+            self.sweep_stale_without_run(&layout, &state);
             return;
         };
         let now_ms = SystemClock.now_ms();

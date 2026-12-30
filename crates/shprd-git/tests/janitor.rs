@@ -1233,3 +1233,180 @@ fn removes_the_review_copy_of_a_landed_task_but_not_an_in_progress_one() {
         "in-progress untouched"
     );
 }
+
+/// Folders of closed and unknown runs are swept; a live run's, the build seed's
+/// and a dotted folder's never; an empty run folder goes.
+#[test]
+fn sweeps_folders_of_closed_and_unknown_runs_but_never_a_live_one() {
+    use std::time::Duration;
+    let repo = Repo::new();
+    let layout = repo.layout().for_repo(&repo.path);
+    let name = repo_name(&repo);
+    let created = create_in(&repo, "live", "T1");
+    let events = integrated_run("live", "T1", &created.branch, &created.path, 1_000);
+    let mut state = fold(&events);
+    state.finished = false;
+    let tasks = layout.root.join(&name);
+    let reviews = layout.reviews_root();
+    let put = |dir: &Path| {
+        std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(dir.join("f"), vec![0u8; 64]).unwrap_or_else(|e| panic!("{e}"));
+    };
+    // Task copies and review folders of a closed run, an unknown run and the live run.
+    for run in ["closed1", "unknown1", "live"] {
+        put(&tasks.join(run).join("T9"));
+        put(&reviews.join(run).join("T9-a1").join("proof"));
+    }
+    put(&tasks.join(".build-seed").join("debug"));
+    put(&tasks.join(".build-cache").join("x"));
+    std::fs::create_dir_all(tasks.join("emptyrun")).unwrap_or_else(|e| panic!("{e}"));
+    let mut known = janitor::KnownRuns {
+        closed: ["closed1".to_string()].into(),
+        complete: true,
+    };
+    let actions = janitor::plan_stale_folders(&layout, &name, &state, &known, &[], Duration::ZERO);
+    let planned = |path: &Path| {
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::RemoveStaleFolder { path: p, .. } if p == path))
+    };
+    assert!(planned(&tasks.join("closed1").join("T9")), "{actions:?}");
+    assert!(planned(&tasks.join("unknown1").join("T9")), "{actions:?}");
+    assert!(planned(&reviews.join("closed1")), "{actions:?}");
+    assert!(planned(&reviews.join("unknown1")), "{actions:?}");
+    assert!(planned(&tasks.join("emptyrun")), "{actions:?}");
+    for kept in [
+        tasks.join("live"),
+        tasks.join("live").join("T9"),
+        reviews.join("live"),
+        tasks.join(".build-seed"),
+        tasks.join(".build-seed").join("debug"),
+        tasks.join(".build-cache"),
+    ] {
+        assert!(!planned(&kept), "{kept:?} must stay: {actions:?}");
+    }
+    // A recent unknown folder waits out the grace; a run whose logs could not
+    // all be read is never called unknown.
+    let fresh = janitor::plan_stale_folders(
+        &layout,
+        &name,
+        &state,
+        &known,
+        &[],
+        Duration::from_secs(3600),
+    );
+    assert!(
+        !fresh
+            .iter()
+            .any(|a| matches!(a, Action::RemoveStaleFolder { run, .. } if run == "unknown1")),
+        "{fresh:?}"
+    );
+    known.complete = false;
+    let partial = janitor::plan_stale_folders(&layout, &name, &state, &known, &[], Duration::ZERO);
+    assert!(
+        !partial
+            .iter()
+            .any(|a| matches!(a, Action::RemoveStaleFolder { run, .. } if run == "unknown1")),
+        "{partial:?}"
+    );
+    // Executing removes them, and the run folder with its last copy.
+    for outcome in janitor::execute(&repo.path, &layout, &actions) {
+        assert!(outcome.result.is_ok(), "{outcome:?}");
+    }
+    assert!(!tasks.join("closed1").exists());
+    assert!(!tasks.join("unknown1").exists());
+    assert!(!tasks.join("emptyrun").exists());
+    assert!(!reviews.join("closed1").exists());
+    assert!(!reviews.join("unknown1").exists());
+    assert!(tasks.join("live").join("T9").join("f").is_file());
+    assert!(
+        reviews
+            .join("live")
+            .join("T9-a1")
+            .join("proof")
+            .join("f")
+            .is_file()
+    );
+    assert!(tasks.join(".build-seed").join("debug").join("f").is_file());
+}
+
+/// A task copy that is a git worktree with an uncommitted change is kept.
+#[test]
+fn a_dirty_task_copy_of_a_closed_run_is_kept() {
+    let repo = Repo::new();
+    let layout = repo.layout().for_repo(&repo.path);
+    let name = repo_name(&repo);
+    let dirty = layout.root.join(&name).join("closed1").join("T1");
+    std::fs::create_dir_all(dirty.parent().unwrap_or_else(|| panic!("parent")))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let text = dirty.to_string_lossy().into_owned();
+    repo.git(&["worktree", "add", "-b", "shprd/closed1/T1", &text, "main"]);
+    std::fs::write(dirty.join("new.txt"), "work").unwrap_or_else(|e| panic!("{e}"));
+    let action = Action::RemoveStaleFolder {
+        run: "closed1".into(),
+        path: dirty.clone(),
+        bytes: 0,
+        kind: janitor::StaleKind::TaskCopy,
+    };
+    let outcomes = janitor::execute(&repo.path, &layout, &[action]);
+    assert!(outcomes[0].result.is_err(), "{outcomes:?}");
+    assert!(
+        outcomes[0].kept,
+        "a kept copy is not a failure: {outcomes:?}"
+    );
+    assert!(dirty.join("new.txt").is_file());
+}
+
+/// A write deep in an unknown run's folder keeps it live, though the folders
+/// above the file keep their old modification time.
+#[test]
+fn a_deep_recent_write_keeps_an_unknown_run_folder() {
+    use std::time::Duration;
+    let repo = Repo::new();
+    let layout = repo.layout().for_repo(&repo.path);
+    let name = repo_name(&repo);
+    let state = fold(&[]);
+    let known = janitor::KnownRuns {
+        closed: Default::default(),
+        complete: true,
+    };
+    let deep = layout
+        .root
+        .join(&name)
+        .join("unknown2")
+        .join("T1")
+        .join("src");
+    std::fs::create_dir_all(&deep).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(deep.join("main.rs"), "fn main() {}").unwrap_or_else(|e| panic!("{e}"));
+    let planned = janitor::plan_stale_folders(
+        &layout,
+        &name,
+        &state,
+        &known,
+        &[],
+        Duration::from_secs(3600),
+    );
+    assert!(planned.is_empty(), "{planned:?}");
+}
+
+/// Archiving a finished run's review packets drops the proof copies too.
+#[test]
+fn archiving_review_packets_drops_the_proof_copies() {
+    let repo = Repo::new();
+    let layout = repo.layout().for_repo(&repo.path);
+    let dir = janitor::review_packets_dir(&layout, "r7").unwrap_or_else(|| panic!("plain id"));
+    let packet = dir.join("T1-a1");
+    std::fs::create_dir_all(packet.join("proof")).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(packet.join("proof/0-shot.png"), vec![0u8; 256])
+        .unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(packet.join("findings.json"), "[]").unwrap_or_else(|e| panic!("{e}"));
+    let action = Action::ArchiveReviewPackets {
+        run: "r7".into(),
+        dir: dir.clone(),
+    };
+    let outcomes = janitor::execute(&repo.path, &layout, &[action]);
+    assert!(outcomes[0].result.is_ok(), "{outcomes:?}");
+    let archived = janitor::review_archive_dir(&layout, "r7").unwrap_or_else(|| panic!("id"));
+    assert!(archived.join("T1-a1/findings.json").is_file());
+    assert!(!archived.join("T1-a1/proof").exists());
+}
