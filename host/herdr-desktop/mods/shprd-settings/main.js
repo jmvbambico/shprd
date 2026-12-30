@@ -166,8 +166,8 @@ const LINE_W = GUTTER_W + BTN_W + X_SLOT;
 /** How often the window re-reads the service, so another window's write shows. */
 const FLOOR_MS = 10_000;
 
-/** How often an open window looks for an opener's ping, in ms. */
-const PING_BEAT_MS = 200;
+/** How often an open window beats and takes a goto, in ms: every shared write repaints every mod, so no faster. */
+const PING_BEAT_MS = 1000;
 /** How long "Saved" stays beside a row that just wrote. */
 const SAVED_MS = 2100;
 /** How long a note waits after the last key before it saves itself. */
