@@ -39,6 +39,9 @@ pub const MILLIS_PER_DAY: u64 = 86_400_000;
 /// task id starts with `_`, so the two cannot collide.
 const INTEGRATION_TASK: &str = "_int";
 
+/// Marks the error of a task copy the sweep kept on purpose.
+const STALE_KEPT: &str = "kept";
+
 /// What a [`Action::RemoveStaleFolder`] removes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StaleKind {
@@ -768,7 +771,12 @@ pub fn execute(repo: &Path, layout: &Layout, actions: &[Action]) -> Vec<Outcome>
             }
             Action::RemoveStaleFolder {
                 path, kind, run, ..
-            } => remove_stale_folder(repo, layout, run, path, *kind),
+            } => {
+                let result = remove_stale_folder(repo, layout, run, path, *kind);
+                // A task copy kept for uncommitted work is a choice, not a failure.
+                kept = matches!(&result, Err(err) if err.contains(STALE_KEPT));
+                result
+            }
             Action::RemoveBuildCache { path, .. } => crate::build_cache::remove_dir(layout, path)
                 .map(|_| Vec::new())
                 .map_err(|err| format!("{}: could not be removed: {err}", path.display())),
@@ -1034,18 +1042,44 @@ fn stale_run(
         return None;
     }
     // Unknown: only once nothing has touched it for the grace period.
-    let newest = std::iter::once(path.to_path_buf())
-        .chain(
-            std::fs::read_dir(path)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.path()),
-        )
-        .filter_map(|entry| std::fs::symlink_metadata(entry).ok()?.modified().ok())
-        .max();
-    let quiet = newest.is_none_or(|at| at.elapsed().is_ok_and(|age| age >= grace));
+    let quiet = quiet_for(path, grace);
     quiet.then_some(false)
+}
+
+/// True when nothing under `path` (at any depth, links not followed) was
+/// modified within `grace`. A folder's own mtime ignores edits to files deeper
+/// in it, so the whole tree is read; the walk stops at the first recent entry,
+/// and a tree too large to read in full counts as not quiet.
+fn quiet_for(path: &Path, grace: std::time::Duration) -> bool {
+    const LIMIT: usize = 200_000;
+    let recent = |meta: &std::fs::Metadata| {
+        meta.modified()
+            .ok()
+            .is_some_and(|at| at.elapsed().is_ok_and(|age| age < grace))
+    };
+    let mut stack = vec![path.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        if std::fs::symlink_metadata(&dir).is_ok_and(|meta| recent(&meta)) {
+            return false;
+        }
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            seen += 1;
+            if seen > LIMIT {
+                return false;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if recent(&meta) {
+                return false;
+            }
+            if meta.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    true
 }
 
 /// The sub-folders of `dir` that are plain folders (never a link).
@@ -1186,7 +1220,7 @@ fn remove_stale_folder(
             let git_file = path.join(".git");
             if git_file.exists() && has_uncommitted(path) != Ok(false) {
                 return Err(format!(
-                    "{}: kept, it has uncommitted changes or git cannot inspect it",
+                    "{}: {STALE_KEPT}, it has uncommitted changes or git cannot inspect it",
                     path.display()
                 ));
             }

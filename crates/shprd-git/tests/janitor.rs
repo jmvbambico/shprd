@@ -1350,7 +1350,43 @@ fn a_dirty_task_copy_of_a_closed_run_is_kept() {
     };
     let outcomes = janitor::execute(&repo.path, &layout, &[action]);
     assert!(outcomes[0].result.is_err(), "{outcomes:?}");
+    assert!(
+        outcomes[0].kept,
+        "a kept copy is not a failure: {outcomes:?}"
+    );
     assert!(dirty.join("new.txt").is_file());
+}
+
+/// A write deep in an unknown run's folder keeps it live, though the folders
+/// above the file keep their old modification time.
+#[test]
+fn a_deep_recent_write_keeps_an_unknown_run_folder() {
+    use std::time::Duration;
+    let repo = Repo::new();
+    let layout = repo.layout().for_repo(&repo.path);
+    let name = repo_name(&repo);
+    let state = fold(&[]);
+    let known = janitor::KnownRuns {
+        closed: Default::default(),
+        complete: true,
+    };
+    let deep = layout
+        .root
+        .join(&name)
+        .join("unknown2")
+        .join("T1")
+        .join("src");
+    std::fs::create_dir_all(&deep).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(deep.join("main.rs"), "fn main() {}").unwrap_or_else(|e| panic!("{e}"));
+    let planned = janitor::plan_stale_folders(
+        &layout,
+        &name,
+        &state,
+        &known,
+        &[],
+        Duration::from_secs(3600),
+    );
+    assert!(planned.is_empty(), "{planned:?}");
 }
 
 /// Archiving a finished run's review packets drops the proof copies too.
