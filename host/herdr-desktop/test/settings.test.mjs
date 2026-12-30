@@ -767,6 +767,21 @@ test("a window that stopped saying it is open is believed for a few minutes only
   assert.equal(herdr.OVERLAYS.length, 2);
 });
 
+test("SHP-2: a click opens Settings even when a window that is gone still has a record", () => {
+  herdr.reset();
+  // The window went away without telling (closed by the app, failed to load, a
+  // crashed mod): its record is young but nothing is on screen.
+  herdr.setShared("shprd.settings.window", { id: "ghost-1", page: null, at: Date.now() - 20_000 });
+  const id = openSettings({ page: "tasks" });
+  assert.equal(herdr.OVERLAYS.length, 1, "the click asked for a window");
+  assert.notEqual(id, "ghost-1");
+  assert.deepEqual(herdr.CLOSED, ["ghost-1"], "the dead copy was put away first");
+  assert.equal(settingsWindow().id, id);
+  // A double press right after is the same ask, not a second window.
+  assert.equal(openSettings(), id);
+  assert.equal(herdr.OVERLAYS.length, 1);
+});
+
 test("closing the window gives its place back at once", async () => {
   herdr.reset();
   herdr.setProps({ overlay: "ov-7" });

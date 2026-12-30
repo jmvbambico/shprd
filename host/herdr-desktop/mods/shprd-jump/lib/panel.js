@@ -17,7 +17,7 @@
 
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { layoutOptions, openOverlay, panes, run, setShared, shared, spaces } from "herdr";
+import { closeOverlay, layoutOptions, openOverlay, panes, run, setShared, shared, spaces } from "herdr";
 
 import { H, RADIUS, SPACE, TEXT, isOver, onStatus, red } from "./tokens.js";
 
@@ -411,6 +411,9 @@ export const SETTINGS_GOTO = "shprd.settings.goto";
  */
 const ALIVE_MS = 150_000;
 
+/** A second ask this soon after a window was opened is a double press, not a retry. */
+const REOPEN_MS = 1_500;
+
 /** How stale the record may be before a read of the service renews it. */
 const RENEW_MS = 60_000;
 
@@ -465,10 +468,23 @@ export function settingsWindowClosed(id) {
 export function openSettings(p = {}) {
   const open = settingsWindow();
   if (open !== null) {
-    // The open window is not opened again: it is asked to move to the page and
-    // the box the caller wants (it reads this on its next beat) (ND7).
-    if (p.page) setShared(SETTINGS_GOTO, { page: p.page, focus: p.focus ?? null, at: Date.now() });
-    return open.id;
+    // The record is the window's own word, and the app gives no way to ask whether
+    // the dialog is still on screen: one closed by the app, one that failed to
+    // load or one whose mod crashed never says so and leaves the record up to
+    // ALIVE_MS, so trusting it made every click a no-op. A live dialog is modal, so
+    // a second ask is either a double press (just opened: keep it) or a window that
+    // is not really there. Anything older is put away and opened afresh, which
+    // also brings a live one forward.
+    if (Date.now() - open.at < REOPEN_MS) {
+      if (p.page) setShared(SETTINGS_GOTO, { page: p.page, focus: p.focus ?? null, at: Date.now() });
+      return open.id;
+    }
+    try {
+      closeOverlay(open.id);
+    } catch {
+      // already gone: that is the case this handles
+    }
+    setShared(SETTINGS_WINDOW, null);
   }
   const id = openOverlay({
     mod: "shprd-settings",
@@ -478,7 +494,7 @@ export function openSettings(p = {}) {
     height: 0.92,
     props: p,
   });
-  settingsWindowOpened(id, p.page ?? null);
+  setShared(SETTINGS_WINDOW, { id, page: p.page ?? null, at: Date.now() });
   return id;
 }
 
